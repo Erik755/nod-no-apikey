@@ -2192,8 +2192,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       const resolvedThreadId = agentThreadId(thread.id, target.botId);
       const execute = async (): Promise<McpPostReplyResult> => {
         if (input.replyToMessageId) {
-          const existing = await db.query<{ id: string }>(
-            `SELECT id
+          const existing = await db.query<{ id: string; text?: string }>(
+            `SELECT id, text
              FROM messages
              WHERE owner_id=$1 AND thread_id=$2 AND role='assistant' AND hidden_at IS NULL
                AND reply_to_message_id=$3::uuid
@@ -2231,6 +2231,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
                 summary: JSON.stringify({
                   ok: true,
                   deduplicated: true,
+                  published: false,
+                  alreadyAnswered: true,
                   messageId: hit.id,
                   agentId: target.agentId,
                   replyToMessageId: input.replyToMessageId,
@@ -2241,6 +2243,10 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             return {
               ok: true,
               deduplicated: true,
+              published: false,
+              alreadyAnswered: true,
+              reason: 'already_answered',
+              textDiscarded: typeof hit.text === 'string' ? hit.text !== input.text : true,
               threadId: resolvedThreadId,
               messageId: hit.id,
               agentId: target.agentId,
@@ -2271,6 +2277,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         refresh();
         return {
           ok: true,
+          published: true,
           threadId: resolvedThreadId,
           messageId,
           agentId: target.agentId,

@@ -302,6 +302,10 @@ export interface McpPostReplyResult {
   agentId: string;
   agentName: string;
   deduplicated?: boolean;
+  published?: boolean;
+  alreadyAnswered?: boolean;
+  reason?: 'already_answered';
+  textDiscarded?: boolean;
 }
 
 export type McpLocalFileOp = 'write' | 'mkdir' | 'list' | 'read' | 'delete';

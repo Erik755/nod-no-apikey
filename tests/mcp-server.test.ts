@@ -142,7 +142,10 @@ function createFakePool() {
             row.reply_to_message_id === targetReplyTo &&
             (row.bot_id ?? null) === targetBotId,
         );
-        return { rows: found ? [{ id: found.id }] : [], rowCount: found ? 1 : 0 };
+        return {
+          rows: found ? [{ id: found.id, text: found.text }] : [],
+          rowCount: found ? 1 : 0,
+        };
       }
       if (normalized.includes('INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text')) {
         const replyToMessageId = (params[4] as string | null | undefined) ?? null;
@@ -1265,10 +1268,18 @@ test('Nod server enforces reply idempotency, atomic message claims, exclusive co
     const httpDupJson = (await httpDupRes.json()) as {
       ok: boolean;
       deduplicated?: boolean;
+      published?: boolean;
+      alreadyAnswered?: boolean;
+      reason?: string;
+      textDiscarded?: boolean;
       messageId: string;
     };
     assert.equal(httpDupJson.ok, true);
     assert.equal(httpDupJson.deduplicated, true);
+    assert.equal(httpDupJson.published, false);
+    assert.equal(httpDupJson.alreadyAnswered, true);
+    assert.equal(httpDupJson.reason, 'already_answered');
+    assert.equal(httpDupJson.textDiscarded, true);
     assert.equal(httpDupJson.messageId, r1.payload.messageId);
     assert.equal(fakePool.assistantReplies().length, 1);
 
