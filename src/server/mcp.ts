@@ -3593,7 +3593,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   }
 
   const lastRelaySentByChannel: Record<McpRelayChannel, number> = { email: 0, imessage: 0 };
-  const relayCooldownMs = 5 * 60 * 1000;
+  const emailRelayCooldownMs = 5 * 60 * 1000;
 
   function resolveRelayTargets(relay: {
     channel: McpRelayMode;
@@ -3626,15 +3626,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     for (const target of input.targets) {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
+      const cooldownMs = target.channel === 'email' ? emailRelayCooldownMs : 0;
       const lastSent = lastRelaySentByChannel[target.channel];
-      if (!input.bypassCooldown && lastSent > 0 && nowMs - lastSent < relayCooldownMs) {
+      if (
+        !input.bypassCooldown &&
+        cooldownMs > 0 &&
+        lastSent > 0 &&
+        nowMs - lastSent < cooldownMs
+      ) {
         recordRequestLog({
           method: 'INTERNAL',
           route: `/relay/${target.channel}`,
           statusCode: 200,
           ok: true,
           durationMs: 0,
-          summary: JSON.stringify({ grouped: true, cooldownMs: relayCooldownMs }),
+          summary: JSON.stringify({ grouped: true, cooldownMs }),
         });
         results.push({ ...target, ok: true, grouped: true });
         continue;
