@@ -758,6 +758,7 @@ async function runningDesktop(
       getPath: (name) => paths.get(name) || dirname(storage.path),
       getVersion: () => version,
       requestSingleInstanceLock: () => singleInstance,
+      isReady: () => true,
       whenReady: () => new Promise(() => {}),
       getLoginItemSettings: () => {
         const login = {
@@ -6594,7 +6595,15 @@ commonName = supplied
     join(directory, 'server.ext'),
     'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\nsubjectAltName=IP:127.0.0.1\n',
   );
-  const keyOptions = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes'];
+  const keyOptions = [
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:P-256',
+    '-pkeyopt',
+    'ec_param_enc:named_curve',
+    '-nodes',
+  ];
   await openssl(
     'req',
     '-x509',

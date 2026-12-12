@@ -3709,19 +3709,73 @@ async function installUpdate({ relaunch = true } = {}) {
   });
 }
 
-async function quitApp() {
-  if (installUpdateOnQuit && process.platform === 'win32' && updates?.ready)
-    await quit(() => installUpdate({ relaunch: false }), undefined, true);
-  else await quit(() => app.exit());
+const permissionRelaunch = process.argv.includes('--permission-relaunch');
+
+function quitRequestedBySystemSettings() {
+  if (process.platform !== 'darwin' || !app.isPackaged || typeof execFile !== 'function') {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    execFile(
+      '/usr/bin/lsappinfo',
+      ['front'],
+      { timeout: 400, maxBuffer: 8 * 1024 },
+      (frontErr, frontOut) => {
+        const asn = String(frontOut || '').trim();
+        if (frontErr || !asn) return resolve(false);
+        execFile(
+          '/usr/bin/lsappinfo',
+          ['info', '-only', 'bundleid', asn],
+          { timeout: 400, maxBuffer: 8 * 1024 },
+          (infoErr, infoOut) => {
+            if (infoErr) return resolve(false);
+            resolve(/bundleID="com\.apple\.systempreferences"/i.test(String(infoOut || '')));
+          },
+        );
+      },
+    );
+  });
 }
 
-async function quit(complete, failure = 'Nod could not finish shutting down.', update = false) {
+async function quitApp() {
+  if (installUpdateOnQuit && process.platform === 'win32' && updates?.ready) {
+    await quit(() => installUpdate({ relaunch: false }), undefined, true);
+    return;
+  }
   quitting = true;
-  await agentHud.disconnectAll({ notify: true, reason: 'nod_cerrado' }).catch(() => {});
-  agentHud.destroy();
-  startupFeedback.close();
+  if (process.platform === 'darwin' && app.isPackaged) {
+    const relaunchForPermissions = await quitRequestedBySystemSettings().catch(() => false);
+    if (relaunchForPermissions) {
+      await quit(
+        () => {
+          const args = process.argv.slice(1).filter((arg) => arg !== '--permission-relaunch');
+          app.relaunch({ args: [...args, '--permission-relaunch'] });
+          app.exit();
+        },
+        undefined,
+        false,
+        { relaunch: true },
+      );
+      return;
+    }
+  }
+  await quit(() => app.exit());
+}
+
+async function quit(
+  complete,
+  failure = 'Nod could not finish shutting down.',
+  update = false,
+  { relaunch = false } = {},
+) {
+  quitting = true;
   stayAwake(false);
   systemAwake?.close();
+  startupFeedback.close();
+  if (!relaunch) {
+    await agentHud.disconnectAll({ notify: true, reason: 'nod_cerrado' }).catch(() => {});
+  }
+  agentHud.destroy();
   await persistCurrentZoomFactor().catch(
     (error) => void writeDiagnostic(error.message).catch(() => {}),
   );
@@ -3910,13 +3964,13 @@ async function startEngine({ database, signal }) {
     if (engine === child && message?.type === 'nod-ready' && message.port === port) {
       engineBound = true;
       deadline = Date.now() + 120_000;
-      void agentHud
-        .disconnectAll({ notify: false })
-        .catch(() => {})
-        .finally(() => {
-          void startMcpTunnel(port);
-          void agentHud.show({ expandOnStart: true }).catch(() => {});
-        });
+      const readyStep = permissionRelaunch
+        ? Promise.resolve()
+        : agentHud.disconnectAll({ notify: false }).catch(() => {});
+      void readyStep.finally(() => {
+        void startMcpTunnel(port);
+        void agentHud.show({ expandOnStart: !permissionRelaunch }).catch(() => {});
+      });
     }
     if (engine === child && message?.type === 'nod-starting') {
       const next = startupEventFacts(undefined, { step: message.step }).step;
