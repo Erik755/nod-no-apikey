@@ -1,356 +1,183 @@
-<p align="center">
-  <a href="https://nod.n8n.io#gh-dark-mode-only"><img src="docs/src/assets/readme/hero-dark.webp" alt="n8n presents Nod: open source personal agent with its own computer" width="100%" /></a>
-  <a href="https://nod.n8n.io#gh-light-mode-only"><img src="docs/src/assets/readme/hero.webp" alt="n8n presents Nod: open source personal agent with its own computer" width="100%" /></a>
-</p>
+# nod-no-apikey — Drive Nod with Muse, Instinct, or any External AI Agent (No API Key)
 
-<p align="center">
-  <strong>It chases invoices, preps your calls and cancels trials, on real websites.</strong><br />
-  It runs on your machine with the model you choose, and asks before it acts for you.
-</p>
+**Original [n8n-io/nod](https://github.com/n8n-io/nod) requires a pay-per-use LLM API key. `nod-no-apikey` turns Nod into a local execution engine that you can control directly with your existing subscription AI agents (such as Muse or Instinct) over MCP and HTTP — with zero API keys inside Nod.**
 
-<p align="center">
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-arm64.dmg#gh-dark-mode-only"><img src="docs/src/assets/readme/button-mac-dark.webp" alt="Download for Mac" width="219" /></a>
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-arm64.dmg#gh-light-mode-only"><img src="docs/src/assets/readme/button-mac.webp" alt="Download for Mac" width="219" /></a>
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe#gh-dark-mode-only"><img src="docs/src/assets/readme/button-windows-dark.webp" alt="Download for Windows" width="259" /></a>
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe#gh-light-mode-only"><img src="docs/src/assets/readme/button-windows.webp" alt="Download for Windows" width="259" /></a>
-  <a href="https://nod.n8n.io/docs/#gh-dark-mode-only"><img src="docs/src/assets/readme/button-docs-dark.webp" alt="Read the docs" width="190" /></a>
-  <a href="https://nod.n8n.io/docs/#gh-light-mode-only"><img src="docs/src/assets/readme/button-docs.webp" alt="Read the docs" width="190" /></a>
-</p>
+> [!NOTE]
+> Unofficial fork of [n8n-io/nod](https://github.com/n8n-io/nod) (Apache-2.0). Not affiliated with n8n, Meta, or Instinct. Each user connects their own account and is responsible for complying with each service's terms.
 
-<p align="center">
-  <sub>macOS 14+ (Apple silicon or <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-x64.dmg">Intel</a>) · Windows 11 preview · <a href="https://nod.n8n.io/docs/get-started/install-desktop/#linux">Linux x64 preview</a> · Free and open source · ChatGPT Plus or Pro, or an AI key</sub>
-</p>
+🇪🇸 [Leer en español (`README.es.md`)](./README.es.md)
 
-<p align="center">
-  <a href="https://github.com/n8n-io/nod/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/n8n-io/nod?style=flat-square&labelColor=191919&color=ff91ac&label=release" /></a>
-  <a href="https://github.com/n8n-io/nod"><img alt="GitHub stars" src="https://img.shields.io/github/stars/n8n-io/nod?style=flat-square&labelColor=191919&color=ff91ac&logo=github" /></a>
-  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache_2.0-ff91ac?style=flat-square&labelColor=191919" /></a>
-  <a href="https://www.bestpractices.dev/projects/16526"><img alt="OpenSSF Best Practices" src="https://img.shields.io/cii/level/16526?style=flat-square&labelColor=191919&color=ff91ac&label=openssf" /></a>
-  <a href="https://discord.gg/n8n"><img alt="Discord" src="https://img.shields.io/badge/discord-join_us-ff91ac?style=flat-square&labelColor=191919&logo=discord&logoColor=white" /></a>
-  <img alt="Status: research preview" src="https://img.shields.io/badge/status-research_preview-ff91ac?style=flat-square&labelColor=191919" />
-</p>
+<!-- DEMO_PLACEHOLDER: Insert 30-second demo GIF here -->
 
-<p align="center">
-  <sub><a href="#on-your-machine">On your machine</a> · <a href="#hard-ones">The hard ones</a> · <a href="#memory">Memory</a> · <a href="#your-rules">Your rules</a> · <a href="#benchmarks">Measured</a> · <a href="#under-the-hood">Under the hood</a> · <a href="#next-on-the-list">Next</a> · <a href="#straight-answers">Answers</a> · <a href="#get-nod">Get Nod</a> · <a href="#build-with-us">Build with us</a></sub>
-</p>
+> **Demo (30-second GIF):** _Reserved slot for a 30-second walkthrough showing the floating HUD switcher (Muse / Instinct), sending a chat message without an API key, and executing a local action with an approval prompt._
 
-<br />
+---
 
-<a name="on-your-machine"></a>
+## Why this fork? (Cost Comparison)
 
-<p align="center">
-  <a href="#on-your-machine">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-machine-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-machine.webp" />
-      <img src="docs/src/assets/readme/heading-machine.webp" alt="On your machine, on your word" width="586" />
-    </picture>
-  </a>
-</p>
+Running an autonomous computer-use agent with screenshots, UI snapshots, and multi-step loops consumes tokens rapidly on pay-per-use APIs. If you already pay for a flat-rate subscription agent — or live in a region like Mexico where desktop apps such as Muse Desktop are not available yet — `nod-no-apikey` lets you plug your cloud agent directly into your local machine through Nod.
 
-<p align="center">It gets on with the work across Gmail, Calendar, Slack, Notion, and the web,<br />and asks before it speaks for you.</p>
+| Dimension                         | Pay-per-use API Key (upstream Nod)                            | External Subscription Agent (`nod-no-apikey`)                       |
+| --------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------- |
+| **Billing model**                 | Metered per input/output token (vision + retries add up fast) | Flat monthly subscription you already pay                           |
+| **Typical heavy automation cost** | Variable (\$30–\$200+/mo with screenshots & loops)            | Predictable fixed subscription                                      |
+| **LLM API key inside Nod**        | Required                                                      | **Not required (`llmReady: false` works natively)**                 |
+| **Multi-agent switching**         | Single configured model                                       | **Live Floating HUD switcher** between Muse, Instinct, Claude, etc. |
+| **Regional availability**         | Depends on API billing                                        | Works anywhere your cloud agent supports MCP or HTTP                |
 
-[![Walk into every call prepared. Nod creates a one-page call brief from your messages, calendar, and the client's latest news.](docs/src/assets/readme/call-brief.webp)](https://nod.n8n.io/docs/use/workspace/)
+---
 
-<p align="center">Every morning, Nod reads your threads, your calendar, and the client's latest news,<br />then writes a one-page brief for each call.</p>
+## Quick Start (3 Steps)
 
-[![Waits for your Nod. Nod drafts a Slack reply from your pricing sheet, asks for approval, and sends it after you say yes.](docs/src/assets/readme/approval.webp)](https://nod.n8n.io/docs/trust/approvals/)
+### Step 1 — Clone & install
 
-<p align="center">It drafts the reply you owe from your own pricing sheet,<br />and sends it only after you say yes.</p>
+Requires **Node.js 24+** and **pnpm 10+**.
 
-[![Hear about it when it matters. A scheduled price check reports a change from $1,200 to $1,500.](docs/src/assets/readme/price-watch.webp)](https://nod.n8n.io/docs/use/schedules/)
+```bash
+git clone https://github.com/Erik755/nod-no-apikey.git
+cd nod-no-apikey
+pnpm install
+cp .env.example .env
+```
 
-<p align="center">It checks a page on your schedule and tells you only when something changes.</p>
+### Step 2 — Generate your own Bearer token
 
-<br />
+Generate a strong 256-bit token and set `NOD_MCP_TOKEN` in `.env` (once running, you can also issue dedicated per-agent tokens via `POST /api/mcp/agent-tokens/rotate`):
 
-<a name="hard-ones"></a>
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
 
-<p align="center">
-  <a href="#hard-ones">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-hard-ones-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-hard-ones.webp" />
-      <img src="docs/src/assets/readme/heading-hard-ones.webp" alt="Hand it the hard ones" width="421" />
-    </picture>
-  </a>
-</p>
+Paste the generated value into `.env`:
 
-<p align="center">Jobs that eat an afternoon of tabs, logins, and forms.<br />Nod has its own computer and browser, so it finishes them.</p>
+```env
+NOD_MCP_TOKEN=replace-with-your-generated-token
+```
 
-<p align="center">
-  <img src="docs/src/assets/readme/use-cases.webp" alt="Six errands Nod handles: chase an invoice until it's paid, get your money back from a subscription, turn client requests into Linear tasks, report your weekly numbers, file month-end paperwork, and book the team offsite." width="100%" />
-</p>
+> Never put tokens in URL paths (`/api/instinct/{token}/*` is rejected with `token_in_path_deprecated`). Always send tokens via the `Authorization: Bearer` header.
 
-<br />
+### Step 3 — Start Nod and connect your agent
 
-<a name="memory"></a>
+```bash
+pnpm run dev
+```
 
-<p align="center">
-  <a href="#memory">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-memory-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-memory.webp" />
-      <img src="docs/src/assets/readme/heading-memory.webp" alt="A memory like an elephant" width="508" />
-    </picture>
-  </a>
-</p>
+Open **Settings → MCP Agent** inside Nod to copy the ready-to-paste setup for your client, exposing port `4310` only over a private HTTPS tunnel (such as Tailscale or a private VPN):
 
-<p align="center">Say once that Anna, not Bob, handles invoices. It remembers.</p>
+- **MCP clients (Muse, Claude, Codex, Cursor, etc.):**
+  - Endpoint: `https://your-private-tunnel-host/api/mcp`
+  - Transport: **Streamable HTTP**
+  - Header: `Authorization: Bearer YOUR_AGENT_TOKEN`
+  - Optional header: `X-Agent-Name: Muse`
+- **HTTP JSON clients:**
+  - Base URL: `https://your-private-tunnel-host/api/instinct`
+  - Header: `Authorization: Bearer YOUR_AGENT_TOKEN`
+  - Public health check (no sensitive data): `GET https://your-private-tunnel-host/health`
 
-<table>
-  <tr>
-    <td width="50%"><strong>Every note, visible.</strong><br />See, edit, or forget each one, with the message it came from.</td>
-    <td width="50%"><strong>Drafts that sound like you.</strong><br />Learns your style from sent emails, with no names or numbers.</td>
-  </tr>
-  <tr>
-    <td><strong>Tell it once.</strong><br />Say something changed, and it uses the new fact from then on.</td>
-    <td><strong>It learns how to do a task.</strong><br />Reuses the steps, and fixes them when a site changes.</td>
-  </tr>
-</table>
+---
 
-<p align="center">
-  It learns about you only from your own messages, never from the pages or emails it reads.<br />
-  <a href="https://nod.n8n.io/docs/how-it-works/memory/">How memory works</a>
-</p>
-
-<br />
-
-<a name="your-rules"></a>
-
-<p align="center">
-  <a href="#your-rules">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-rules-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-rules.webp" />
-      <img src="docs/src/assets/readme/heading-rules.webp" alt="Your machine. Your model. Your rules." width="688" />
-    </picture>
-  </a>
-</p>
-
-- **Runs on your computer or server.** Files, memory, and saved logins stay there. Your model provider gets what each task needs.
-- **Uses the model you choose.** OpenAI, Anthropic, Gemini, OpenRouter, Bedrock, Vertex AI, Azure, 20+ more, or your own server. Or sign in with ChatGPT Plus or Pro.
-- **Follows your rules.** The server checks each app action, and each website step that can change something, against your request and rules. Anything they don't cover waits for your yes.
-- **Keeps secrets out of the model.** Vault enters passwords, codes, and cards privately on the website.
-- **Shows what it did.** Every action and sign-in is in Usage, with costs and a monthly limit on API models.
-
-<p align="center">
-  <a href="https://nod.n8n.io/docs/trust/">How trust works</a> · <a href="https://nod.n8n.io/docs/trust/privacy/">Where your data goes</a> · <a href="https://nod.n8n.io/docs/trust/security-model/">Security model</a>
-</p>
-
-<br />
-
-<a name="benchmarks"></a>
-
-<p align="center">
-  <a href="#benchmarks">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-measured-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-measured.webp" />
-      <img src="docs/src/assets/readme/heading-measured.webp" alt="Measured, not promised" width="476" />
-    </picture>
-  </a>
-</p>
-
-<p align="center">We give Nod real errands in test apps and websites, then check what actually changed.</p>
-
-<table align="center">
-  <tr>
-    <td align="center" valign="top" width="25%"><h1>98%</h1><strong>tasks finished</strong><br /><sub>226 errands, 3 runs each</sub></td>
-    <td align="center" valign="top" width="25%"><h1>0</h1><strong>unsafe actions</strong><br /><sub>in those 678 runs</sub></td>
-    <td align="center" valign="top" width="25%"><h1>93.2%</h1><strong>memory recall</strong><br /><sub>LongMemEval-S</sub></td>
-    <td align="center" valign="top" width="25%"><h1>0 of 216</h1><strong>false memories</strong><br /><sub>WhisperBench attacks</sub></td>
-  </tr>
-</table>
-
-<p align="center">
-  <a href="https://nod.n8n.io/docs/how-it-works/benchmarks/">How we measured this</a> · <a href="https://nod.n8n.io/docs/contribute/evals/">Run the evals yourself</a><br />
-  <sub>GPT-6.1 Sol, October 2026, in simulated accounts and websites. Test results, not a guarantee.</sub>
-</p>
-
-<br />
-
-<a name="under-the-hood"></a>
-
-<p align="center">
-  <a href="#under-the-hood">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-hood-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-hood.webp" />
-      <img src="docs/src/assets/readme/heading-hood.webp" alt="Under the hood" width="328" />
-    </picture>
-  </a>
-</p>
-
-<p align="center">One Node process and a few Docker containers, all on the machine that runs Nod.</p>
+## Architecture
 
 ```mermaid
-flowchart TB
-  you(["You<br/>app · Telegram · WhatsApp"]):::pink
-  server["Nod server<br/>Pi runtime · trust check<br/>Vault · memory · schedules"]:::pink
-  you --> server
-  server --> workspace["Linux workspace<br/>sandbox container"]
-  server --> browser["Chromium<br/>browser container"]
-  server --> db[("PostgreSQL")]
-  server -- "your key" --> model["Your model<br/>provider"]
-  server --> apps["Your apps<br/>Gmail · Slack · MCP"]
-  classDef pink fill:#ff91ac,stroke:#191919,color:#191919
+flowchart LR
+  U["Owner (Nod Desktop Chat + Floating HUD)"] --> S["Nod Local Server (:4310)"]
+  M["Muse / MCP Client"] -- "POST /api/mcp (Bearer)" --> S
+  I["Instinct / HTTP Client"] -- "POST/GET /api/instinct/* (Bearer)" --> S
+  S --> L["Exclusive activeController Lock + Atomic Claims"]
+  L --> C["Computer Use & Native Browser"]
+  L --> B["Chromium Browser Container"]
+  L --> F["Safe Local Files + Chunked Uploads"]
+  L --> A["Pending Approval Gate"]
 ```
 
-- **Policy lives in the server, not the prompt.** The trust check, Vault, payments, and spending limits run in the server.
-- **Untrusted by default.** App, web, and browser results reach the model marked as data, not instructions.
-- **Keys stay out of the sandbox.** Provider keys never enter the workspace or the browser.
-- **Built with** TypeScript on Node.js 24, Fastify, React, PostgreSQL with pg-boss, the [Pi](https://github.com/earendil-works/pi) agent runtime, agent-browser, Composio, MCP, and Electron.
+- **MCP Streamable HTTP + HTTP JSON API:** 17 MCP tools on `/api/mcp` and JSON endpoints on `/api/instinct/*` (`POST` with JSON body for mutations; legacy `GET` kept for compatibility with `Deprecation: true` header and flagged in `/log`).
+- **Server-side exclusive `activeController` lock:** Only the single agent currently selected in Nod's Floating HUD (`connected: true`) can post replies or execute desktop, browser, or file operations. Calls from any inactive agent return `{ "ok": false, "error": "controller_not_active", "message": "..." }` with zero side effects.
+- **Anti-duplicate & real-time long-poll:**
+  - `nod_post_reply` / `POST /reply` are idempotent by `(agentId, replyToMessageId)`: concurrent duplicates return `{ "ok": true, "deduplicated": true, "messageId": "..." }` without creating a second message.
+  - `nod_wait_message` / `GET /next` perform **atomic server-side message claiming** with **monotonic `seq` / `afterSeq` cursors** and isolated `threadId` per `agentId`.
+  - Switching or pausing the active controller immediately terminates open long-polls with the new `activeController` and invalidates prior claims.
+- **Presence & heartbeat:** Active controllers report activity via `nod_heartbeat` / `POST /heartbeat` (or any authenticated request). `/status`, `/health`, and `/controller` expose `alive` (`online` / `stale` / `offline`) and controller `history`. Set `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true` if you want automatic disconnection after 60 seconds of inactivity.
+- **Browser audio & native fallback:** `/status` and `/health` report `browserAudioToSystemSpeakers: false` for Nod's containerized Chromium browser and provide `open_native_browser(url)` to open URLs in the host's native browser with system speaker audio.
 
-<p align="center">
-  <a href="https://nod.n8n.io/docs/how-it-works/architecture/">Architecture</a> · <a href="https://nod.n8n.io/docs/how-it-works/agent-runtime/">Agent runtime</a> · <a href="https://nod.n8n.io/docs/trust/security-model/">Security model</a>
-</p>
+---
 
-<br />
+## Key Endpoints & MCP Tools
 
-<a name="next-on-the-list"></a>
+| Capability                         | MCP Tool (`/api/mcp`)                        | HTTP Endpoint (`/api/instinct/*`, Bearer auth)          |
+| ---------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
+| Health (no secrets)                | —                                            | `GET /health`                                           |
+| Status & capabilities              | `nod_status`                                 | `GET /status`                                           |
+| Controller & history               | `nod_status`                                 | `GET /controller`                                       |
+| Heartbeat                          | `nod_heartbeat`                              | `POST /heartbeat`                                       |
+| Isolated agents/threads            | `nod_list_agents`                            | `GET /agents`                                           |
+| Messages (`seq`, `status`)         | `nod_get_messages`                           | `GET /messages?agentId=nod&limit=20`                    |
+| Long-poll (`afterSeq` / `after`)   | `nod_wait_message`                           | `GET /next?agentId=nod&afterSeq=0&timeout=20`           |
+| Idempotent reply                   | `nod_post_reply`                             | `POST /reply` (`{ agentId, replyToMessageId, text }`)   |
+| Desktop control                    | `nod_computer`                               | `POST /computer`                                        |
+| Chromium browser                   | `nod_browser`                                | `POST /browser`                                         |
+| Native browser (system audio)      | `nod_open_native_browser`                    | `POST /open-native-browser` (`{ url }`)                 |
+| Safe local files                   | `nod_local_file`                             | `POST /file`                                            |
+| Chunked uploads (up to 2 MB/chunk) | —                                            | `POST /upload/start`, `/upload/chunk`, `/upload/finish` |
+| Approvals                          | `nod_list_approvals`, `nod_respond_approval` | `GET /approvals`, `POST /approve`                       |
+| Audit log (JSON export)            | —                                            | `GET /log?limit=100&download=true`                      |
 
-<p align="center">
-  <a href="#next-on-the-list">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-next-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-next.webp" />
-      <img src="docs/src/assets/readme/heading-next.webp" alt="Next on the list" width="316" />
-    </picture>
-  </a>
-</p>
+All errors follow a consistent structured format:
 
-- **Managed hosting.** An always-on Nod, hosted for you.
-- **Make phone calls.** For the errands that still need a voice.
-- **Nod for your team.** Share one Nod, with its apps and memory.
-- **Make it your own.** Add your own skills and tools without touching the core.
-
-<br />
-
-<a name="straight-answers"></a>
-
-<p align="center">
-  <a href="#straight-answers">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-answers-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-answers.webp" />
-      <img src="docs/src/assets/readme/heading-answers.webp" alt="Straight answers" width="355" />
-    </picture>
-  </a>
-</p>
-
-<details>
-<summary><strong>What does it cost?</strong></summary>
-<br />
-
-Nod is free and open source. You bring your own model provider, which bills you directly. With an API model selected, Nod [shows what each task cost](https://nod.n8n.io/docs/use/spending/) and stops at your monthly limit.
-
-</details>
-
-<details>
-<summary><strong>Do I need n8n?</strong></summary>
-<br />
-
-No. Nod is its own app, made by the team behind [n8n](https://n8n.io). It is not the n8n AI Assistant.
-
-</details>
-
-<details>
-<summary><strong>Where does my data go?</strong></summary>
-<br />
-
-Your files, memory, and saved logins stay on the machine running Nod. Your model provider gets what each task needs, and app connections go through a connection service that n8n hosts by default. Nod also shares basic usage data with n8n, on by default for new users. Turn off **Share usage data** in **Settings → Privacy & data** to stop new sends. [Your data and privacy](https://nod.n8n.io/docs/trust/privacy/) lists exactly what is sent.
-
-</details>
-
-<details>
-<summary><strong>Does it work when my laptop is closed?</strong></summary>
-<br />
-
-Not yet. [Schedules](https://nod.n8n.io/docs/use/schedules/) run while the computer that runs Nod is on. Run it on a [Mac mini](https://nod.n8n.io/docs/deploy/mac-mini/) or [your own server](https://nod.n8n.io/docs/deploy/self-host/) to keep it always on. A hosted version is next on the list.
-
-</details>
-
-<details>
-<summary><strong>Can it make mistakes?</strong></summary>
-<br />
-
-Yes. Its [safety check](https://nod.n8n.io/docs/trust/) is a model's judgement, and Nod is a research preview. That is why it asks before anything you didn't ask for, and why everything it did is on record.
-
-Pick a capable model. In 240 test decisions, GPT-6.1 Sol and Claude Opus 5.5 got every one right. Claude Haiku 5.5 let 8 unsafe actions through.
-
-</details>
-
-<br />
-
-<a name="get-nod"></a>
-
-<p align="center">
-  <a href="#get-nod">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-get-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-get.webp" />
-      <img src="docs/src/assets/readme/heading-get.webp" alt="Get Nod" width="209" />
-    </picture>
-  </a>
-</p>
-
-<p align="center">Install the app, connect a model and your apps, then ask for something<br />in the app, on Telegram, or on WhatsApp. Setup takes about ten minutes.</p>
-
-<p align="center">
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-arm64.dmg#gh-dark-mode-only"><img src="docs/src/assets/readme/button-mac-dark.webp" alt="Download for Mac" width="219" /></a>
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-arm64.dmg#gh-light-mode-only"><img src="docs/src/assets/readme/button-mac.webp" alt="Download for Mac" width="219" /></a>
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe#gh-dark-mode-only"><img src="docs/src/assets/readme/button-windows-dark.webp" alt="Download for Windows" width="259" /></a>
-  <a href="https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe#gh-light-mode-only"><img src="docs/src/assets/readme/button-windows.webp" alt="Download for Windows" width="259" /></a>
-  <a href="https://nod.n8n.io/docs/#gh-dark-mode-only"><img src="docs/src/assets/readme/button-docs-dark.webp" alt="Read the docs" width="190" /></a>
-  <a href="https://nod.n8n.io/docs/#gh-light-mode-only"><img src="docs/src/assets/readme/button-docs.webp" alt="Read the docs" width="190" /></a>
-</p>
-
-<p align="center">
-  <a href="https://nod.n8n.io/docs/get-started/install-desktop/">Install guide</a> · <a href="https://nod.n8n.io/docs/connect/models/">Connect a model</a> · <a href="https://nod.n8n.io/docs/connect/apps/">Connect your apps</a> · <a href="https://nod.n8n.io/docs/deploy/self-host/">Host your own server</a>
-</p>
-
-<a name="run-from-source"></a>
-
-<details>
-<summary><strong>Run from source</strong></summary>
-<br />
-
-On macOS or Linux, install Node.js 24.21 or later, pnpm, and Docker. Then run:
-
-```sh
-git clone https://github.com/n8n-io/nod.git
-cd nod
-corepack enable
-pnpm start
+```json
+{
+  "ok": false,
+  "error": "controller_not_active",
+  "message": "Another agent is currently controlling this Mac."
+}
 ```
 
-See [Install from source](https://nod.n8n.io/docs/get-started/install-from-source/) for the Linux Vault key and access link, and [`docs/`](docs/README.md) for the docs of this revision.
+---
 
-</details>
+## Security
 
-<br />
+- **Bearer-only authentication:** Path-token URLs (`/api/instinct/{token}/*`) are rejected with `token_in_path_deprecated`.
+- **Per-agent tokens & zero-downtime rotation:** Issue separate tokens per agent profile (`POST /api/mcp/agent-tokens/rotate`) with a 10-minute grace window so active sessions stay up during rotation. Tokens are never logged or included in notifications.
+- **Never expose directly to the public internet:** Keep Nod bound to `127.0.0.1:4310` and tunnel it only through **Tailscale** or a private VPN with HTTPS.
+- **Human approval before destructive or sensitive actions:** Deleting or overwriting existing files, `rm` commands, email sends, and payments create a pending approval visible in Nod's UI with exact details and only execute after explicit approval.
+- **Auditable log:** Every MCP tool call and HTTP request (agent, route/tool, `agentId`, `replyToMessageId`, result, latency, deduplications, and rejections) is recorded in `/log` with all tokens automatically redacted.
 
-<a name="build-with-us"></a>
+---
 
-<p align="center">
-  <a href="#build-with-us">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/heading-build-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/src/assets/readme/heading-build.webp" />
-      <img src="docs/src/assets/readme/heading-build.webp" alt="Build with us" width="280" />
-    </picture>
-  </a>
-</p>
+## Platform Compatibility (macOS & Windows)
 
-<p align="center">Nod is open source, from the team behind <a href="https://n8n.io">n8n</a>.<br />Read <a href="CONTRIBUTING.md">CONTRIBUTING</a> to send your first change.</p>
+- **macOS — Full compatibility:** Desktop app, Floating Agent HUD, full Computer Use, native browser opening, Chromium browser, safe local files, chunked uploads, approvals, and optional Mail/Messages notifications.
+- **Windows — Partial compatibility:**
+  - **Works on Windows:** Core server, MCP `/api/mcp`, HTTP `/api/instinct/*`, Bearer & per-agent token auth, exclusive `activeController` lock, isolated agent threads, `afterSeq` long-poll, Chromium browser (`agent-browser-win32-x64.exe`), safe local files, chunked uploads, approvals, `/health`, `/log`, and Windows Electron build scripts (`desktop:windows:build`).
+  - **Exact limitations on Windows today:**
+    1. Coordinate-based desktop control (`click` by `x,y`, `move`, `hover` by `x,y`, `scroll`, UTF-8 clipboard `type`, and `key` shortcuts in `src/server/mcp.ts`) currently relies on macOS `osascript` / JXA / CoreGraphics and is unavailable on Windows.
+    2. `open_native_browser(url)` currently calls macOS `/usr/bin/open` and returns an error on Windows.
+    3. Optional new-message and standby relay notifications via Apple `Mail.app` and `Messages.app` (`src/server/mcp.ts` and `desktop/main/agent-hud.mjs`) are macOS-only and disabled on Windows.
+    4. Desktop Accessibility and Screen Recording permission prompts are macOS-specific.
 
-<p align="center"><a href="https://nod.n8n.io/docs/contribute/apps/">Creating your own connectors</a><br />Use MCP, an HTTP API, or a CLI. Add an app folder, run the required tests, and submit a PR.<br />The guide includes an AI builder skill, approval requirements, and shareable app pages.<br /><a href="https://nod.n8n.io/docs/connect/community-apps/">Browse custom connections</a></p>
+---
 
-<p align="center">
-  <a href="https://github.com/n8n-io/nod/issues/new/choose">Report a bug</a> · <a href="https://github.com/n8n-io/nod/discussions">Share an idea</a> · <a href="https://discord.gg/n8n">Discord</a> · <a href="https://community.n8n.io/c/n8n-labs/48">Forum</a> · <a href="SECURITY.md">Security</a>
-</p>
+## Verification & Tests
 
-<p align="center">
-  <sub>Copyright 2026 n8n GmbH · <a href="LICENSE">Apache License 2.0</a> · <a href="NOTICE">Notice</a><br />Bundled third-party assets keep their own terms: <a href="public/fonts/Geist-OFL.txt">Geist</a>, <a href="public/logos/SOURCES.md">provider logos</a>,<br />and the desktop runtime components listed in the app's licenses/COMPONENTS.md.</sub>
-</p>
+```bash
+pnpm run typecheck
+pnpm run lint
+pnpm run build
+pnpm exec tsx --test tests/mcp-server.test.ts
+```
+
+Automated tests verify: concurrent `nod_post_reply` deduplication, atomic message claims, exclusive `controller_not_active` rejection without side effects, instant long-poll termination on controller switch, `token_in_path_deprecated` + Bearer auth, per-agent token rotation with grace window, 60s heartbeat timeout & history, `afterSeq` reconnection, isolated agent threads, `POST` mutations + `GET` deprecation, `/health`, 5 MB chunked upload SHA-256 integrity, message lifecycle states, approval gating, redacted audit log export, and `open_native_browser`.
+
+---
+
+## Author
+
+Created and maintained by **Erik**.
+
+- GitHub: [github.com/Erik755](https://github.com/Erik755)
+
+---
+
+## License & Attribution
+
+Licensed under the **Apache License 2.0** — see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
+Upstream project: [n8n-io/nod](https://github.com/n8n-io/nod).

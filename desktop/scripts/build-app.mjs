@@ -11,6 +11,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
@@ -148,6 +149,7 @@ configuration.nodBuild = {
   source: await sourceRevision(),
   builtAt: new Date().toISOString(),
   modified: Boolean(await run('/usr/bin/git', ['-C', root, 'status', '--porcelain'])),
+  autoUpdate: signed,
   ...(release ? { runtime: release.id } : {}),
   ...(updateSourceUrl ? { updateSourceUrl } : {}),
   ...buildOptions,
@@ -195,6 +197,8 @@ const paths = await packager({
     LSMinimumSystemVersion: minimumSystemVersion,
     ElectronSquirrelPreventDowngrades: true,
     NSMicrophoneUsageDescription: 'Nod uses your microphone when you record a voice message.',
+    NSAppleEventsUsageDescription:
+      'Nod uses Mail or Messages to notify your connected external agent of new chat messages.',
   },
 });
 const application = join(paths[0], `${configuration.productName}.app`);
@@ -203,12 +207,37 @@ await run('/usr/libexec/PlistBuddy', [
   `Set :CFBundleDisplayName ${configuration.productName}`,
   join(application, 'Contents/Info.plist'),
 ]);
+const helperFrameworks = join(application, 'Contents/Frameworks');
+for (const entry of await readdir(helperFrameworks).catch(() => [])) {
+  if (!entry.endsWith('.app')) continue;
+  const helperPlist = join(helperFrameworks, entry, 'Contents/Info.plist');
+  await run('/usr/libexec/PlistBuddy', [
+    '-c',
+    'Add :NSAppleEventsUsageDescription string Nod uses Mail or Messages to notify your connected external agent of new chat messages.',
+    helperPlist,
+  ]).catch(() => {});
+}
 await rename(engine, join(application, 'Contents', 'Resources', 'engine'));
 const licenses = join(application, 'Contents', 'Resources', 'licenses');
 await mkdir(licenses, { recursive: true });
 for (const name of ['LICENSE', 'LICENSES.chromium.html'])
   await copy(join(paths[0], name), join(licenses, name));
 await copyAgentDesktop(application);
+if (!signed) {
+  for (const candidate of [
+    join(homedir(), '.local', 'bin', 'cloudflared'),
+    '/opt/homebrew/bin/cloudflared',
+    '/usr/local/bin/cloudflared',
+  ]) {
+    try {
+      await access(candidate, constants.X_OK);
+      const binDir = join(application, 'Contents', 'Resources', 'bin');
+      await mkdir(binDir, { recursive: true });
+      await cp(candidate, join(binDir, 'cloudflared'));
+      break;
+    } catch {}
+  }
+}
 let nativeBinaries;
 let applicationNotarization;
 await hardenElectron(application);

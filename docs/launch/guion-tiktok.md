@@ -1,0 +1,53 @@
+# Guion TikTok / Reels / Shorts (45–60 segundos)
+
+**Ángulo:** "Muse Desktop no está disponible en México — así conecté Muse e Instinct a Nod sin API key"
+
+---
+
+### [0:00 – 0:06] HOOK (a cámara + pantalla de fondo)
+
+**Texto en pantalla:** `Muse Desktop NO llega a México… así que lo conecté igual 🇲🇽`
+**Voz:**
+
+> "Muse Desktop todavía no está disponible en México… y si quieres usar Nod de n8n en tu Mac, normalmente te pide una API key que quema dólares rapidísimo con cada captura de pantalla."
+
+### [0:06 – 0:15] LA SOLUCIÓN (mostrar Nod abierto sin API key + HUD flotante)
+
+**Texto en pantalla:** `Fork open-source: nod-no-apikey (0 API keys)`
+**Voz:**
+
+> "Así que modifiqué el fork open-source de Nod para que funcione **sin ninguna API key adentro**, y puedas conectar directo tu suscripción de **Muse**, **Instinct** o cualquier agente MCP."
+
+### [0:15 – 0:30] DEMO EN VIVO (mostrar cambio en HUD + mensaje en Nod + acción ejecutándose)
+
+**Texto en pantalla:** `1 clic para cambiar entre Muse e Instinct`
+**Voz:**
+
+> "Mira cómo funciona: arriba tengo una ventanita flotante donde elijo **un solo agente activo** a la vez — así nunca se pisan. Escribo directo en el chat de Nod, le llega al instante por long-poll, y el agente puede abrir apps, usar el navegador o crear archivos en mi Mac."
+
+### [0:30 – 0:42] SEGURIDAD (mostrar tarjeta de aprobación en pantalla)
+
+**Texto en pantalla:** `Sin aprobación tuya, NO borra nada 🔒`
+**Voz:**
+
+> "Y ojo con la seguridad: cada agente tiene su propio token Bearer —nunca en la URL—, corre sobre Tailscale privado, y si intenta borrar o sobrescribir un archivo, Nod lo frena y te pide aprobación en pantalla."
+
+### [0:42 – 0:52] CIERRE + CTA
+
+**Texto en pantalla:** `github.com/Erik755/nod-no-apikey (Apache-2.0)`
+**Voz:**
+
+> "Lo dejé open-source en mi GitHub —el link está en mi perfil—, es un fork no oficial de `n8n-io/nod` sin afiliación con n8n, Meta ni Instinct. Funciona completo en Mac y parcialmente en Windows. Comenta **NOD** si quieres ver cómo configurarlo en 3 pasos."
+
+---
+
+### Descripción sugerida para el video
+
+Muse Desktop todavía no está disponible en México, así que armé `nod-no-apikey`: un fork open-source (Apache-2.0) de `n8n-io/nod` para conectar Muse, Instinct o cualquier agente MCP por suscripción sin pagar API key por uso.
+
+Repo: https://github.com/Erik755/nod-no-apikey
+Autor: Erik (https://github.com/Erik755)
+
+_Fork no oficial de `n8n-io/nod`. Sin afiliación con n8n, Meta ni Instinct. Cada usuario conecta su propia cuenta bajo los términos de cada servicio._
+
+#ai #mcp #n8n #automatizacion #mexico #opensource #macos #agentesia

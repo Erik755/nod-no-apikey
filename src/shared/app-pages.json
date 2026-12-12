@@ -9,6 +9,7 @@
   "/settings": "Settings",
   "/settings/notifications": "Settings > Notifications",
   "/settings/models": "Settings > Models",
+  "/settings/mcp": "Settings > MCP Agent",
   "/settings/voice": "Settings > Voice & audio",
   "/settings/memory": "Settings > Memory",
   "/settings/computer-use": "Settings > Computer use",

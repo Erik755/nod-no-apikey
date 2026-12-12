@@ -16,7 +16,7 @@ import { TaskMark } from './task-mark';
 import { ChatBot, botIdOf, botPath, focusMessage } from '../lib/bots';
 import { navigate } from '../lib/navigation';
 import { createPortal } from 'react-dom';
-import { CalendarClock, Copy, Check, CornerUpLeft, Ellipsis, SmilePlus } from './icons';
+import { CalendarClock, Copy, Check, CornerUpLeft, Ellipsis, SmilePlus, Trash2 } from './icons';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeRaw from 'rehype-raw';
@@ -481,6 +481,7 @@ export const MessageBubble = memo(function MessageBubble({
   streaming = false,
   arriving = false,
   onReply,
+  onDelete,
   onRetry,
   modelRecovery,
   onAnswer,
@@ -514,6 +515,7 @@ export const MessageBubble = memo(function MessageBubble({
   streaming?: boolean;
   arriving?: boolean;
   onReply?(quote?: string): void;
+  onDelete?(): Promise<void> | void;
   onRetry?(): void;
   modelRecovery?: ModelRecovery;
   onAnswer?: AnswerChoicesProps['onAnswer'];
@@ -822,7 +824,8 @@ export const MessageBubble = memo(function MessageBubble({
     x: number;
     y: number;
   } | null>(null);
-  const canOpenMenu = !streaming && Boolean(onReply || canCopy || message.role === 'assistant');
+  const canOpenMenu =
+    !streaming && Boolean(onReply || onDelete || canCopy || message.role === 'assistant');
   const holdListeners = useRef(false);
   const cancelHold = useCallback(() => {
     if (hold.current) clearTimeout(hold.current.timer);
@@ -1215,6 +1218,27 @@ export const MessageBubble = memo(function MessageBubble({
                     {formatTime(message.createdAt, dateFormat)}
                   </time>
                 </Tooltip>
+                {message.role === 'user' && message.mcpStatus && (
+                  <span
+                    className="message-time"
+                    data-mcp-status={message.mcpStatus}
+                    title={
+                      message.mcpClaimedBy
+                        ? `Estado: ${message.mcpStatus} (${message.mcpClaimedBy})`
+                        : `Estado: ${message.mcpStatus}`
+                    }
+                  >
+                    {message.mcpStatus === 'received'
+                      ? 'Recibido'
+                      : message.mcpStatus === 'claimed'
+                        ? `Atendiendo${message.mcpClaimedBy ? ` (${message.mcpClaimedBy})` : ''}`
+                        : message.mcpStatus === 'answered'
+                          ? 'Respondido'
+                          : message.mcpStatus === 'action_done'
+                            ? 'Hecho'
+                            : 'Error'}
+                  </span>
+                )}
                 <div className="message-actions" role="group" aria-label="Message actions">
                   {onReply && (
                     <Tooltip content="Reply">
@@ -1313,6 +1337,18 @@ export const MessageBubble = memo(function MessageBubble({
                         ) : (
                           <Copy size={17} aria-hidden="true" />
                         )}
+                      </button>
+                    </Tooltip>
+                  )}
+                  {onDelete && (
+                    <Tooltip content="Delete message">
+                      <button
+                        type="button"
+                        className="message-trigger message-delete-trigger"
+                        aria-label="Delete message"
+                        onClick={() => void onDelete()}
+                      >
+                        <Trash2 size={16} aria-hidden="true" />
                       </button>
                     </Tooltip>
                   )}
@@ -1458,6 +1494,12 @@ export const MessageBubble = memo(function MessageBubble({
                   </ActionMenuItem>
                 )}
               </>
+            )}
+            {onDelete && (
+              <ActionMenuItem onClick={() => void onDelete()}>
+                <Trash2 size={16} aria-hidden="true" />
+                Delete message
+              </ActionMenuItem>
             )}
           </ActionMenuPopup>
         </Menu.Root>

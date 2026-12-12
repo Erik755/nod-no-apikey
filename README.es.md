@@ -1,0 +1,149 @@
+# nod-no-apikey — Controla Nod con Muse, Instinct o cualquier Agente IA Externo (sin API Key)
+
+**El [n8n-io/nod](https://github.com/n8n-io/nod) original exige una API key de pago por uso. `nod-no-apikey` convierte a Nod en un motor de ejecución local que puedes controlar directamente con tus agentes de suscripción (como Muse o Instinct) vía MCP y HTTP — sin necesidad de API key dentro de Nod.**
+
+> [!NOTE]
+> Fork no oficial de [n8n-io/nod](https://github.com/n8n-io/nod). Sin afiliación con n8n, Meta ni Instinct. Cada usuario conecta su propia cuenta y es responsable de cumplir los términos de cada servicio.
+
+🇺🇸 [Read in English (`README.md`)](./README.md)
+
+<!-- DEMO_PLACEHOLDER: Inserta aquí el GIF demo de 30 segundos -->
+
+> **Demo (GIF de 30 segundos):** _Espacio reservado para el GIF de 30 segundos mostrando el selector flotante (Muse / Instinct), un mensaje en Nod sin API key y una acción local con aprobación previa._
+
+---
+
+## ¿Por qué existe este fork? (Comparativa de costos)
+
+Usar un agente de _computer use_ con capturas de pantalla, árboles de interfaz y ciclos de varios pasos consume tokens muy rápido con APIs de pago por uso. Si ya pagas una suscripción económica —o vives en un país como México donde Muse Desktop aún no está disponible— `nod-no-apikey` te permite conectar tu agente en la nube directamente a tu equipo local a través de Nod.
+
+| Concepto                           | API Key por uso (Nod original)                                        | Suscripción externa (`nod-no-apikey`)                                  |
+| ---------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| **Modelo de cobro**                | Por token de entrada/salida (capturas y reintentos disparan el costo) | Suscripción mensual fija que ya pagas                                  |
+| **Costo en automatización diaria** | Variable e impredecible (\$30–\$200+ USD/mes)                         | Costo fijo predecible                                                  |
+| **API key dentro de Nod**          | Obligatoria                                                           | **No requerida (`llmReady: false` funciona nativamente)**              |
+| **Múltiples agentes**              | Un solo modelo configurado                                            | **Selector en vivo (HUD flotante)** entre Muse, Instinct, Claude, etc. |
+| **Disponibilidad regional**        | Sujeta a facturación de API                                           | Funciona desde cualquier país donde tengas acceso a tu agente          |
+
+---
+
+## Instalación en 3 pasos
+
+### Paso 1 — Clonar e instalar
+
+Requiere **Node.js 24+** y **pnpm 10+**.
+
+```bash
+git clone https://github.com/Erik755/nod-no-apikey.git
+cd nod-no-apikey
+pnpm install
+cp .env.example .env
+```
+
+### Paso 2 — Generar tu propio token Bearer
+
+Genera un token aleatorio de 256 bits y colócalo en `.env` como `NOD_MCP_TOKEN` (una vez activo, también puedes emitir tokens dedicados por agente con `POST /api/mcp/agent-tokens/rotate`):
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
+
+Pega el valor generado en `.env`:
+
+```env
+NOD_MCP_TOKEN=reemplaza-con-tu-token-generado
+```
+
+> Nunca pongas tokens en la URL (`/api/instinct/{token}/*` se rechaza con `token_in_path_deprecated`). Envíalos siempre en el header `Authorization: Bearer`.
+
+### Paso 3 — Arrancar Nod y conectar tu agente
+
+```bash
+pnpm run dev
+```
+
+Abre **Settings → MCP Agent** dentro de Nod para copiar la configuración lista para pegar, exponiendo el puerto `4310` únicamente por un túnel HTTPS privado (como Tailscale o VPN):
+
+- **Clientes MCP (Muse, Claude, Codex, Cursor, etc.):**
+  - URL: `https://tu-tunel-privado/api/mcp`
+  - Transporte: **Streamable HTTP**
+  - Header: `Authorization: Bearer TU_TOKEN_DE_AGENTE`
+  - Header opcional: `X-Agent-Name: Muse`
+- **Clientes HTTP JSON:**
+  - URL base: `https://tu-tunel-privado/api/instinct`
+  - Header: `Authorization: Bearer TU_TOKEN_DE_AGENTE`
+  - Salud pública (sin datos sensibles): `GET https://tu-tunel-privado/health`
+
+---
+
+## Arquitectura
+
+```mermaid
+flowchart LR
+  U["Usuario (Chat Nod + HUD Flotante)"] --> S["Servidor Local Nod (:4310)"]
+  M["Muse / Cliente MCP"] -- "POST /api/mcp (Bearer)" --> S
+  I["Instinct / Cliente HTTP"] -- "POST/GET /api/instinct/* (Bearer)" --> S
+  S --> L["Candado Exclusivo activeController + Reclamo Atómico"]
+  L --> C["Computer Use y Navegador Nativo"]
+  L --> B["Navegador Chromium de Nod"]
+  L --> F["Archivos Seguros + Subida por Chunks"]
+  L --> A["Aprobación Humana Pendiente"]
+```
+
+- **MCP Streamable HTTP + API HTTP:** 17 herramientas MCP en `/api/mcp` y API JSON en `/api/instinct/*` (`POST` con JSON para mutaciones; `GET` se conserva por compatibilidad con header `Deprecation: true` y marcado `deprecated` en `/log`).
+- **Control exclusivo por `activeController`:** solo el agente seleccionado en el HUD flotante (`connected: true`) puede responder o ejecutar acciones de escritorio, navegador o archivos. Cualquier otro agente recibe `{ "ok": false, "error": "controller_not_active", "message": "..." }` sin efectos secundarios.
+- **Anti-duplicados y long-poll confiable:**
+  - Idempotencia por `(agentId, replyToMessageId)` en `nod_post_reply` y `/reply` (`deduplicated: true` si ya existe respuesta).
+  - Reclamo atómico de mensajes y cursor monotónico `seq` / `afterSeq` en `nod_wait_message` y `/next`, con hilos (`threadId`) aislados por `agentId`.
+  - Al cambiar o pausar el controlador, los long-polls del controlador anterior terminan de inmediato con el nuevo `activeController` e invalidan sus reclamos.
+- **Presencia y heartbeat:** los controladores reportan actividad vía `nod_heartbeat` / `POST /heartbeat` (o cualquier petición autenticada). `/status`, `/health` y `/controller` exponen `alive` (`online` / `stale` / `offline`) e historial (`history`). Si deseas desconexión automática a los 60 s sin actividad, activa `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true`.
+- **Navegador y audio:** `/status` y `/health` indican `browserAudioToSystemSpeakers: false` para el navegador Chromium en contenedor e incluyen `open_native_browser(url)` para abrir enlaces en el navegador nativo con audio por las bocinas del sistema.
+
+---
+
+## Seguridad
+
+- **Solo `Authorization: Bearer`:** las rutas con token en la URL (`/api/instinct/{token}/*`) se rechazan con `token_in_path_deprecated`.
+- **Tokens individuales por agente con rotación sin cortes:** emite tokens separados por perfil (`POST /api/mcp/agent-tokens/rotate`) con ventana de gracia de 10 minutos para no tumbar la conexión activa. Nunca se registran tokens en `/log` ni en avisos.
+- **No exponer a internet sin VPN/Tailscale:** mantén Nod en `127.0.0.1:4310` y accede únicamente mediante **Tailscale** o una VPN privada con HTTPS.
+- **Confirmación antes de borrar archivos, pagar o enviar correo:** borrar o sobrescribir archivos existentes, comandos `rm`, envíos de correo o pagos crean una aprobación pendiente visible en la app con el detalle exacto y solo se ejecutan tras tu confirmación.
+- **Bitácora auditable:** `GET /api/instinct/log?download=true` exporta en JSON el historial completo (agente, ruta/herramienta, `agentId`, `replyToMessageId`, resultado, duración, deduplicaciones y rechazos) sin tokens.
+
+---
+
+## Compatibilidad de plataformas (macOS y Windows)
+
+- **macOS — Compatibilidad completa:** app de escritorio, HUD flotante, Computer Use completo, navegador nativo, navegador Chromium, archivos seguros, subida por chunks, aprobaciones y avisos opcionales por Mail/Messages.
+- **Windows — Compatibilidad parcial:**
+  - **Funciona en Windows:** servidor MCP (`/api/mcp`), API HTTP (`/api/instinct/*`), autenticación Bearer y tokens por agente, candado exclusivo `activeController`, hilos aislados, `afterSeq`, navegador Chromium (`agent-browser-win32-x64.exe`), archivos locales seguros, subida por chunks, aprobaciones, `/health`, `/log` y scripts de empaquetado Electron (`desktop:windows:build`).
+  - **Limitaciones exactas en Windows hoy:**
+    1. El control de escritorio por coordenadas (`click` por `x,y`, `move`, `hover` por `x,y`, `scroll`, escritura UTF-8 por portapapeles `type` y atajos `key` en `src/server/mcp.ts`) usa `osascript` / JXA / CoreGraphics de macOS y no está disponible en Windows.
+    2. `open_native_browser(url)` invoca `/usr/bin/open` de macOS y devuelve error en Windows.
+    3. Los avisos opcionales por Apple `Mail.app` y `Messages.app` (`src/server/mcp.ts` y `desktop/main/agent-hud.mjs`) son exclusivos de macOS y quedan desactivados en Windows.
+    4. Los flujos de permisos de Accesibilidad y Grabación de pantalla en el onboarding son específicos de macOS.
+
+---
+
+## Verificación y pruebas
+
+```bash
+pnpm run typecheck
+pnpm run lint
+pnpm run build
+pnpm exec tsx --test tests/mcp-server.test.ts
+```
+
+---
+
+## Autor
+
+Creado y mantenido por **Erik**.
+
+- GitHub: [github.com/Erik755](https://github.com/Erik755)
+
+---
+
+## Licencia y atribución
+
+Licenciado bajo **Apache License 2.0** — consulta [`LICENSE`](./LICENSE) y [`NOTICE`](./NOTICE).
+Proyecto original: [n8n-io/nod](https://github.com/n8n-io/nod).

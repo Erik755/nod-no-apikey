@@ -1,0 +1,361 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+export type McpMessageLifecycleState =
+  'received' | 'claimed' | 'answered' | 'action_done' | 'failed';
+
+export interface McpMessageSummary {
+  id: string;
+  seq: number;
+  threadId: string;
+  role: string;
+  text: string;
+  turnId: string | null;
+  botId: string | null;
+  agentId: string;
+  agentName: string;
+  status?: McpMessageLifecycleState;
+  claimedBy?: string | null;
+  createdAt: string;
+}
+
+export interface McpAgentSummary {
+  agentId: string;
+  agentName: string;
+  isDefault: boolean;
+  job: string;
+  threadId: string;
+  lastMessage: {
+    id: string;
+    role: string;
+    text: string;
+    createdAt: string;
+  } | null;
+}
+
+export interface McpTurnSummary {
+  id: string;
+  status: string;
+  source: string;
+  channel: string;
+  botId: string | null;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface McpPendingApproval {
+  id: string;
+  turnId: string;
+  confirmationMessageId: string | null;
+  action: string;
+  title: string | null;
+  question: string | null;
+  args: unknown;
+  createdAt: string;
+}
+
+export interface McpBotSummary {
+  id: string;
+  name: string;
+  job: string;
+  status: string;
+}
+
+export interface McpTaskSummary {
+  id: string;
+  title: string;
+  status: string;
+  now: string;
+  result: string;
+  question: string | null;
+  updatedAt: string;
+}
+
+export interface McpStatusResult {
+  threadId: string;
+  configuration: {
+    provider: string;
+    model: string;
+    llmReady: boolean;
+    integrationsReady: boolean;
+  };
+  activeController?: {
+    connected: boolean;
+    alive?: boolean;
+    presence?: 'online' | 'stale' | 'offline';
+    id: string | null;
+    name: string | null;
+    source: 'external_mcp' | 'nod_llm' | 'none';
+    updatedAt: string;
+    lastSeenAt?: string;
+    profiles: Array<{ id: string; name: string }>;
+  };
+  capabilities: {
+    directComputerUse: boolean;
+    directBrowser: boolean;
+    directWorkspace: boolean;
+    nodLlm: boolean;
+    browserAudioToSystemSpeakers: boolean;
+    openNativeBrowser: boolean;
+  };
+  activeTurns: McpTurnSummary[];
+  pendingApprovals: McpPendingApproval[];
+  bots: McpBotSummary[];
+}
+
+export interface McpInstructionInput {
+  text: string;
+  botId?: string;
+  replyToMessageId?: string;
+  wait?: boolean;
+  timeoutMs?: number;
+}
+
+export interface McpInstructionResult {
+  threadId: string;
+  turnId: string;
+  messageId?: string;
+  status: string;
+  completed: boolean;
+  replies: McpMessageSummary[];
+  pendingApprovals: McpPendingApproval[];
+  error: string | null;
+}
+
+export interface McpTurnDetailResult {
+  turn: McpTurnSummary;
+  messages: McpMessageSummary[];
+  pendingApprovals: McpPendingApproval[];
+}
+
+export interface McpMessagesQuery {
+  limit?: number;
+  botId?: string;
+  agentId?: string;
+}
+
+export interface McpMessagesResult {
+  threadId: string;
+  messages: McpMessageSummary[];
+}
+
+export interface McpWaitMessageInput {
+  timeoutSec?: number;
+  after?: string;
+  afterSeq?: number;
+  agentId?: string;
+}
+
+export interface McpWaitMessageResult {
+  timeout: boolean;
+  threadId: string;
+  lastMessageId: string | null;
+  lastSeq: number | null;
+  agentId?: string;
+  agentName?: string;
+  message?: McpMessageSummary;
+  activeController: {
+    connected: boolean;
+    id: string | null;
+    name: string | null;
+  };
+}
+
+export interface McpApprovalDecisionInput {
+  approvalId: string;
+  approved: boolean;
+  comment?: string;
+}
+
+export interface McpApprovalDecisionResult {
+  approvalId: string;
+  approved: boolean;
+  threadId: string;
+  turnId: string;
+  messageId?: string;
+}
+
+export interface McpStopInput {
+  botId?: string;
+  all?: boolean;
+}
+
+export type McpComputerOp =
+  | 'permissions'
+  | 'apps'
+  | 'windows'
+  | 'open'
+  | 'activate'
+  | 'snapshot'
+  | 'find'
+  | 'screenshot'
+  | 'press'
+  | 'click'
+  | 'move'
+  | 'hover'
+  | 'scroll'
+  | 'focus'
+  | 'select'
+  | 'set_value'
+  | 'type'
+  | 'key'
+  | 'open_native_browser';
+
+export interface McpComputerInput {
+  op: McpComputerOp;
+  url?: string;
+  app?: string;
+  bundle?: string;
+  pid?: number;
+  window?: string;
+  ref?: string;
+  role?: string;
+  text?: string;
+  option?: string;
+  keys?: string;
+  menu?: boolean;
+  x?: number;
+  y?: number;
+  path?: string;
+  durationMs?: number;
+  steps?: number;
+  clicks?: number;
+  button?: 'left' | 'right';
+  direction?: 'up' | 'down' | 'left' | 'right';
+  amount?: number;
+}
+
+export interface McpComputerResult {
+  data: Record<string, unknown>;
+  imageBase64?: string;
+}
+
+export type McpBrowserOp =
+  | 'open'
+  | 'snapshot'
+  | 'click'
+  | 'fill'
+  | 'type'
+  | 'press'
+  | 'scroll'
+  | 'select'
+  | 'check'
+  | 'uncheck'
+  | 'hover'
+  | 'back'
+  | 'forward'
+  | 'reload'
+  | 'tab_list'
+  | 'tab_switch'
+  | 'evaluate'
+  | 'wait'
+  | 'screenshot'
+  | 'open_native_browser';
+
+export interface McpBrowserInput {
+  action: McpBrowserOp;
+  url?: string;
+  selector?: string;
+  ref?: string;
+  text?: string;
+  value?: string;
+  key?: string;
+  script?: string;
+  tabId?: string;
+  direction?: 'up' | 'down';
+  amount?: number;
+  waitMs?: number;
+  x?: number;
+  y?: number;
+  offset?: number;
+  load?: 'load' | 'domcontentloaded' | 'networkidle';
+}
+
+export interface McpBrowserResult {
+  text?: string;
+  url?: string;
+  imageBase64?: string;
+}
+
+export interface McpWorkspaceExecInput {
+  command: string;
+  timeoutMs?: number;
+}
+
+export interface McpWorkspaceExecResult {
+  exitCode: number;
+  output: string;
+  truncated?: boolean;
+}
+
+export interface McpPostReplyInput {
+  text: string;
+  botId?: string;
+  agentId?: string;
+  replyToMessageId?: string;
+}
+
+export interface McpPostReplyResult {
+  ok: true;
+  threadId: string;
+  messageId: string;
+  agentId: string;
+  agentName: string;
+  deduplicated?: boolean;
+}
+
+export type McpLocalFileOp = 'write' | 'mkdir' | 'list' | 'read' | 'delete';
+
+export interface McpLocalFileInput {
+  op: McpLocalFileOp;
+  path: string;
+  text?: string;
+  b64?: string;
+  append?: boolean;
+  encoding?: 'utf8' | 'base64';
+}
+
+export interface McpLocalFileResult {
+  op: McpLocalFileOp;
+  path: string;
+  bytes?: number;
+  appended?: boolean;
+  text?: string;
+  b64?: string;
+  entries?: Array<{ name: string; kind: 'file' | 'dir'; size?: number }>;
+}
+
+export interface McpServerHandlers {
+  getStatus(): Promise<McpStatusResult>;
+  sendInstruction(input: McpInstructionInput): Promise<McpInstructionResult>;
+  getTurn(turnId: string): Promise<McpTurnDetailResult | null>;
+  getMessages(input: McpMessagesQuery): Promise<McpMessagesResult>;
+  waitMessage(input: McpWaitMessageInput): Promise<McpWaitMessageResult>;
+  listAgents(): Promise<{ threadId: string; agents: McpAgentSummary[] }>;
+  postReply(input: McpPostReplyInput): Promise<McpPostReplyResult>;
+  listPendingApprovals(): Promise<McpPendingApproval[]>;
+  respondApproval(input: McpApprovalDecisionInput): Promise<McpApprovalDecisionResult>;
+  stopExecution(input: McpStopInput): Promise<{ ok: boolean }>;
+  listTasks(): Promise<McpTaskSummary[]>;
+  computerAction(input: McpComputerInput): Promise<McpComputerResult>;
+  browserAction(input: McpBrowserInput): Promise<McpBrowserResult>;
+  openNativeBrowser(input: { url: string }): Promise<{ ok: true; url: string; opened: boolean }>;
+  heartbeat(): Promise<{
+    ok: true;
+    at: string;
+    activeController: { connected: boolean; id: string | null; name: string | null };
+  }>;
+  workspaceExec(input: McpWorkspaceExecInput): Promise<McpWorkspaceExecResult>;
+  localFile(input: McpLocalFileInput): Promise<McpLocalFileResult>;
+}
+
+export interface McpHttpAdapter {
+  handleHttp(
+    request: IncomingMessage,
+    response: ServerResponse,
+    parsedBody?: unknown,
+  ): Promise<void>;
+  close(): Promise<void>;
+}
+
+export type CreateMcpHttpAdapter = (handlers: McpServerHandlers) => McpHttpAdapter;

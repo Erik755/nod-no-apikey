@@ -133,7 +133,7 @@ import type { FlightSearch } from '../ports/flights.ts';
 import { createAgentRuntime } from '../runtime/index.ts';
 import { coreSkills } from '../runtime/prompt.ts';
 import { createApp } from './app.ts';
-import { traceKey } from './access.ts';
+import { accessKey, readDynamicMcpToken, traceKey } from './access.ts';
 import { createWorkAdmission, createWorkConsumers } from './work-admission.ts';
 import { createWritingStyleLearning } from './writing-style.ts';
 import { createChatVerification } from './chat-verification.ts';
@@ -167,10 +167,12 @@ import { createChannelSettings, managedChannelEnvironment } from './channel-sett
 import { createChannelMedia } from './channel-media.ts';
 import { createChannelSessionStore } from './channel-session.ts';
 import {
+  authToken,
   configuration,
   dataRoot,
   desktopMode,
   developmentMode,
+  mcpToken,
   ownerId,
   publicOrigin,
 } from './config.ts';
@@ -226,6 +228,7 @@ import {
   resumeAfterPayment,
   startThreadWorkers,
   stopSignal,
+  stopThread,
   stopThreadWorkers,
   sweepTurns,
   withTurnLock,
@@ -248,6 +251,9 @@ import { createVaultAccess } from './vault-access.ts';
 import { createPayments } from './payments.ts';
 import { cachedIcons, registerLinkOpened } from './link-previews.ts';
 import { appPages } from '../shared/app-links.ts';
+import type { CreateMcpHttpAdapter } from '../ports/mcp-server.ts';
+import { createMcpHttpAdapter } from '../providers/mcp-server/index.ts';
+import { createMcpServer } from './mcp.ts';
 export interface ApplicationAdapters {
   analytics?: ProductAnalytics;
   onboardingEmail?: OnboardingEmailDelivery;
@@ -284,6 +290,7 @@ export interface ApplicationAdapters {
   feedback?: FeedbackDelivery;
   traces?: ModelTraceGate;
   telemetry?: UsageTelemetry;
+  mcpServer?: CreateMcpHttpAdapter;
   messagingSetup?: {
     verifier: ChannelSetupVerifier;
     managed?: ReturnType<typeof managedChannelEnvironment>;
@@ -853,6 +860,7 @@ export function createDefaultAdapters(
     }),
     feedback: createFeedbackDelivery(env),
     traces,
+    mcpServer: createMcpHttpAdapter,
     get model() {
       return models.current;
     },
@@ -1482,6 +1490,7 @@ async function initializeApplication(
       void admission.run(() => botThemes.offer(id));
     },
     nodModel: () => adapters.models?.view().selection ?? null,
+    externalAgentReady: () => Boolean(readDynamicMcpToken(dataRoot, mcpToken)),
     clearBrowser: (id) => adapters.computer.clear(id),
     removeSchedule: (id) => personal.removeSchedule(id),
     retireWorkspace: async (bot) => {
@@ -3242,6 +3251,26 @@ async function initializeApplication(
       await onboardingSuggestions.complete((await ownerNames().catch(() => []))[0]);
     }
   };
+  let forwardExternalMessage:
+    | ((input: {
+        threadId: string;
+        messageId: string;
+        text: string;
+        botId?: string;
+        attachments?: Array<{ name: string; mimeType: string }>;
+      }) => Promise<void>)
+    | undefined;
+  let lookupExternalMessageStatus:
+    | ((
+        messageId: string,
+        role?: string,
+      ) =>
+        | {
+            status: 'received' | 'claimed' | 'answered' | 'action_done' | 'failed';
+            claimedBy: string | null;
+          }
+        | undefined)
+    | undefined;
   const app = await createApp({
     failureLog: diagnostics.failure,
     rateLimit: options.rateLimit,
@@ -3249,6 +3278,8 @@ async function initializeApplication(
     admission,
     artifacts,
     submitMessage: userMessages.submit,
+    onExternalMessage: (input) => forwardExternalMessage?.(input) ?? Promise.resolve(),
+    getMessageStatus: (id, role) => lookupExternalMessageStatus?.(id, role),
     reactToMessage,
     speech,
     attributeAudioUsage: ledger.attributeMediaUsage,
@@ -3268,6 +3299,7 @@ async function initializeApplication(
         provider: adapters.model.provider,
         model: adapters.model.name,
         llmReady: adapters.model.configured,
+        externalAgentReady: Boolean(readDynamicMcpToken(dataRoot, mcpToken)),
         modelReconnect: adapters.model.reconnect === true,
         ...(adapters.models?.current.checking ? { modelChecking: true } : {}),
         ...(adapters.model.issue ? { modelIssue: adapters.model.issue } : {}),
@@ -3336,7 +3368,10 @@ async function initializeApplication(
     developerIds,
     turnTraceIds,
     start: welcome,
-    onboardingMissing: async () => (adapters.model.configured ? null : 'brain'),
+    onboardingMissing: async () =>
+      adapters.model.configured || Boolean(readDynamicMcpToken(dataRoot, mcpToken))
+        ? null
+        : 'brain',
     traces: adapters.traces?.available ?? false,
     onTraces: (enabled) => adapters.traces?.configure({ enabled }),
     updatesEmail: onboardingProfile.available,
@@ -3379,6 +3414,43 @@ async function initializeApplication(
   tasks.registerRoutes(app);
   bots.registerRoutes(app);
   triage.registerRoutes(app);
+  const mcpServer = createMcpServer({
+    pool,
+    ownerId,
+    dataRoot,
+    publicOrigin,
+    token: async () =>
+      readDynamicMcpToken(dataRoot, mcpToken) ??
+      (desktopMode ? undefined : (authToken ?? (await accessKey(dataRoot)))),
+    desktop: adapters.desktop,
+    computer,
+    workspace,
+    createAdapter: adapters.mcpServer ?? createMcpHttpAdapter,
+    configuration: () => {
+      const alternative = alternativeModel(adapters.models);
+      return configuration({
+        provider: adapters.model.provider,
+        model: adapters.model.name,
+        llmReady: adapters.model.configured,
+        externalAgentReady: Boolean(readDynamicMcpToken(dataRoot, mcpToken)),
+        modelReconnect: adapters.model.reconnect === true,
+        ...(adapters.models?.current.checking ? { modelChecking: true } : {}),
+        ...(adapters.model.issue ? { modelIssue: adapters.model.issue } : {}),
+        ...(alternative ? { modelAlternative: alternative } : {}),
+        integrationsReady: adapters.integrations.configured,
+      });
+    },
+    submitMessage: userMessages.submit,
+    stopExecution: async (scope) => {
+      const { browsers } = await stopThread(snapshotAnalytics(captureAnalytics), scope);
+      await Promise.allSettled(browsers.map((id) => computer.clear(id)));
+    },
+    listBots: () => bots.list(),
+    listTasks: tasks.read,
+  });
+  forwardExternalMessage = mcpServer.forwardOwnerMessage;
+  lookupExternalMessageStatus = mcpServer.getMessageStatus;
+  mcpServer.registerRoutes(app);
   let channelSettings: Awaited<ReturnType<typeof createChannelSettings>> | undefined;
   let lastChannelObservation: { consentVersion: number; signature: string } | undefined;
   if (options.channels !== false && (adapters.messaging || adapters.messagingSetup)) {
@@ -3596,6 +3668,7 @@ async function initializeApplication(
     for (const close of [
       () => adapters.integrationBrowser?.close(),
       () => adapters.localSpeech?.close(),
+      () => mcpServer.close(),
       () => channels?.close(),
       () => activity.close(),
       () => stopThreadWorkers(),
@@ -3636,5 +3709,6 @@ async function initializeApplication(
     vault,
     channels,
     channelSettings,
+    mcpServer,
   };
 }

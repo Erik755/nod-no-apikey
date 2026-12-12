@@ -4,6 +4,7 @@ export type AccountTab =
   | 'General'
   | 'Notifications'
   | 'Models'
+  | 'MCP Agent'
   | 'Voice & audio'
   | 'Memory'
   | 'Skills'

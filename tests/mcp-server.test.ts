@@ -1,0 +1,1889 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import Fastify from 'fastify';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Pool } from 'pg';
+import { createMcpHttpAdapter } from '../src/providers/mcp-server/index.ts';
+import { readDynamicMcpToken, registerLocalAccess } from '../src/server/access.ts';
+import { createMcpServer } from '../src/server/mcp.ts';
+import { configuration } from '../src/server/config.ts';
+import { events } from '../src/server/events.ts';
+
+const testOwner = 'test-owner';
+const threadId = '11111111-1111-4111-8111-111111111111';
+const turnId = '22222222-2222-4222-8222-222222222222';
+const messageId = '33333333-3333-4333-8333-333333333333';
+const replyMessageId = '44444444-4444-4444-8444-444444444444';
+const approvalId = '55555555-5555-4555-8555-555555555555';
+const confirmationMessageId = '66666666-6666-4666-8666-666666666666';
+const testBotId = '77777777-7777-4777-8777-777777777777';
+const accessSecret = 'A'.repeat(43);
+const mcpSecret = 'B'.repeat(43);
+
+function createFakePool() {
+  const bots = [{ id: testBotId, name: 'Finanzas', job: 'Cuentas y pagos' }];
+  let turnStatus = 'running';
+  let approvalStatus = 'pending';
+  const replies: Array<{
+    id: string;
+    role: string;
+    text: string;
+    turn_id: string | null;
+    reply_to_message_id?: string | null;
+    bot_id: string | null;
+    bot_name?: string | null;
+    created_at: string;
+  }> = [];
+
+  const pool = {
+    async query(sql: string, params: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.includes('FROM threads WHERE owner_id=$1 AND archived_at IS NULL')) {
+        return { rows: [{ id: threadId }], rowCount: 1 };
+      }
+      if (normalized.includes('SELECT computer_use FROM preferences WHERE owner_id=$1')) {
+        return { rows: [{ computer_use: true }], rowCount: 1 };
+      }
+      if (
+        normalized.includes(
+          "FROM turns WHERE owner_id=$1 AND thread_id=$2 AND status IN ('queued','running','waiting')",
+        )
+      ) {
+        return {
+          rows:
+            turnStatus === 'completed'
+              ? []
+              : [
+                  {
+                    id: turnId,
+                    status: turnStatus,
+                    source: 'user',
+                    channel: 'mcp',
+                    bot_id: null,
+                    error: null,
+                    created_at: '2026-12-11T00:00:00.000Z',
+                    finished_at: null,
+                  },
+                ],
+          rowCount: turnStatus === 'completed' ? 0 : 1,
+        };
+      }
+      if (normalized.includes('FROM turns WHERE owner_id=$1 AND id=$2')) {
+        if (params[1] !== turnId) return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              id: turnId,
+              status: turnStatus,
+              source: 'user',
+              channel: 'mcp',
+              bot_id: null,
+              error: null,
+              created_at: '2026-12-11T00:00:00.000Z',
+              finished_at: turnStatus === 'completed' ? '2026-12-11T00:00:01.000Z' : null,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (normalized.includes('SELECT id,name FROM bots WHERE id=$1 AND owner_id=$2')) {
+        const hit = bots.find((item) => item.id === params[0]);
+        return { rows: hit ? [{ id: hit.id, name: hit.name }] : [], rowCount: hit ? 1 : 0 };
+      }
+      if (normalized.includes('FROM bots b LEFT JOIN LATERAL')) {
+        const rows = bots.map((item) => {
+          const last = [...replies].reverse().find((msg) => msg.bot_id === item.id);
+          return {
+            id: item.id,
+            name: item.name,
+            job: item.job,
+            last_id: last?.id ?? null,
+            last_role: last?.role ?? null,
+            last_text: last?.text ?? null,
+            last_at: last?.created_at ?? null,
+          };
+        });
+        return { rows, rowCount: rows.length };
+      }
+      if (
+        normalized.includes(
+          'FROM messages WHERE owner_id=$1 AND thread_id=$2 AND bot_id IS NULL AND hidden_at IS NULL',
+        )
+      ) {
+        const last = [...replies].reverse().find((msg) => msg.bot_id === null);
+        return { rows: last ? [last] : [], rowCount: last ? 1 : 0 };
+      }
+      if (
+        normalized.includes("WHERE m.owner_id=$1 AND m.turn_id=$2 AND m.role='assistant'") ||
+        normalized.includes("FROM messages WHERE owner_id=$1 AND turn_id=$2 AND role='assistant'")
+      ) {
+        const rows = replies.map((row) => ({
+          ...row,
+          bot_name: bots.find((item) => item.id === row.bot_id)?.name ?? null,
+        }));
+        return { rows, rowCount: rows.length };
+      }
+      if (
+        normalized.includes(
+          "FROM messages WHERE owner_id=$1 AND thread_id=$2 AND role='assistant'",
+        ) &&
+        normalized.includes('reply_to_message_id=$3::uuid')
+      ) {
+        const targetReplyTo = String(params[2]);
+        const targetBotId = (params[3] as string | null | undefined) ?? null;
+        const found = replies.find(
+          (row) =>
+            row.role === 'assistant' &&
+            row.reply_to_message_id === targetReplyTo &&
+            (row.bot_id ?? null) === targetBotId,
+        );
+        return { rows: found ? [{ id: found.id }] : [], rowCount: found ? 1 : 0 };
+      }
+      if (normalized.includes('INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text')) {
+        const replyToMessageId = (params[4] as string | null | undefined) ?? null;
+        const botId = (params[5] as string | null | undefined) ?? null;
+        replies.push({
+          id: String(params[0]),
+          role: 'assistant',
+          text: String(params[3]),
+          turn_id: null,
+          reply_to_message_id: replyToMessageId,
+          bot_id: botId,
+          bot_name: bots.find((item) => item.id === botId)?.name ?? null,
+          created_at: new Date().toISOString(),
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      if (
+        normalized.includes(
+          'FROM messages m LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL',
+        )
+      ) {
+        const filtered = normalized.includes('m.bot_id IS NOT DISTINCT FROM $3::uuid')
+          ? replies.filter((msg) => (msg.bot_id ?? null) === (params[2] ?? null))
+          : replies;
+        const rows = [...filtered].reverse().map((row) => ({
+          ...row,
+          bot_name: bots.find((item) => item.id === row.bot_id)?.name ?? null,
+        }));
+        return { rows, rowCount: rows.length };
+      }
+      if (
+        normalized.includes('FROM approvals a JOIN turns u ON u.id=a.turn_id') &&
+        normalized.includes("a.status='pending'")
+      ) {
+        if (approvalStatus !== 'pending') return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              id: approvalId,
+              turn_id: turnId,
+              confirmation_message_id: confirmationMessageId,
+              action: 'gmail_send_email',
+              title: 'Send invoice follow-up',
+              card_question: 'Approve sending this email?',
+              question: 'Approve sending this email?',
+              args: { to: 'billing@example.com' },
+              created_at: '2026-12-11T00:00:00.500Z',
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (
+        normalized.includes('FROM approvals a JOIN turns u ON u.id=a.turn_id') &&
+        normalized.includes('WHERE a.id=$1 AND a.owner_id=$2')
+      ) {
+        if (params[0] !== approvalId) return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              id: approvalId,
+              thread_id: threadId,
+              confirmation_message_id: confirmationMessageId,
+              bot_id: null,
+              status: approvalStatus,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    completeTurn(text: string) {
+      turnStatus = 'completed';
+      approvalStatus = 'completed';
+      replies.push({
+        id: replyMessageId,
+        role: 'assistant',
+        text,
+        turn_id: turnId,
+        bot_id: null,
+        created_at: '2026-12-11T00:00:01.000Z',
+      });
+      events.emit('event', { type: 'refresh' });
+    },
+    markApprovalPending() {
+      turnStatus = 'waiting';
+      approvalStatus = 'pending';
+    },
+    markApprovalAnswered() {
+      approvalStatus = 'confirmed';
+    },
+    markTurnRunning() {
+      turnStatus = 'running';
+    },
+    addUserMessage(id: string, text: string, botId: string | null = null) {
+      replies.push({
+        id,
+        role: 'user',
+        text,
+        turn_id: null,
+        reply_to_message_id: null,
+        bot_id: botId,
+        bot_name: bots.find((item) => item.id === botId)?.name ?? null,
+        created_at: new Date().toISOString(),
+      });
+      events.emit('event', { type: 'refresh' });
+    },
+    assistantReplies() {
+      return replies.filter((row) => row.role === 'assistant');
+    },
+  };
+  return pool;
+}
+
+test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool lifecycle', async () => {
+  const fakePool = createFakePool();
+  const fakeHome = await mkdtemp(join(tmpdir(), 'nod-mcp-home-'));
+  const submittedCalls: Array<{ text: string; options: Record<string, unknown> }> = [];
+  const relayedMessages: Array<{
+    channel: string;
+    recipient: string;
+    subject: string;
+    text: string;
+  }> = [];
+  const browserActions: Array<Record<string, unknown>> = [];
+  let stoppedScope: unknown;
+
+  const app = Fastify({ logger: false });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  assert(address && typeof address === 'object');
+  const port = address.port;
+  await app.close();
+
+  const serverApp = Fastify({ logger: false });
+  registerLocalAccess(serverApp, port, {
+    key: accessSecret,
+    dataRoot: fakeHome,
+    mcpToken: () => readDynamicMcpToken(fakeHome, mcpSecret),
+  });
+
+  const mcp = createMcpServer({
+    pool: fakePool as unknown as Pool,
+    ownerId: testOwner,
+    dataRoot: fakeHome,
+    localFilesHome: fakeHome,
+    publicOrigin: `http://127.0.0.1:${port}`,
+    requireControlApprovals: false,
+    openNativeBrowser: async () => {},
+    token: async () => readDynamicMcpToken(fakeHome, mcpSecret),
+    sendRelay: async (payload) => {
+      relayedMessages.push(payload);
+    },
+    desktop: {
+      async request(payload) {
+        if (payload.op === 'apps')
+          return { apps: [{ pid: 42, bundle: 'com.apple.Safari', name: 'Safari' }] };
+        if (payload.op === 'screenshot') return { image: Buffer.from('png').toString('base64') };
+        return { ok: true, op: payload.op };
+      },
+    },
+    computer: {
+      async act(_tid, action) {
+        browserActions.push(action as unknown as Record<string, unknown>);
+        return {
+          text: `Navigated ${action.url ?? action.action}`,
+          url: action.url ?? 'https://example.com',
+        };
+      },
+      async screenshot() {
+        return Buffer.from('browser-png');
+      },
+    },
+    workspace: {
+      available: () => true,
+      open() {
+        return {
+          path: '/workspace',
+          instructions: '',
+          async exec(command, options) {
+            options?.onData?.(Buffer.from(`ran:${command}\n`));
+            return { exitCode: 0 };
+          },
+        };
+      },
+    },
+    createAdapter: createMcpHttpAdapter,
+    configuration: () =>
+      configuration({
+        provider: 'meta',
+        model: 'muse-spark-1.3',
+        llmReady: true,
+        integrationsReady: true,
+      }),
+    submitMessage: async (text, _attachments, options) => {
+      submittedCalls.push({ text, options: (options ?? {}) as Record<string, unknown> });
+      if (options?.approvalAnswer) {
+        fakePool.markApprovalAnswered();
+        return { threadId, turnId, messageId };
+      }
+      fakePool.markTurnRunning();
+      setTimeout(() => fakePool.completeTurn(`Done: ${text}`), 25);
+      return { threadId, turnId, messageId };
+    },
+    stopExecution: async (scope) => {
+      stoppedScope = scope;
+    },
+    listBots: async () => [],
+    listTasks: async () => [],
+  });
+  mcp.registerRoutes(serverApp);
+
+  await serverApp.listen({ host: '127.0.0.1', port });
+  try {
+    const endpoint = `http://127.0.0.1:${port}/api/mcp`;
+
+    const unauthorized = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(unauthorized.status, 401);
+
+    const client = new Client({ name: 'instinct-test', version: '1.0.0' }, { capabilities: {} });
+    const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
+      requestInit: {
+        headers: {
+          Authorization: `Bearer ${mcpSecret}`,
+        },
+      },
+    });
+    await client.connect(transport);
+
+    const tools = await client.listTools();
+    const toolNames = tools.tools.map((item) => item.name).sort();
+    assert.deepEqual(toolNames, [
+      'nod_browser',
+      'nod_computer',
+      'nod_get_messages',
+      'nod_get_turn',
+      'nod_heartbeat',
+      'nod_list_agents',
+      'nod_list_approvals',
+      'nod_list_tasks',
+      'nod_local_file',
+      'nod_open_native_browser',
+      'nod_post_reply',
+      'nod_respond_approval',
+      'nod_send_instruction',
+      'nod_status',
+      'nod_stop',
+      'nod_wait_message',
+      'nod_workspace_exec',
+    ]);
+
+    const statusCall = await client.callTool({ name: 'nod_status', arguments: {} });
+    const statusPayload = JSON.parse(
+      (statusCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(statusPayload.threadId, threadId);
+    assert.equal(statusPayload.configuration.model, 'muse-spark-1.3');
+    assert.equal(statusPayload.capabilities.directComputerUse, true);
+    assert.equal(statusPayload.capabilities.directBrowser, true);
+    assert.equal(statusPayload.capabilities.directWorkspace, true);
+    assert.equal(statusPayload.pendingApprovals.length, 1);
+
+    const computerApps = await client.callTool({
+      name: 'nod_computer',
+      arguments: { op: 'apps' },
+    });
+    const appsPayload = JSON.parse(
+      (computerApps.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(appsPayload.apps[0]?.name, 'Safari');
+
+    const browserOpen = await client.callTool({
+      name: 'nod_browser',
+      arguments: { action: 'open', url: 'https://example.com' },
+    });
+    const browserPayload = JSON.parse(
+      (browserOpen.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(browserPayload.url, 'https://example.com');
+
+    const execCall = await client.callTool({
+      name: 'nod_workspace_exec',
+      arguments: { command: 'echo hi' },
+    });
+    const execPayload = JSON.parse(
+      (execCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(execPayload.exitCode, 0);
+    assert.equal(execPayload.output, 'ran:echo hi\n');
+
+    fakePool.markApprovalPending();
+    const approvalCall = await client.callTool({
+      name: 'nod_respond_approval',
+      arguments: { approvalId, approved: true, comment: 'Approved by Instinct' },
+    });
+    const approvalPayload = JSON.parse(
+      (approvalCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(approvalPayload.approved, true);
+    assert.equal(submittedCalls[0]?.options.channel, 'mcp');
+    assert.deepEqual(submittedCalls[0]?.options.approvalAnswer, {
+      approvalId,
+      approved: true,
+    });
+
+    const instructionCall = await client.callTool({
+      name: 'nod_send_instruction',
+      arguments: { text: 'Check my unpaid invoices', wait: true, timeoutMs: 5000 },
+    });
+    const instructionPayload = JSON.parse(
+      (instructionCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(instructionPayload.completed, true);
+    assert.equal(instructionPayload.status, 'completed');
+    assert.equal(instructionPayload.replies[0]?.text, 'Done: Check my unpaid invoices');
+
+    const turnCall = await client.callTool({
+      name: 'nod_get_turn',
+      arguments: { turnId },
+    });
+    const turnPayload = JSON.parse(
+      (turnCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(turnPayload.turn.status, 'completed');
+    assert.equal(turnPayload.messages.length, 1);
+
+    const messagesCall = await client.callTool({
+      name: 'nod_get_messages',
+      arguments: { limit: 10 },
+    });
+    const messagesPayload = JSON.parse(
+      (messagesCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(messagesPayload.messages[0]?.text, 'Done: Check my unpaid invoices');
+
+    const waitTimeoutCall = await client.callTool({
+      name: 'nod_wait_message',
+      arguments: { timeoutSec: 0.2 },
+    });
+    const waitTimeoutPayload = JSON.parse(
+      (waitTimeoutCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(waitTimeoutPayload.timeout, true);
+    assert.ok(waitTimeoutPayload.activeController);
+
+    const stopCall = await client.callTool({
+      name: 'nod_stop',
+      arguments: { all: true },
+    });
+    const stopPayload = JSON.parse(
+      (stopCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    );
+    assert.equal(stopPayload.ok, true);
+    assert.deepEqual(stoppedScope, { all: true });
+
+    const agentBase = `http://127.0.0.1:${port}/api/agent`;
+    const getUnauth = await fetch(`${agentBase}/status`);
+    assert.equal(getUnauth.status, 401);
+
+    const getImageCsrf = await fetch(`${agentBase}/status?token=${mcpSecret}`, {
+      headers: { 'sec-fetch-dest': 'image' },
+    });
+    assert.equal(getImageCsrf.status, 403);
+
+    const getCrossSite = await fetch(`${agentBase}/status?token=${mcpSecret}`, {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    });
+    assert.equal(getCrossSite.status, 403);
+
+    const getStatus = await fetch(`${agentBase}/status?token=${mcpSecret}`);
+    assert.equal(getStatus.status, 200);
+    const getStatusBody = (await getStatus.json()) as {
+      ok: boolean;
+      capabilities: { directComputerUse: boolean };
+      routes: Record<string, string>;
+    };
+    assert.equal(getStatusBody.ok, true);
+    assert.equal(getStatusBody.capabilities.directComputerUse, true);
+    assert.ok(getStatusBody.routes.computer);
+
+    const getApps = await fetch(`${agentBase}/computer?token=${mcpSecret}&op=apps`);
+    assert.equal(getApps.status, 200);
+    const getAppsBody = (await getApps.json()) as { ok: boolean; apps: Array<{ name: string }> };
+    assert.equal(getAppsBody.ok, true);
+    assert.equal(getAppsBody.apps[0]?.name, 'Safari');
+
+    const getBrowser = await fetch(
+      `${agentBase}/browser?token=${mcpSecret}&action=open&url=${encodeURIComponent('https://example.com')}`,
+    );
+    assert.equal(getBrowser.status, 200);
+    const getBrowserBody = (await getBrowser.json()) as { ok: boolean; url: string };
+    assert.equal(getBrowserBody.ok, true);
+    assert.equal(getBrowserBody.url, 'https://example.com');
+
+    const getExec = await fetch(
+      `${agentBase}/exec?token=${mcpSecret}&cmd=${encodeURIComponent('echo hi')}`,
+    );
+    assert.equal(getExec.status, 200);
+    const getExecBody = (await getExec.json()) as { ok: boolean; exitCode: number; output: string };
+    assert.equal(getExecBody.ok, true);
+    assert.equal(getExecBody.exitCode, 0);
+    assert.equal(getExecBody.output, 'ran:echo hi\n');
+
+    const getResult = await fetch(`${agentBase}/result?token=${mcpSecret}&turnId=${turnId}`);
+    assert.equal(getResult.status, 200);
+    const getResultBody = (await getResult.json()) as { ok: boolean; turn: { status: string } };
+    assert.equal(getResultBody.ok, true);
+    assert.equal(getResultBody.turn.status, 'completed');
+
+    const instinctBase = `http://127.0.0.1:${port}/api/instinct`;
+    const instinctHeaders = { Authorization: `Bearer ${mcpSecret}` };
+    const fetchInstinct = (pathWithQuery: string, init: RequestInit = {}) =>
+      fetch(`${instinctBase}${pathWithQuery}`, {
+        ...init,
+        headers: { ...instinctHeaders, ...(init.headers as Record<string, string> | undefined) },
+      });
+
+    const deprecatedPathRes = await fetch(
+      `http://127.0.0.1:${port}/api/instinct/${mcpSecret}/status`,
+    );
+    assert.equal(deprecatedPathRes.status, 401);
+    const deprecatedPathJson = (await deprecatedPathRes.json()) as { ok: boolean; error: string };
+    assert.equal(deprecatedPathJson.ok, false);
+    assert.equal(deprecatedPathJson.error, 'token_in_path_deprecated');
+
+    const instinctBadToken = await fetch(`${instinctBase}/status`, {
+      headers: { Authorization: `Bearer ${'Z'.repeat(43)}` },
+    });
+    assert.equal(instinctBadToken.status, 401);
+
+    const instinctStatus = await fetchInstinct('/status');
+    assert.equal(instinctStatus.status, 200);
+    assert.match(instinctStatus.headers.get('content-type') ?? '', /application\/json/);
+    const instinctStatusBody = (await instinctStatus.json()) as {
+      ok: boolean;
+      ready: boolean;
+      llmReady: boolean;
+      model: string;
+    };
+    assert.equal(instinctStatusBody.ok, true);
+    assert.equal(instinctStatusBody.ready, true);
+    assert.equal(instinctStatusBody.llmReady, true);
+    assert.equal(instinctStatusBody.model, 'muse-spark-1.3');
+
+    const instinctSendMissingText = await fetchInstinct('/send');
+    assert.equal(instinctSendMissingText.status, 200);
+    const instinctSendErr = (await instinctSendMissingText.json()) as {
+      ok: boolean;
+      error: string;
+      message: string;
+    };
+    assert.equal(instinctSendErr.ok, false);
+    assert.equal(instinctSendErr.error, 'invalid_request');
+    assert.ok(instinctSendErr.message.length > 0);
+
+    const instinctSend = await fetchInstinct(
+      `/send?text=${encodeURIComponent('Ping Nod')}&wait=true`,
+    );
+    assert.equal(instinctSend.status, 200);
+    const instinctSendBody = (await instinctSend.json()) as {
+      ok: boolean;
+      turnId: string;
+      status: string;
+      reply: string;
+    };
+    assert.equal(instinctSendBody.ok, true);
+    assert.equal(instinctSendBody.turnId, turnId);
+    assert.equal(instinctSendBody.status, 'done');
+    assert.match(instinctSendBody.reply, /Done: Ping Nod/);
+
+    const instinctTurn = await fetchInstinct(`/turn/${turnId}`);
+    assert.equal(instinctTurn.status, 200);
+    const instinctTurnBody = (await instinctTurn.json()) as {
+      ok: boolean;
+      status: string;
+      reply: string;
+    };
+    assert.equal(instinctTurnBody.ok, true);
+    assert.equal(instinctTurnBody.status, 'done');
+
+    const instinctMissingTurn = await fetchInstinct('/turn/99999999-9999-4999-8999-999999999999');
+    assert.equal(instinctMissingTurn.status, 200);
+    assert.equal(((await instinctMissingTurn.json()) as { ok: boolean }).ok, false);
+
+    fakePool.markApprovalPending();
+    const instinctApprovals = await fetchInstinct('/approvals');
+    assert.equal(instinctApprovals.status, 200);
+    const instinctApprovalsBody = (await instinctApprovals.json()) as {
+      ok: boolean;
+      pendingApprovals: Array<{ id: string; summary: string }>;
+    };
+    assert.equal(instinctApprovalsBody.ok, true);
+    assert.equal(instinctApprovalsBody.pendingApprovals[0]?.id, approvalId);
+    assert.ok(instinctApprovalsBody.pendingApprovals[0]?.summary.length > 0);
+
+    const instinctApprove = await fetchInstinct(`/approve?id=${approvalId}&decision=allow`);
+    assert.equal(instinctApprove.status, 200);
+    assert.equal(((await instinctApprove.json()) as { ok: boolean }).ok, true);
+
+    const instinctStop = await fetchInstinct(`/stop?turnId=${turnId}`);
+    assert.equal(instinctStop.status, 200);
+    assert.equal(((await instinctStop.json()) as { ok: boolean }).ok, true);
+
+    const instinctApps = await fetchInstinct('/computer?op=apps');
+    assert.equal(instinctApps.status, 200);
+    assert.equal(((await instinctApps.json()) as { ok: boolean }).ok, true);
+
+    const instinctReply = await fetchInstinct(
+      `/reply?text=${encodeURIComponent('Hola desde Instinct')}`,
+    );
+    assert.equal(instinctReply.status, 200);
+    assert.equal(((await instinctReply.json()) as { ok: boolean }).ok, true);
+
+    const instinctMessages = await fetchInstinct('/messages?limit=10');
+    assert.equal(instinctMessages.status, 200);
+    const instinctMessagesBody = (await instinctMessages.json()) as {
+      ok: boolean;
+      messages: Array<{ text: string }>;
+    };
+    assert.equal(instinctMessagesBody.ok, true);
+    assert.ok(instinctMessagesBody.messages.some((m) => m.text === 'Hola desde Instinct'));
+
+    const badFile = await fetchInstinct(`/file?op=read&path=${encodeURIComponent('.ssh/id_rsa')}`);
+    assert.equal(badFile.status, 200);
+    assert.equal(((await badFile.json()) as { ok: boolean }).ok, false);
+
+    const mkDirRes = await fetchInstinct(
+      `/file?op=mkdir&path=${encodeURIComponent('Desktop/instinct')}`,
+    );
+    assert.equal(mkDirRes.status, 200);
+    assert.equal(((await mkDirRes.json()) as { ok: boolean }).ok, true);
+
+    const part1 = Buffer.from('hello ').toString('base64');
+    const part2 = Buffer.from('world').toString('base64');
+    const write1 = await fetchInstinct(
+      `/file?path=${encodeURIComponent('Desktop/instinct/note.txt')}&b64=${encodeURIComponent(part1)}`,
+    );
+    assert.equal(write1.status, 200);
+    assert.equal(((await write1.json()) as { ok: boolean }).ok, true);
+
+    const write2 = await fetchInstinct(
+      `/file?path=${encodeURIComponent('Desktop/instinct/note.txt')}&b64=${encodeURIComponent(part2)}&append=true`,
+    );
+    assert.equal(write2.status, 200);
+    assert.equal(((await write2.json()) as { ok: boolean; bytes: number }).bytes, 11);
+
+    const readRes = await fetchInstinct(
+      `/file?op=read&path=${encodeURIComponent('Desktop/instinct/note.txt')}`,
+    );
+    assert.equal(readRes.status, 200);
+    const readJson = (await readRes.json()) as { ok: boolean; text: string };
+    assert.equal(readJson.ok, true);
+    assert.equal(readJson.text, 'hello world');
+
+    const listRes = await fetchInstinct(
+      `/file?op=list&path=${encodeURIComponent('Desktop/instinct')}`,
+    );
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { ok: boolean; entries: Array<{ name: string }> };
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.entries[0]?.name, 'note.txt');
+
+    const badDeleteRoot = await fetchInstinct(
+      `/file?op=delete&path=${encodeURIComponent('Desktop')}`,
+    );
+    assert.equal(badDeleteRoot.status, 200);
+    assert.equal(((await badDeleteRoot.json()) as { ok: boolean }).ok, false);
+
+    const badDeleteMusic = await fetchInstinct(
+      `/file?op=delete&path=${encodeURIComponent('Music/song.mp3')}`,
+    );
+    assert.equal(badDeleteMusic.status, 200);
+    assert.equal(((await badDeleteMusic.json()) as { ok: boolean }).ok, false);
+
+    const execCopy = await fetchInstinct(
+      `/exec?cmd=${encodeURIComponent('cp Desktop/instinct/note.txt Desktop/instinct/copy.txt')}`,
+    );
+    assert.equal(execCopy.status, 200);
+    assert.equal(((await execCopy.json()) as { ok: boolean }).ok, true);
+
+    const execMove = await fetchInstinct(
+      `/exec?cmd=${encodeURIComponent('mv Desktop/instinct/copy.txt Desktop/instinct/moved.txt')}`,
+    );
+    assert.equal(execMove.status, 200);
+    assert.equal(((await execMove.json()) as { ok: boolean }).ok, true);
+
+    const execBlocked = await fetchInstinct(`/exec?cmd=${encodeURIComponent('whoami')}`);
+    assert.equal(execBlocked.status, 200);
+    assert.equal(((await execBlocked.json()) as { ok: boolean }).ok, false);
+
+    const execAsync = await fetchInstinct(
+      `/exec?cmd=${encodeURIComponent('ls Desktop/instinct')}&async=true`,
+    );
+    assert.equal(execAsync.status, 200);
+    const execAsyncJson = (await execAsync.json()) as { ok: boolean; jobId: string };
+    assert.equal(execAsyncJson.ok, true);
+    assert.ok(execAsyncJson.jobId);
+
+    const jobPoll = await fetchInstinct(`/job/${execAsyncJson.jobId}`);
+    assert.equal(jobPoll.status, 200);
+    const jobPollJson = (await jobPoll.json()) as {
+      ok: boolean;
+      status: string;
+      result?: { output?: string };
+    };
+    assert.equal(jobPollJson.ok, true);
+    assert.ok(['running', 'done'].includes(jobPollJson.status));
+
+    const deleteFileRes = await fetchInstinct(
+      `/file?op=delete&path=${encodeURIComponent('Desktop/instinct/moved.txt')}`,
+    );
+    assert.equal(deleteFileRes.status, 200);
+    const deleteFileJson = (await deleteFileRes.json()) as {
+      ok: boolean;
+      op: string;
+      path: string;
+    };
+    assert.deepEqual(deleteFileJson, {
+      ok: true,
+      op: 'delete',
+      path: 'Desktop/instinct/moved.txt',
+    });
+
+    const shotRes = await fetchInstinct('/computer?op=screenshot&app=Safari');
+    assert.equal(shotRes.status, 200);
+    const shotJson = (await shotRes.json()) as {
+      ok: boolean;
+      url: string;
+      captureId: string;
+      imageBase64?: string;
+    };
+    assert.equal(shotJson.ok, true);
+    assert.equal(shotJson.imageBase64, undefined);
+    assert.ok(shotJson.url.includes(`/capture/${shotJson.captureId}.png`));
+    assert.ok(!shotJson.url.includes(mcpSecret));
+
+    const capFetch = await fetch(shotJson.url, { headers: instinctHeaders });
+    assert.equal(capFetch.status, 200);
+    assert.equal(capFetch.headers.get('content-type'), 'image/png');
+    assert.equal(Buffer.from(await capFetch.arrayBuffer()).toString('utf8'), 'png');
+
+    const browserClickRefRes = await fetchInstinct('/browser?action=click&ref=e321');
+    assert.equal(browserClickRefRes.status, 200);
+    assert.equal(((await browserClickRefRes.json()) as { ok: boolean }).ok, true);
+    assert.deepEqual(browserActions.at(-1), { action: 'click', selector: 'e321' });
+
+    const browserClickCoordsRes = await fetchInstinct('/browser?action=click&x=0.5&y=0.25');
+    assert.equal(browserClickCoordsRes.status, 200);
+    assert.equal(((await browserClickCoordsRes.json()) as { ok: boolean }).ok, true);
+    assert.deepEqual(browserActions.at(-1), { action: 'click', x: 0.5, y: 0.25 });
+
+    const browserSnapOffsetRes = await fetchInstinct('/browser?action=snapshot&offset=40000');
+    assert.equal(browserSnapOffsetRes.status, 200);
+    assert.equal(((await browserSnapOffsetRes.json()) as { ok: boolean }).ok, true);
+    assert.deepEqual(browserActions.at(-1), { action: 'snapshot', offset: 40000 });
+
+    const browserClickMissingRes = await fetchInstinct('/browser?action=click');
+    assert.equal(browserClickMissingRes.status, 200);
+    const browserClickMissingJson = (await browserClickMissingRes.json()) as {
+      ok: boolean;
+      error: string;
+      message: string;
+    };
+    assert.equal(browserClickMissingJson.ok, false);
+    assert.equal(browserClickMissingJson.error, 'invalid_request');
+    assert.ok(browserClickMissingJson.message.includes('Provide ref'));
+
+    const hoverRefRes = await fetchInstinct('/computer?op=hover&ref=%40e12&app=Safari');
+    assert.equal(hoverRefRes.status, 200);
+    const hoverRefJson = (await hoverRefRes.json()) as { ok: boolean; op: string; ref: string };
+    assert.equal(hoverRefJson.ok, true);
+    assert.equal(hoverRefJson.op, 'hover');
+    assert.equal(hoverRefJson.ref, '@e12');
+
+    const moveMissingRes = await fetchInstinct('/computer?op=move');
+    assert.equal(moveMissingRes.status, 200);
+    const moveMissingJson = (await moveMissingRes.json()) as {
+      ok: boolean;
+      error: string;
+      message: string;
+    };
+    assert.equal(moveMissingJson.ok, false);
+    assert.equal(moveMissingJson.error, 'invalid_request');
+    assert.ok(moveMissingJson.message.includes('Provide numeric x and y'));
+
+    const agentsRes = await fetchInstinct('/agents');
+    assert.equal(agentsRes.status, 200);
+    const agentsJson = (await agentsRes.json()) as {
+      ok: boolean;
+      agents: Array<{ agentId: string; agentName: string; isDefault: boolean; threadId: string }>;
+    };
+    assert.equal(agentsJson.ok, true);
+    assert.equal(agentsJson.agents[0]?.agentId, 'nod');
+    assert.equal(agentsJson.agents[0]?.agentName, 'Nod');
+    assert.equal(agentsJson.agents[1]?.agentId, testBotId);
+    assert.equal(agentsJson.agents[1]?.agentName, 'Finanzas');
+    assert.notEqual(agentsJson.agents[0]?.threadId, agentsJson.agents[1]?.threadId);
+
+    const replyAgentRes = await fetchInstinct(
+      `/reply?agentId=${testBotId}&text=${encodeURIComponent('Saldo revisado')}`,
+    );
+    assert.equal(replyAgentRes.status, 200);
+    const replyAgentJson = (await replyAgentRes.json()) as {
+      ok: boolean;
+      agentId: string;
+      agentName: string;
+    };
+    assert.equal(replyAgentJson.ok, true);
+    assert.equal(replyAgentJson.agentId, testBotId);
+    assert.equal(replyAgentJson.agentName, 'Finanzas');
+
+    const agentMsgsRes = await fetchInstinct(`/messages?agentId=${testBotId}&limit=10`);
+    assert.equal(agentMsgsRes.status, 200);
+    const agentMsgsJson = (await agentMsgsRes.json()) as {
+      ok: boolean;
+      messages: Array<{ agentId: string; agentName: string; text: string }>;
+    };
+    assert.equal(agentMsgsJson.ok, true);
+    assert.equal(agentMsgsJson.messages.length, 1);
+    assert.equal(agentMsgsJson.messages[0]?.agentId, testBotId);
+    assert.equal(agentMsgsJson.messages[0]?.agentName, 'Finanzas');
+    assert.equal(agentMsgsJson.messages[0]?.text, 'Saldo revisado');
+
+    const badAgentRes = await fetchInstinct(
+      '/reply?agentId=00000000-0000-4000-8000-000000000099&text=Hola',
+    );
+    assert.equal(badAgentRes.status, 200);
+    assert.equal(((await badAgentRes.json()) as { ok: boolean }).ok, false);
+
+    const identifyRes = await fetchInstinct('/controller?op=identify&name=Muse');
+    assert.equal(identifyRes.status, 200);
+    const identifyJson = (await identifyRes.json()) as {
+      ok: boolean;
+      connected: boolean;
+      activeName: string;
+    };
+    assert.equal(identifyJson.ok, true);
+    assert.equal(identifyJson.connected, true);
+    assert.equal(identifyJson.activeName, 'Muse');
+
+    const ctrlStatusRes = await fetchInstinct('/status');
+    assert.equal(ctrlStatusRes.status, 200);
+    const ctrlStatusJson = (await ctrlStatusRes.json()) as {
+      ok: boolean;
+      activeAgent: { connected: boolean; name: string };
+    };
+    assert.equal(ctrlStatusJson.activeAgent.connected, true);
+    assert.equal(ctrlStatusJson.activeAgent.name, 'Muse');
+
+    const blockedInstinctRes = await fetchInstinct('/computer?op=apps');
+    assert.equal(blockedInstinctRes.status, 200);
+    const blockedInstinctJson = (await blockedInstinctRes.json()) as {
+      ok: boolean;
+      activeAgent?: string;
+      error?: string;
+    };
+    assert.equal(blockedInstinctJson.ok, false);
+    assert.equal(blockedInstinctJson.activeAgent, 'Muse');
+
+    const switchBackInstinct = await fetchInstinct('/controller?op=identify&name=Instinct');
+    assert.equal(switchBackInstinct.status, 200);
+    const allowedInstinctRes = await fetchInstinct('/computer?op=apps');
+    assert.equal(((await allowedInstinctRes.json()) as { ok: boolean }).ok, true);
+
+    const blockedMcpRes = await fetch(`http://127.0.0.1:${port}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${mcpSecret}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'tools/call',
+        params: { name: 'nod_computer', arguments: { op: 'apps' } },
+      }),
+    });
+    assert.equal(blockedMcpRes.status, 200);
+    const blockedMcpJson = (await blockedMcpRes.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    assert.equal(blockedMcpJson.result?.isError, true);
+    assert.ok(blockedMcpJson.result?.content?.[0]?.text?.includes('Instinct'));
+
+    const bearerStatus = await fetch(`http://127.0.0.1:${port}/api/instinct/status`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(bearerStatus.status, 200);
+    assert.equal(((await bearerStatus.json()) as { ok: boolean }).ok, true);
+
+    const logRes = await fetch(`http://127.0.0.1:${port}/api/instinct/log?limit=20`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(logRes.status, 200);
+    const logJson = (await logRes.json()) as {
+      ok: boolean;
+      entries: Array<{ route: string; durationMs: number }>;
+    };
+    assert.equal(logJson.ok, true);
+    assert.ok(logJson.entries.length > 0);
+    assert.ok(logJson.entries.every((item) => !item.route.includes(mcpSecret)));
+
+    const patchRelay = await fetch(`http://127.0.0.1:${port}/api/mcp/info`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        origin: `http://127.0.0.1:${port}`,
+        cookie: `nod-access-${port}=${accessSecret}`,
+      },
+      body: JSON.stringify({
+        relayEnabled: true,
+        relayChannel: 'email',
+        relayRecipient: 'agent@example.com',
+      }),
+    });
+    assert.equal(patchRelay.status, 200);
+    const patchRelayJson = (await patchRelay.json()) as {
+      relayEnabled: boolean;
+      relayChannel: string;
+      relayRecipient: string;
+    };
+    assert.equal(patchRelayJson.relayEnabled, true);
+    assert.equal(patchRelayJson.relayChannel, 'email');
+    assert.equal(patchRelayJson.relayRecipient, 'agent@example.com');
+
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId,
+      text: 'Crea una carpeta en mi escritorio',
+    });
+    assert.equal(relayedMessages.length, 1);
+    assert.equal(relayedMessages[0]?.channel, 'email');
+    assert.equal(relayedMessages[0]?.recipient, 'agent@example.com');
+    assert.ok(relayedMessages[0]?.text.includes('Origen: nod_app'));
+    assert.ok(relayedMessages[0]?.text.includes('Crea una carpeta en mi escritorio'));
+    assert.ok(relayedMessages[0]?.text.includes(`URL base: http://127.0.0.1:${port}/api/instinct`));
+    assert.ok(!relayedMessages[0]?.text.includes(mcpSecret));
+
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId,
+      text: 'Segundo mensaje dentro de 5 minutos',
+    });
+    assert.equal(relayedMessages.length, 1);
+
+    const nextTimeoutRes = await fetch(`http://127.0.0.1:${port}/api/instinct/next?timeout=0.2`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(nextTimeoutRes.status, 200);
+    const nextTimeoutJson = (await nextTimeoutRes.json()) as { ok: boolean; timeout: boolean };
+    assert.deepEqual(nextTimeoutJson, { ok: true, timeout: true });
+
+    const rotateRes = await fetch(`http://127.0.0.1:${port}/api/mcp/rotate-token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: `http://127.0.0.1:${port}`,
+        cookie: `nod-access-${port}=${accessSecret}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rotateRes.status, 200);
+    const rotatedInfo = (await rotateRes.json()) as { token?: string };
+    assert.ok(rotatedInfo.token && rotatedInfo.token !== mcpSecret);
+
+    const oldTokenCheck = await fetch(`http://127.0.0.1:${port}/api/instinct/status`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(oldTokenCheck.status, 401);
+
+    const newTokenCheck = await fetch(`http://127.0.0.1:${port}/api/instinct/status`, {
+      headers: { Authorization: `Bearer ${rotatedInfo.token}` },
+    });
+    assert.equal(newTokenCheck.status, 200);
+    assert.equal(((await newTokenCheck.json()) as { ok: boolean }).ok, true);
+
+    await client.close();
+  } finally {
+    await mcp.close();
+    await serverApp.close();
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('Nod server enforces reply idempotency, atomic message claims, exclusive controller lock, and instant switch wakeups', async () => {
+  const fakePool = createFakePool();
+  const fakeHome = await mkdtemp(join(tmpdir(), 'nod-mcp-lock-'));
+  let desktopCalls = 0;
+  let browserCalls = 0;
+
+  const probe = Fastify({ logger: false });
+  await probe.listen({ host: '127.0.0.1', port: 0 });
+  const address = probe.server.address();
+  assert(address && typeof address === 'object');
+  const port = address.port;
+  await probe.close();
+
+  const serverApp = Fastify({ logger: false });
+  registerLocalAccess(serverApp, port, {
+    key: accessSecret,
+    dataRoot: fakeHome,
+    mcpToken: () => readDynamicMcpToken(fakeHome, mcpSecret),
+  });
+
+  const controllerPath = join(fakeHome, 'mcp-controller.json');
+  const writeController = async (state: {
+    connected: boolean;
+    activeId: string | null;
+    activeName: string | null;
+    source: 'external_mcp' | 'none';
+  }) => {
+    await writeFile(
+      controllerPath,
+      `${JSON.stringify(
+        {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          profiles: [
+            { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+            { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+  };
+
+  await writeController({
+    connected: true,
+    activeId: 'muse',
+    activeName: 'Muse',
+    source: 'external_mcp',
+  });
+
+  const mcp = createMcpServer({
+    pool: fakePool as unknown as Pool,
+    ownerId: testOwner,
+    dataRoot: fakeHome,
+    localFilesHome: fakeHome,
+    publicOrigin: `http://127.0.0.1:${port}`,
+    token: async () => readDynamicMcpToken(fakeHome, mcpSecret),
+    desktop: {
+      async request(payload) {
+        desktopCalls += 1;
+        return { apps: [{ pid: 1, bundle: 'com.apple.Safari', name: 'Safari' }], op: payload.op };
+      },
+    },
+    computer: {
+      async act(_tid, action) {
+        browserCalls += 1;
+        return { text: `ok:${action.action}`, url: action.url ?? 'https://example.com' };
+      },
+      async screenshot() {
+        return Buffer.from('png');
+      },
+    },
+    createAdapter: createMcpHttpAdapter,
+    configuration: () =>
+      configuration({
+        provider: '',
+        model: '',
+        llmReady: false,
+        integrationsReady: true,
+      }),
+    listBots: async () => [],
+    listTasks: async () => [],
+  });
+  mcp.registerRoutes(serverApp);
+  await serverApp.listen({ host: '127.0.0.1', port });
+
+  const mcpUrl = `http://127.0.0.1:${port}/api/mcp`;
+  const instinctBase = `http://127.0.0.1:${port}/api/instinct`;
+  const bearerHeaders = { Authorization: `Bearer ${mcpSecret}` };
+
+  const callMcpTool = async (name: string, args: Record<string, unknown>, agentHeader?: string) => {
+    const res = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${mcpSecret}`,
+        ...(agentHeader ? { 'x-agent-name': agentHeader } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 100_000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const raw = await res.text();
+    const jsonLine = raw.startsWith('event:')
+      ? (raw
+          .split('\n')
+          .find((line) => line.startsWith('data: '))
+          ?.slice(6) ?? '{}')
+      : raw;
+    const envelope = JSON.parse(jsonLine) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    const text = envelope.result?.content?.[0]?.text ?? '{}';
+    return {
+      isError: Boolean(envelope.result?.isError),
+      text,
+      payload: JSON.parse(text) as Record<string, unknown>,
+    };
+  };
+
+  try {
+    const userMsg0 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa0';
+    const userMsg1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+    const userMsg2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+    const userMsg3 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
+    fakePool.addUserMessage(userMsg0, 'Mensaje base');
+    fakePool.addUserMessage(userMsg1, 'Hola Muse');
+
+    const [r1, r2] = await Promise.all([
+      callMcpTool(
+        'nod_post_reply',
+        { text: 'Respuesta única', agentId: 'nod', replyToMessageId: userMsg1 },
+        'Muse',
+      ),
+      callMcpTool(
+        'nod_post_reply',
+        { text: 'Respuesta duplicada', agentId: 'nod', replyToMessageId: userMsg1 },
+        'Muse',
+      ),
+    ]);
+    assert.equal(r1.isError, false);
+    assert.equal(r2.isError, false);
+    assert.equal(r1.payload.ok, true);
+    assert.equal(r2.payload.ok, true);
+    assert.equal(r1.payload.messageId, r2.payload.messageId);
+    const dedupFlags = [r1.payload.deduplicated === true, r2.payload.deduplicated === true].sort();
+    assert.deepEqual(dedupFlags, [false, true]);
+    assert.equal(fakePool.assistantReplies().length, 1);
+
+    const httpDupRes = await fetch(
+      `${instinctBase}/reply?agentId=nod&replyToMessageId=${userMsg1}&text=${encodeURIComponent('Intento HTTP duplicado')}`,
+      { headers: { ...bearerHeaders, 'x-agent-name': 'Muse' } },
+    );
+    const httpDupJson = (await httpDupRes.json()) as {
+      ok: boolean;
+      deduplicated?: boolean;
+      messageId: string;
+    };
+    assert.equal(httpDupJson.ok, true);
+    assert.equal(httpDupJson.deduplicated, true);
+    assert.equal(httpDupJson.messageId, r1.payload.messageId);
+    assert.equal(fakePool.assistantReplies().length, 1);
+
+    const otherAgentReply = await callMcpTool(
+      'nod_post_reply',
+      { text: 'Respuesta de Finanzas', agentId: testBotId, replyToMessageId: userMsg1 },
+      'Muse',
+    );
+    assert.equal(otherAgentReply.isError, false);
+    assert.equal(otherAgentReply.payload.ok, true);
+    assert.equal(otherAgentReply.payload.deduplicated, undefined);
+    assert.notEqual(otherAgentReply.payload.messageId, r1.payload.messageId);
+    assert.equal(fakePool.assistantReplies().length, 2);
+
+    fakePool.addUserMessage(userMsg2, 'Segundo mensaje');
+    const [claim1, claim2] = await Promise.all([
+      callMcpTool('nod_wait_message', { after: userMsg1, timeoutSec: 0.3 }, 'Muse'),
+      callMcpTool('nod_wait_message', { after: userMsg1, timeoutSec: 0.3 }, 'Muse'),
+    ]);
+    const claimedList = [claim1.payload, claim2.payload];
+    const winners = claimedList.filter((item) => item.timeout === false);
+    const timeouts = claimedList.filter((item) => item.timeout === true);
+    assert.equal(winners.length, 1);
+    assert.equal(timeouts.length, 1);
+    assert.equal((winners[0]?.message as { id?: string })?.id, userMsg2);
+
+    fakePool.addUserMessage(userMsg3, 'Tercer mensaje');
+    const [nextWin1, nextWin2] = await Promise.all([
+      callMcpTool('nod_wait_message', { after: userMsg1, timeoutSec: 0.3 }, 'Muse'),
+      callMcpTool('nod_wait_message', { after: userMsg1, timeoutSec: 0.3 }, 'Muse'),
+    ]);
+    const secondWinners = [nextWin1.payload, nextWin2.payload].filter(
+      (item) => item.timeout === false,
+    );
+    assert.equal(secondWinners.length, 1);
+    assert.equal((secondWinners[0]?.message as { id?: string })?.id, userMsg3);
+
+    await writeController({
+      connected: true,
+      activeId: 'instinct',
+      activeName: 'Instinct',
+      source: 'external_mcp',
+    });
+
+    const repliesBeforeBlock = fakePool.assistantReplies().length;
+    const desktopBeforeBlock = desktopCalls;
+    const browserBeforeBlock = browserCalls;
+
+    const museHttpReply = await fetch(
+      `${instinctBase}/reply?agentId=nod&replyToMessageId=${userMsg2}&text=${encodeURIComponent('No debe entrar')}`,
+      { headers: { ...bearerHeaders, 'x-agent-name': 'Muse' } },
+    );
+    const museHttpReplyJson = (await museHttpReply.json()) as { ok: boolean; error: string };
+    assert.equal(museHttpReplyJson.ok, false);
+    assert.equal(museHttpReplyJson.error, 'controller_not_active');
+
+    const museHttpComputer = await fetch(`${instinctBase}/computer?op=apps`, {
+      headers: { ...bearerHeaders, 'x-agent-name': 'Muse' },
+    });
+    const museHttpComputerJson = (await museHttpComputer.json()) as { ok: boolean; error: string };
+    assert.equal(museHttpComputerJson.ok, false);
+    assert.equal(museHttpComputerJson.error, 'controller_not_active');
+
+    const museHttpBrowser = await fetch(
+      `${instinctBase}/browser?action=open&url=${encodeURIComponent('https://example.com')}`,
+      { headers: { ...bearerHeaders, 'x-agent-name': 'Muse' } },
+    );
+    const museHttpBrowserJson = (await museHttpBrowser.json()) as { ok: boolean; error: string };
+    assert.equal(museHttpBrowserJson.ok, false);
+    assert.equal(museHttpBrowserJson.error, 'controller_not_active');
+
+    const museHttpFile = await fetch(
+      `${instinctBase}/file?op=mkdir&path=${encodeURIComponent('Desktop/blocked-by-lock')}`,
+      { headers: { ...bearerHeaders, 'x-agent-name': 'Muse' } },
+    );
+    const museHttpFileJson = (await museHttpFile.json()) as { ok: boolean; error: string };
+    assert.equal(museHttpFileJson.ok, false);
+    assert.equal(museHttpFileJson.error, 'controller_not_active');
+
+    const museMcpReply = await callMcpTool(
+      'nod_post_reply',
+      { text: 'No debe entrar MCP', agentId: 'nod', replyToMessageId: userMsg2 },
+      'Muse',
+    );
+    assert.equal(museMcpReply.isError, true);
+    assert.equal(museMcpReply.payload.ok, false);
+    assert.equal(museMcpReply.payload.error, 'controller_not_active');
+
+    const museMcpComputer = await callMcpTool('nod_computer', { op: 'apps' }, 'Muse');
+    assert.equal(museMcpComputer.isError, true);
+    assert.equal(museMcpComputer.payload.ok, false);
+    assert.equal(museMcpComputer.payload.error, 'controller_not_active');
+
+    const museMcpBrowser = await callMcpTool(
+      'nod_browser',
+      { action: 'open', url: 'https://example.com' },
+      'Muse',
+    );
+    assert.equal(museMcpBrowser.isError, true);
+    assert.equal(museMcpBrowser.payload.ok, false);
+    assert.equal(museMcpBrowser.payload.error, 'controller_not_active');
+
+    const museMcpFile = await callMcpTool(
+      'nod_local_file',
+      { op: 'mkdir', path: 'Desktop/blocked-by-lock-mcp' },
+      'Muse',
+    );
+    assert.equal(museMcpFile.isError, true);
+    assert.equal(museMcpFile.payload.ok, false);
+    assert.equal(museMcpFile.payload.error, 'controller_not_active');
+
+    assert.equal(fakePool.assistantReplies().length, repliesBeforeBlock);
+    assert.equal(desktopCalls, desktopBeforeBlock);
+    assert.equal(browserCalls, browserBeforeBlock);
+    await assert.rejects(stat(join(fakeHome, 'Desktop/blocked-by-lock')));
+    await assert.rejects(stat(join(fakeHome, 'Desktop/blocked-by-lock-mcp')));
+
+    const instinctNextClaim = await fetch(`${instinctBase}/next?after=${userMsg1}&timeout=0.3`, {
+      headers: bearerHeaders,
+    });
+    const instinctNextClaimJson = (await instinctNextClaim.json()) as {
+      ok: boolean;
+      timeout: boolean;
+      message?: { id: string };
+    };
+    assert.equal(instinctNextClaimJson.ok, true);
+    assert.equal(instinctNextClaimJson.timeout, false);
+    assert.equal(instinctNextClaimJson.message?.id, userMsg2);
+
+    const startedSwitchWait = Date.now();
+    const openNextPromise = fetch(`${instinctBase}/next?timeout=10`, { headers: bearerHeaders });
+    const openMcpWaitPromise = callMcpTool('nod_wait_message', { timeoutSec: 10 }, 'Instinct');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await writeController({
+      connected: true,
+      activeId: 'muse',
+      activeName: 'Muse',
+      source: 'external_mcp',
+    });
+
+    const [openNextRes, openMcpWait] = await Promise.all([openNextPromise, openMcpWaitPromise]);
+    const elapsedMs = Date.now() - startedSwitchWait;
+    assert.ok(elapsedMs < 3000, `Expected instant wakeup on switch, took ${elapsedMs}ms`);
+
+    const openNextJson = (await openNextRes.json()) as {
+      ok: boolean;
+      timeout: boolean;
+      activeController?: { connected: boolean; id: string | null; name: string | null };
+    };
+    assert.equal(openNextJson.ok, true);
+    assert.equal(openNextJson.timeout, true);
+    assert.equal(openNextJson.activeController?.connected, true);
+    assert.equal(openNextJson.activeController?.name, 'Muse');
+
+    assert.equal(openMcpWait.isError, false);
+    assert.equal(openMcpWait.payload.timeout, true);
+    assert.equal((openMcpWait.payload.activeController as { name?: string })?.name, 'Muse');
+
+    const museReclaim = await callMcpTool(
+      'nod_wait_message',
+      { after: userMsg1, timeoutSec: 0.5 },
+      'Muse',
+    );
+    assert.equal(museReclaim.payload.timeout, false);
+    assert.equal((museReclaim.payload.message as { id?: string })?.id, userMsg2);
+
+    await writeController({
+      connected: false,
+      activeId: null,
+      activeName: null,
+      source: 'none',
+    });
+    const disconnectedReply = await fetch(
+      `${instinctBase}/reply?text=${encodeURIComponent('Sin controlador')}`,
+      { headers: bearerHeaders },
+    );
+    const disconnectedReplyJson = (await disconnectedReply.json()) as {
+      ok: boolean;
+      error: string;
+    };
+    assert.equal(disconnectedReplyJson.ok, false);
+    assert.equal(disconnectedReplyJson.error, 'controller_not_active');
+
+    const logRes = await fetch(`${instinctBase}/log?limit=100`, { headers: bearerHeaders });
+    const logJson = (await logRes.json()) as {
+      ok: boolean;
+      entries: Array<{
+        route: string;
+        summary: string;
+        event?: string;
+        agentId?: string;
+        replyToMessageId?: string;
+        activeController?: string | null;
+      }>;
+    };
+    assert.equal(logJson.ok, true);
+    assert.ok(
+      logJson.entries.every(
+        (entry) => !entry.route.includes(mcpSecret) && !entry.summary.includes(mcpSecret),
+      ),
+    );
+    assert.ok(
+      logJson.entries.some(
+        (entry) =>
+          entry.event === 'reply_deduplicated' &&
+          entry.agentId === 'nod' &&
+          entry.replyToMessageId === userMsg1 &&
+          entry.activeController === 'Muse',
+      ),
+    );
+    assert.ok(
+      logJson.entries.some(
+        (entry) =>
+          entry.event === 'controller_rejected' &&
+          entry.route.includes('/reply') &&
+          entry.agentId === 'nod' &&
+          entry.replyToMessageId === userMsg2 &&
+          entry.activeController === 'Instinct',
+      ),
+    );
+    assert.ok(
+      logJson.entries.some(
+        (entry) =>
+          entry.event === 'controller_rejected' &&
+          entry.route === '/api/mcp:nod_post_reply' &&
+          entry.agentId === 'nod' &&
+          entry.replyToMessageId === userMsg2 &&
+          entry.activeController === 'Instinct',
+      ),
+    );
+  } finally {
+    await mcp.close();
+    await serverApp.close();
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('Nod server supports per-agent tokens with graceful rotation, heartbeat timeout, afterSeq, separate threads, POST mutations, /health, 5MB chunked upload, message states, approvals, and native browser', async () => {
+  const fakePool = createFakePool();
+  const fakeHome = await mkdtemp(join(tmpdir(), 'nod-mcp-phases-'));
+  let virtualNowMs = Date.now();
+  const openedNativeUrls: string[] = [];
+
+  const probe = Fastify({ logger: false });
+  await probe.listen({ host: '127.0.0.1', port: 0 });
+  const address = probe.server.address();
+  assert(address && typeof address === 'object');
+  const port = address.port;
+  await probe.close();
+
+  const serverApp = Fastify({ logger: false });
+  registerLocalAccess(serverApp, port, {
+    key: accessSecret,
+    dataRoot: fakeHome,
+    mcpToken: () => readDynamicMcpToken(fakeHome, mcpSecret),
+  });
+
+  const controllerPath = join(fakeHome, 'mcp-controller.json');
+  await writeFile(
+    controllerPath,
+    `${JSON.stringify(
+      {
+        connected: true,
+        activeId: 'instinct',
+        activeName: 'Instinct',
+        source: 'external_mcp',
+        updatedAt: new Date(virtualNowMs).toISOString(),
+        lastSeenAt: new Date(virtualNowMs).toISOString(),
+        profiles: [
+          { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+          { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+        ],
+        history: [],
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
+
+  const mcp = createMcpServer({
+    pool: fakePool as unknown as Pool,
+    ownerId: testOwner,
+    dataRoot: fakeHome,
+    localFilesHome: fakeHome,
+    publicOrigin: `http://127.0.0.1:${port}`,
+    heartbeatTimeoutMs: 60_000,
+    heartbeatAutoDisconnect: true,
+    now: () => virtualNowMs,
+    requireControlApprovals: true,
+    openNativeBrowser: async (url) => {
+      openedNativeUrls.push(url);
+    },
+    token: async () => readDynamicMcpToken(fakeHome, mcpSecret),
+    desktop: {
+      async request(payload) {
+        return { apps: [{ pid: 7, bundle: 'com.apple.Safari', name: 'Safari' }], op: payload.op };
+      },
+    },
+    computer: {
+      async act(_tid, action) {
+        return { text: `ok:${action.action}`, url: action.url ?? 'https://example.com' };
+      },
+      async screenshot() {
+        return Buffer.from('png');
+      },
+    },
+    createAdapter: createMcpHttpAdapter,
+    configuration: () =>
+      configuration({
+        provider: '',
+        model: '',
+        llmReady: false,
+        integrationsReady: true,
+      }),
+    listBots: async () => [],
+    listTasks: async () => [],
+  });
+  mcp.registerRoutes(serverApp);
+  await serverApp.listen({ host: '127.0.0.1', port });
+
+  const ownerHeaders = {
+    'content-type': 'application/json',
+    origin: `http://127.0.0.1:${port}`,
+    cookie: `nod-access-${port}=${accessSecret}`,
+  };
+  const instinctBase = `http://127.0.0.1:${port}/api/instinct`;
+
+  try {
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as {
+      ok: boolean;
+      version: string;
+      uptimeSec: number;
+      capabilities: { browserAudioToSystemSpeakers: boolean; openNativeBrowser: boolean };
+      activeController: { connected: boolean; name: string | null };
+    };
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.version, '0.1.0');
+    assert.equal(typeof healthJson.uptimeSec, 'number');
+    assert.equal(healthJson.capabilities.browserAudioToSystemSpeakers, false);
+    assert.equal(healthJson.capabilities.openNativeBrowser, true);
+    assert.equal(healthJson.activeController.name, 'Instinct');
+
+    const createInstinctTok = await fetch(`http://127.0.0.1:${port}/api/mcp/agent-tokens/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentId: 'instinct', agentName: 'Instinct', graceMs: 600_000 }),
+    });
+    assert.equal(createInstinctTok.status, 200);
+    const instinctTok1 = ((await createInstinctTok.json()) as { token: string }).token;
+
+    const createMuseTok = await fetch(`http://127.0.0.1:${port}/api/mcp/agent-tokens/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentId: 'muse', agentName: 'Muse', graceMs: 600_000 }),
+    });
+    assert.equal(createMuseTok.status, 200);
+    const museTok = ((await createMuseTok.json()) as { token: string }).token;
+
+    const rotateInstinctTok = await fetch(`http://127.0.0.1:${port}/api/mcp/agent-tokens/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentId: 'instinct', agentName: 'Instinct', graceMs: 600_000 }),
+    });
+    const instinctTok2 = ((await rotateInstinctTok.json()) as { token: string }).token;
+    assert.notEqual(instinctTok1, instinctTok2);
+
+    const oldGraceStillWorks = await fetch(`${instinctBase}/status`, {
+      headers: { Authorization: `Bearer ${instinctTok1}` },
+    });
+    assert.equal(oldGraceStillWorks.status, 200);
+    assert.equal(((await oldGraceStillWorks.json()) as { ok: boolean }).ok, true);
+
+    const newTokWorks = await fetch(`${instinctBase}/status`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    assert.equal(newTokWorks.status, 200);
+    const statusJson = (await newTokWorks.json()) as {
+      ok: boolean;
+      capabilities: { browserAudioToSystemSpeakers: boolean; openNativeBrowser: boolean };
+    };
+    assert.equal(statusJson.capabilities.browserAudioToSystemSpeakers, false);
+    assert.equal(statusJson.capabilities.openNativeBrowser, true);
+
+    const pathDeprecatedRes = await fetch(
+      `http://127.0.0.1:${port}/api/instinct/${instinctTok2}/status`,
+    );
+    assert.equal(pathDeprecatedRes.status, 401);
+    const pathDeprecatedJson = (await pathDeprecatedRes.json()) as { ok: boolean; error: string };
+    assert.equal(pathDeprecatedJson.ok, false);
+    assert.equal(pathDeprecatedJson.error, 'token_in_path_deprecated');
+
+    const museSpoofReply = await fetch(`${instinctBase}/reply`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${museTok}`,
+        'x-agent-name': 'Instinct',
+      },
+      body: JSON.stringify({ text: 'Spoof attempt' }),
+    });
+    const museSpoofJson = (await museSpoofReply.json()) as { ok: boolean; error: string };
+    assert.equal(museSpoofJson.ok, false);
+    assert.equal(museSpoofJson.error, 'controller_not_active');
+
+    const nodMsg1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+    const nodMsg2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
+    const nodMsg3 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3';
+    const botMsg1 = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+    fakePool.addUserMessage(nodMsg1, 'Primero para Nod', null);
+    fakePool.addUserMessage(botMsg1, 'Mensaje solo para Finanzas', testBotId);
+    fakePool.addUserMessage(nodMsg2, 'Segundo para Nod', null);
+
+    const nodThreadRes = await fetch(`${instinctBase}/messages?agentId=nod&limit=20`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const nodThreadJson = (await nodThreadRes.json()) as {
+      ok: boolean;
+      threadId: string;
+      messages: Array<{ id: string; seq: number; status?: string; agentId: string }>;
+    };
+    assert.equal(nodThreadJson.ok, true);
+    assert.equal(nodThreadJson.messages.length, 2);
+    assert.ok(nodThreadJson.messages.every((m) => m.agentId === 'nod'));
+    assert.equal(nodThreadJson.messages[0]?.status, 'received');
+
+    const botThreadRes = await fetch(`${instinctBase}/messages?agentId=${testBotId}&limit=20`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const botThreadJson = (await botThreadRes.json()) as {
+      ok: boolean;
+      threadId: string;
+      messages: Array<{ id: string; agentId: string }>;
+    };
+    assert.equal(botThreadJson.ok, true);
+    assert.notEqual(botThreadJson.threadId, nodThreadJson.threadId);
+    assert.equal(botThreadJson.messages.length, 1);
+    assert.equal(botThreadJson.messages[0]?.id, botMsg1);
+
+    const seq1Res = await fetch(`${instinctBase}/next?agentId=nod&afterSeq=0&timeout=0.3`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const seq1Json = (await seq1Res.json()) as {
+      ok: boolean;
+      timeout: boolean;
+      lastSeq: number;
+      message: { id: string; seq: number; status: string; claimedBy: string };
+    };
+    assert.equal(seq1Json.ok, true);
+    assert.equal(seq1Json.timeout, false);
+    assert.equal(seq1Json.message.id, nodMsg1);
+    assert.equal(seq1Json.message.seq, 1);
+    assert.equal(seq1Json.message.status, 'claimed');
+    assert.equal(seq1Json.message.claimedBy, 'Instinct');
+
+    fakePool.addUserMessage(nodMsg3, 'Tercero para Nod', null);
+
+    const seq2Res = await fetch(
+      `${instinctBase}/next?agentId=nod&afterSeq=${seq1Json.lastSeq}&timeout=0.3`,
+      { headers: { Authorization: `Bearer ${instinctTok2}` } },
+    );
+    const seq2Json = (await seq2Res.json()) as {
+      timeout: boolean;
+      lastSeq: number;
+      message: { id: string; seq: number };
+    };
+    assert.equal(seq2Json.timeout, false);
+    assert.equal(seq2Json.message.id, nodMsg2);
+    assert.equal(seq2Json.message.seq, 2);
+
+    const seq3Res = await fetch(
+      `${instinctBase}/next?agentId=nod&afterSeq=${seq2Json.lastSeq}&timeout=0.3`,
+      { headers: { Authorization: `Bearer ${instinctTok2}` } },
+    );
+    const seq3Json = (await seq3Res.json()) as {
+      timeout: boolean;
+      lastSeq: number;
+      message: { id: string; seq: number };
+    };
+    assert.equal(seq3Json.timeout, false);
+    assert.equal(seq3Json.message.id, nodMsg3);
+    assert.equal(seq3Json.message.seq, 3);
+
+    const postReplyRes = await fetch(`${instinctBase}/reply`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({
+        agentId: 'nod',
+        replyToMessageId: nodMsg1,
+        text: 'Respondido por POST',
+      }),
+    });
+    assert.equal(((await postReplyRes.json()) as { ok: boolean }).ok, true);
+
+    const afterAnswerMsgs = await fetch(`${instinctBase}/messages?agentId=nod&limit=20`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const afterAnswerJson = (await afterAnswerMsgs.json()) as {
+      messages: Array<{ id: string; status?: string }>;
+    };
+    assert.equal(afterAnswerJson.messages.find((m) => m.id === nodMsg1)?.status, 'answered');
+
+    const markDoneRes = await fetch(`${instinctBase}/message-status`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ messageId: nodMsg1, status: 'action_done' }),
+    });
+    assert.equal(((await markDoneRes.json()) as { status: string }).status, 'action_done');
+
+    const nativeRes = await fetch(`${instinctBase}/open-native-browser`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }),
+    });
+    const nativeJson = (await nativeRes.json()) as { ok: boolean; opened: boolean; url: string };
+    assert.equal(nativeJson.ok, true);
+    assert.equal(nativeJson.opened, true);
+    assert.equal(openedNativeUrls[0], 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+
+    const fiveMb = Buffer.alloc(5 * 1024 * 1024);
+    for (let i = 0; i < fiveMb.length; i += 997) {
+      fiveMb[i] = i % 251;
+    }
+    const expectedHash = createHash('sha256').update(fiveMb).digest('hex');
+
+    const startUploadRes = await fetch(`${instinctBase}/upload/start`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ path: 'Desktop/big-5mb.bin', totalSize: fiveMb.length }),
+    });
+    const startUploadJson = (await startUploadRes.json()) as {
+      ok: boolean;
+      sessionId: string;
+      maxChunkBytes: number;
+    };
+    assert.equal(startUploadJson.ok, true);
+    assert.ok(startUploadJson.maxChunkBytes >= 1024 * 1024);
+
+    const chunkSize = 1024 * 1024;
+    for (let idx = 0; idx < 5; idx++) {
+      const slice = fiveMb.subarray(idx * chunkSize, (idx + 1) * chunkSize);
+      const chunkRes = await fetch(`${instinctBase}/upload/chunk`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Authorization: `Bearer ${instinctTok2}`,
+        },
+        body: JSON.stringify({
+          sessionId: startUploadJson.sessionId,
+          index: idx,
+          b64: slice.toString('base64'),
+        }),
+      });
+      assert.equal(((await chunkRes.json()) as { ok: boolean }).ok, true);
+    }
+
+    const finishUploadRes = await fetch(`${instinctBase}/upload/finish`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ sessionId: startUploadJson.sessionId }),
+    });
+    const finishUploadJson = (await finishUploadRes.json()) as {
+      ok: boolean;
+      bytes: number;
+      path: string;
+    };
+    assert.equal(finishUploadJson.ok, true);
+    assert.equal(finishUploadJson.bytes, fiveMb.length);
+    const writtenBuf = await readFile(join(fakeHome, 'Desktop/big-5mb.bin'));
+    assert.equal(createHash('sha256').update(writtenBuf).digest('hex'), expectedHash);
+
+    const deleteNeedsApprovalRes = await fetch(`${instinctBase}/file`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ op: 'delete', path: 'Desktop/big-5mb.bin' }),
+    });
+    const deleteNeedsApprovalJson = (await deleteNeedsApprovalRes.json()) as {
+      ok: boolean;
+      error: string;
+      approvalId: string;
+    };
+    assert.equal(deleteNeedsApprovalJson.ok, false);
+    assert.equal(deleteNeedsApprovalJson.error, 'approval_required');
+    assert.ok(deleteNeedsApprovalJson.approvalId);
+    assert.ok((await stat(join(fakeHome, 'Desktop/big-5mb.bin'))).isFile());
+
+    const pendingControlRes = await fetch(`http://127.0.0.1:${port}/api/mcp/control-approvals`, {
+      headers: ownerHeaders,
+    });
+    const pendingControlJson = (await pendingControlRes.json()) as {
+      approvals: Array<{ id: string; action: string }>;
+    };
+    assert.ok(
+      pendingControlJson.approvals.some(
+        (item) => item.id === deleteNeedsApprovalJson.approvalId && item.action === 'file_delete',
+      ),
+    );
+
+    const approveDeleteRes = await fetch(`${instinctBase}/approve`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ id: deleteNeedsApprovalJson.approvalId, decision: 'allow' }),
+    });
+    const approveDeleteJson = (await approveDeleteRes.json()) as { ok: boolean; status: string };
+    assert.equal(approveDeleteJson.ok, true);
+    assert.equal(approveDeleteJson.status, 'executed');
+    await assert.rejects(stat(join(fakeHome, 'Desktop/big-5mb.bin')));
+
+    const legacyGetRes = await fetch(`${instinctBase}/computer?op=apps`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    assert.equal(legacyGetRes.headers.get('deprecation'), 'true');
+    assert.equal(((await legacyGetRes.json()) as { ok: boolean }).ok, true);
+
+    const hbRes = await fetch(`${instinctBase}/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    assert.equal(((await hbRes.json()) as { ok: boolean }).ok, true);
+
+    virtualNowMs += 61_000;
+    const afterTimeoutCtrlRes = await fetch(`${instinctBase}/controller`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const afterTimeoutCtrlJson = (await afterTimeoutCtrlRes.json()) as {
+      ok: boolean;
+      connected: boolean;
+      history: Array<{ event: string; origin: string }>;
+    };
+    assert.equal(afterTimeoutCtrlJson.ok, true);
+    assert.equal(afterTimeoutCtrlJson.connected, false);
+    assert.ok(
+      afterTimeoutCtrlJson.history.some(
+        (entry) => entry.event === 'heartbeat_timeout' && entry.origin === 'heartbeat_watchdog',
+      ),
+    );
+
+    const auditLogRes = await fetch(`${instinctBase}/log?limit=200&download=true`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    assert.match(auditLogRes.headers.get('content-disposition') ?? '', /nod-audit-log\.json/);
+    const auditLogJson = (await auditLogRes.json()) as {
+      ok: boolean;
+      entries: Array<{ route: string; summary: string; deprecated?: boolean; event?: string }>;
+    };
+    assert.equal(auditLogJson.ok, true);
+    assert.ok(auditLogJson.entries.some((entry) => entry.deprecated === true));
+    assert.ok(
+      auditLogJson.entries.every(
+        (entry) =>
+          !entry.route.includes(instinctTok1) &&
+          !entry.route.includes(instinctTok2) &&
+          !entry.route.includes(museTok) &&
+          !entry.summary.includes(instinctTok1) &&
+          !entry.summary.includes(instinctTok2) &&
+          !entry.summary.includes(museTok),
+      ),
+    );
+  } finally {
+    await mcp.close();
+    await serverApp.close();
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});

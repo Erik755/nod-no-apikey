@@ -15,6 +15,11 @@ export const webRoot = resolve(process.env.NOD_WEB_ROOT || 'dist/web');
 export const desktopAccess = desktopMode
   ? { token: process.env.NOD_DESKTOP_AUTH_TOKEN || '' }
   : undefined;
+export const mcpToken = process.env.NOD_MCP_TOKEN?.trim() || undefined;
+if (mcpToken !== undefined && !/^[A-Za-z0-9_-]{43,}$/.test(mcpToken))
+  throw new Error(
+    'NOD_MCP_TOKEN must contain at least 43 letters, digits, underscores or hyphens.',
+  );
 if (
   desktopAccess &&
   (host !== '127.0.0.1' ||
@@ -34,8 +39,7 @@ export function configuration(overrides: Partial<Configuration> = {}): Configura
     llmReady: false,
     modelReconnect: false,
     integrationsReady: false,
-    conversationResetEnabled:
-      runtimeEnvironment === 'development' && process.env.NODE_ENV !== 'production',
+    conversationResetEnabled: true,
     ...overrides,
   };
 }

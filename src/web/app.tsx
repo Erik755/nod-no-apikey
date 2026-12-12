@@ -345,11 +345,7 @@ function Workspace({
                   {state ? (
                     <Chat
                       turnTraces={session.capabilities.turnTraces === true}
-                      onReset={
-                        session.capabilities.turnTraces === true
-                          ? (threadId) => resetConversation(threadId, true)
-                          : undefined
-                      }
+                      onReset={(threadId) => resetConversation(threadId, false)}
                       ownerId={ownerId}
                       state={mainState!}
                       streams={mainStreams}

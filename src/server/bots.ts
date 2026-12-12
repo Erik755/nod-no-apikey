@@ -87,6 +87,7 @@ export function createBots(options: {
   ownerId: string;
   validateModel?: (choice: ModelSelection) => void;
   nodModel?: () => ModelSelection | null;
+  externalAgentReady?: () => boolean;
   clearBrowser?: (id: string) => Promise<unknown>;
   removeSchedule?: (id: string) => Promise<unknown>;
   retireWorkspace?: (bot: { id: string; uid: number }) => Promise<unknown>;
@@ -227,9 +228,15 @@ export function createBots(options: {
       ).rows;
       avatar = pickBotClayAvatar(used.map((row) => row.avatar));
     } else await keepAvatar(client, avatar);
-    const model = profile.model ?? options.nodModel?.();
+    const configuredModel = profile.model ?? options.nodModel?.();
+    const externalFallback = !configuredModel && Boolean(options.externalAgentReady?.());
+    const model: ModelSelection | null =
+      configuredModel ??
+      (externalFallback
+        ? { connectionId: 'external-mcp', modelId: 'external-mcp-agent', effort: 'medium' }
+        : null);
     if (!model) throw failure('Connect a model in Settings before you add a bot.', 409);
-    checkModel(model);
+    if (!externalFallback) checkModel(model);
     const id = randomUUID();
     await client.query(
       `INSERT INTO bots(id,owner_id,name,job,instructions,avatar,model,uid)

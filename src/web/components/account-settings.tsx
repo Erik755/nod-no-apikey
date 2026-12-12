@@ -15,6 +15,7 @@ import { DataSharing } from './data-sharing';
 import { LocalFilesSettings } from './local-files-settings';
 import { ComputerUseSettings } from './computer-use-settings';
 import { ModelSettings } from './models';
+import { McpAgentSettings } from './mcp-agent-settings';
 import { VoiceSettings } from './voice-settings';
 import { Memory, type MemoryNavigationState } from '../pages/memory';
 import { GeneralPreferences, QuietHours } from './settings-preferences';
@@ -380,6 +381,12 @@ export function AccountSettings({
                       Models
                     </h2>
                     <ModelSettings />
+                  </section>
+                  <section className="settings-category" aria-labelledby={`${id}-mcp`}>
+                    <h2 id={`${id}-mcp`} tabIndex={-1}>
+                      MCP Agent
+                    </h2>
+                    <McpAgentSettings />
                   </section>
                   <section className="settings-category" aria-labelledby={`${id}-voice`}>
                     <h2 id={`${id}-voice`} tabIndex={-1}>

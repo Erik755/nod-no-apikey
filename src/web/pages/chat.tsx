@@ -1,5 +1,6 @@
 import { Tooltip } from '../components/tooltip';
 import { ResetChat } from '../components/reset-chat';
+import { McpApprovalBanner } from '../components/mcp-approval-banner';
 import {
   Fragment,
   lazy,
@@ -484,6 +485,7 @@ type MessageRowActions = {
   approve(message: Message, approved: boolean, label: string): Promise<boolean | 'unavailable'>;
   pass(message: Message): Promise<{ botId: string; alreadySent: boolean }>;
   reply(message: Message, quote?: string): void;
+  deleteMessage(messageId: string): Promise<void>;
   openTask(taskId: string, messageId: string): void;
 };
 
@@ -616,6 +618,7 @@ const MemoizedMessageRow = memo(function MemoizedMessageRow({
       grouped={grouped}
       handoff={handoff}
       onReply={canReply ? (quote) => actionsRef.current.reply(message, quote) : undefined}
+      onDelete={canReply ? () => actionsRef.current.deleteMessage(message.id) : undefined}
     />
   );
 });
@@ -631,15 +634,18 @@ function ChatComposer({
 }) {
   const [text, setText] = useState('');
   return (
-    <Composer
-      {...props}
-      ready={ready && (modelReady || text.trim().toLowerCase() === '/clear')}
-      text={text}
-      setText={(value) => {
-        setText(value);
-        onEdit?.();
-      }}
-    />
+    <>
+      <McpApprovalBanner />
+      <Composer
+        {...props}
+        ready={ready && (modelReady || text.trim().toLowerCase() === '/clear')}
+        text={text}
+        setText={(value) => {
+          setText(value);
+          onEdit?.();
+        }}
+      />
+    </>
   );
 }
 
@@ -2162,8 +2168,9 @@ export function Chat({
       }
     }
   }
+  const chatReady = Boolean(state.configuration.llmReady || state.configuration.externalAgentReady);
   useEffect(() => {
-    if (!requestedMessage || !state.configuration.llmReady || welcoming) return;
+    if (!requestedMessage || !chatReady || welcoming) return;
     if (handledRequest.current === requestedMessage.id) return;
     handledRequest.current = requestedMessage.id;
     onRequestHandled?.(requestedMessage.id);
@@ -2184,7 +2191,7 @@ export function Chat({
       if (unsent.length) composer.current?.prependText(unsent.join('\n\n'));
       composer.current?.focus();
     });
-  }, [requestedMessage, state.configuration.llmReady, welcoming]);
+  }, [requestedMessage, chatReady, welcoming]);
   function cancelHistory() {
     const request = historyRequest.current;
     if (!request) return;
@@ -2740,6 +2747,11 @@ export function Chat({
       if (!result.sent && result.error) throw new Error(result.error);
       return result.sent;
     },
+    async deleteMessage(messageId) {
+      await api(`/api/messages/${messageId}`, { method: 'DELETE' });
+      setReplyTo((current) => (current?.id === messageId ? null : current));
+      await refresh().catch(() => {});
+    },
     async pass(message) {
       const capture = analyticsForCurrentSession();
       const result = await post<{ botId: string; alreadySent: boolean }>(
@@ -2856,7 +2868,7 @@ export function Chat({
                   .some(
                     (item) => item.role === 'user' && (item.turnId || persistedIds.has(item.id)),
                   )}
-                disabled={sending || !state.configuration.llmReady || welcoming || spendingPaused}
+                disabled={sending || !chatReady || welcoming || spendingPaused}
                 onPick={async (text, position) => {
                   const result = await send(
                     text,
@@ -2895,7 +2907,7 @@ export function Chat({
                     persistedIds,
                   )
                 }
-                disabled={!state.configuration.llmReady || welcoming || spendingPaused}
+                disabled={!chatReady || welcoming || spendingPaused}
                 onStart={(task, position) => {
                   captureAnalytics('task_card_started', {
                     ...(task.kind
@@ -2926,7 +2938,7 @@ export function Chat({
                 startedTaskAnswerId={startedAnswer?.id}
                 approvalTaskId={approvedTask?.id}
                 taskStopped={approvedTask?.status === 'cancelled'}
-                answersDisabled={sending || !state.configuration.llmReady || welcoming}
+                answersDisabled={sending || !chatReady || welcoming}
                 canRetry={
                   message.role === 'assistant' &&
                   Boolean(message.retryable) &&
@@ -2989,6 +3001,7 @@ export function Chat({
       state.tasks,
       state.turns,
       state.configuration.llmReady,
+      chatReady,
       live,
       hasActiveStreams,
       sending,
@@ -3172,7 +3185,7 @@ export function Chat({
               !welcoming &&
               !working &&
               !sending &&
-              (state.configuration.llmReady ? !chat && <Welcome /> : modelSetup)}
+              (chatReady ? !chat && <Welcome /> : modelSetup)}
             <div
               className="messages"
               role="log"
@@ -3199,7 +3212,7 @@ export function Chat({
                         message={message}
                         speakerName={chat?.name}
                         replyFrom={message.replyTo?.role === 'assistant' ? chat?.name : undefined}
-                        answersDisabled={sending || !state.configuration.llmReady || welcoming}
+                        answersDisabled={sending || !chatReady || welcoming}
                         handoffPaused={spendingPaused}
                         connectedAppIds={connectedAppIds}
                         streaming
@@ -3423,7 +3436,7 @@ export function Chat({
                 if (!saved || !hiddenMessageIds.current.has(saved.id)) setReplyTo(saved);
               }}
               ready={!welcoming && !recovering}
-              modelReady={state.configuration.llmReady}
+              modelReady={chatReady}
               busy={connected && working}
               onEdit={replyNotice ? () => setReplyNotice('') : undefined}
               replyTo={
@@ -3457,11 +3470,7 @@ export function Chat({
               onAttachmentHandled={onAttachmentHandled}
             />
           </div>
-          {!state.configuration.llmReady &&
-            !working &&
-            !sending &&
-            visibleMessages.length > 0 &&
-            modelSetup}
+          {!chatReady && !working && !sending && visibleMessages.length > 0 && modelSetup}
         </div>
       </ArtifactWorkspace>
     </PrivateEntryWorkspace>

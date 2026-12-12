@@ -26,6 +26,7 @@ import {
   configuration,
   dataRoot,
   desktopAccess,
+  mcpToken,
   ownerId,
   port,
 } from './config.ts';
@@ -56,7 +57,12 @@ import { laterSupersedingTurnSql, reactionReplySql } from './turn-chain.ts';
 import { VaultError } from './vault.ts';
 import { loopbackHost } from '../shared/loopback.ts';
 import { isMessageReaction } from '../shared/emoji.ts';
-import { accessKey, registerLocalAccess } from './access.ts';
+import {
+  accessKey,
+  readDynamicMcpToken,
+  readSavedPublicHost,
+  registerLocalAccess,
+} from './access.ts';
 import { logFailure, withFailureLog, type FailureLogSink } from './failure-log.ts';
 import { fileBytes } from '../shared/files.ts';
 import { BrowserActionError, type BrowserViewFrame, type Computer } from '../ports/computer.ts';
@@ -291,6 +297,22 @@ export interface AppDependencies {
   speech?: SpeechService;
   attributeAudioUsage?: (client: PoolClient, ids: string[], turnId: string) => Promise<void>;
   submitMessage?: typeof submitUserMessage;
+  onExternalMessage?: (input: {
+    threadId: string;
+    messageId: string;
+    text: string;
+    botId?: string;
+    attachments?: Array<{ name: string; mimeType: string }>;
+  }) => Promise<void>;
+  getMessageStatus?: (
+    messageId: string,
+    role?: string,
+  ) =>
+    | {
+        status: 'received' | 'claimed' | 'answered' | 'action_done' | 'failed';
+        claimedBy: string | null;
+      }
+    | undefined;
   reactToMessage?: (
     messageId: string,
     reaction: MessageReaction | null,
@@ -345,21 +367,26 @@ export async function createApp(dependencies: AppDependencies = {}) {
         ),
       ]),
     );
-    return rows.map((message) =>
-      messageView(
+    return rows.map((message) => {
+      const view = messageView(
         message.replyTo && !message.replyTo.isQuote
           ? {
               ...message,
               replyTo: { ...message.replyTo, text: previews.get(message.replyTo.id) ?? '' },
             }
           : message,
-      ),
-    );
+      );
+      const statusInfo = dependencies.getMessageStatus?.(view.id, view.role);
+      return statusInfo
+        ? { ...view, mcpStatus: statusInfo.status, mcpClaimedBy: statusInfo.claimedBy }
+        : view;
+    });
   }
   const app = Fastify({
     logger: false,
     bodyLimit: 256 * 1024,
     requestTimeout: 300_000,
+    keepAliveTimeout: 120_000,
     trustProxy: false,
     forceCloseConnections: true,
   });
@@ -397,6 +424,13 @@ export async function createApp(dependencies: AppDependencies = {}) {
     return null;
   }
   app.addHook('onSend', async (request, reply, payload) => {
+    const reqPath = request.url.split('?')[0] ?? '';
+    if (
+      reqPath.startsWith('/api/instinct/') ||
+      reqPath === '/api/agent' ||
+      reqPath.startsWith('/api/agent/')
+    )
+      return payload;
     if (
       payload == null ||
       reply.getHeader('content-encoding') ||
@@ -454,11 +488,20 @@ export async function createApp(dependencies: AppDependencies = {}) {
     app,
     port,
     desktopAccess
-      ? { key: desktopAccess.token, desktop: true }
+      ? {
+          key: desktopAccess.token,
+          dataRoot,
+          desktop: true,
+          mcpToken: () => readDynamicMcpToken(dataRoot, mcpToken),
+          extraAgentHost: () => readSavedPublicHost(dataRoot),
+        }
       : {
           key: authToken ?? (await accessKey(dataRoot)),
+          dataRoot,
           origin: accessOrigin,
           bearer: authToken !== undefined,
+          mcpToken: () => readDynamicMcpToken(dataRoot, mcpToken),
+          extraAgentHost: () => readSavedPublicHost(dataRoot),
         },
   );
   app.addHook('preValidation', async (request) => {
@@ -797,6 +840,16 @@ export async function createApp(dependencies: AppDependencies = {}) {
       'web',
     );
   });
+  app.delete<{ Params: { id: string } }>('/api/messages/:id', async (request, reply) => {
+    const id = z.uuid().parse(request.params.id);
+    const updated = await pool.query(
+      'UPDATE messages SET hidden_at=clock_timestamp() WHERE id=$1 AND owner_id=$2 AND hidden_at IS NULL',
+      [id, ownerId],
+    );
+    if (!updated.rowCount) return reply.code(404).send({ error: 'Message not found.' });
+    refresh();
+    return { ok: true, id };
+  });
   app.post('/api/conversation/reset', async (request, reply) => {
     const capture = snapshotAnalytics(dependencies.analytics);
     if (!configuration().conversationResetEnabled)
@@ -821,17 +874,43 @@ export async function createApp(dependencies: AppDependencies = {}) {
       .object({ optionIds: z.array(z.string().min(1)).min(1).max(6) })
       .strict()
       .parse(request.body);
-    if (!publicConfiguration().llmReady)
+    const interactionConfig = publicConfiguration();
+    if (!interactionConfig.llmReady && !interactionConfig.externalAgentReady)
       return reply.code(503).send({
         error: 'Choose a model in Models before sending a message.',
         code: 'model_required',
       });
     const result = await transaction(async (client) => {
-      await lockThread(client);
+      const thread = await lockThread(client);
       const outcome = await cardInteractions.selectInteraction(client, id, optionIds);
       if (!outcome.ok) return outcome;
       if (outcome.alreadySelected) return outcome;
       const text = choiceAnswerText(outcome.selected);
+      if (!interactionConfig.llmReady) {
+        const messageId = randomUUID();
+        await client.query(
+          "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,attachments,reply_to_message_id,question_answer,bot_id,created_at) VALUES($1,$2,'user',$3,$4,NULL,'[]'::jsonb,$5,$6::jsonb,$7,clock_timestamp())",
+          [
+            messageId,
+            ownerId,
+            text,
+            thread.id,
+            outcome.interaction.messageId,
+            JSON.stringify({ choiceIds: outcome.selected.map((opt) => opt.id) }),
+            outcome.interaction.botId ?? null,
+          ],
+        );
+        return {
+          ...outcome,
+          externalForward: {
+            threadId: thread.id,
+            messageId,
+            text,
+            ...(outcome.interaction.botId ? { botId: outcome.interaction.botId } : {}),
+          },
+          submitted: { threadId: thread.id, turnId: messageId, messageId },
+        };
+      }
       const submitted = await (dependencies.submitMessage ?? submitUserMessage)(text, [], {
         replyToMessageId: outcome.interaction.messageId,
         questionAnswer: { choiceIds: outcome.selected.map((opt) => opt.id) },
@@ -858,6 +937,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
       });
     }
     refresh();
+    if ('externalForward' in result && result.externalForward)
+      void dependencies.onExternalMessage?.(result.externalForward).catch(() => {});
     return {
       interactionId: result.interaction.id,
       status: result.interaction.status,
@@ -940,7 +1021,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
   });
   app.post('/api/messages/:id/pass', async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
-    if (!publicConfiguration().llmReady)
+    const passConfig = publicConfiguration();
+    if (!passConfig.llmReady && !passConfig.externalAgentReady)
       return reply.code(503).send({
         error: 'Choose a model in Models before sending a message.',
         code: 'model_required',
@@ -1016,6 +1098,25 @@ export async function createApp(dependencies: AppDependencies = {}) {
           botName: target.name,
         };
       let accepted = false;
+      if (!passConfig.llmReady) {
+        const messageId = randomUUID();
+        await client.query(
+          "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,attachments,bot_id,created_at) VALUES($1,$2,'user',$3,$4,NULL,'[]'::jsonb,$5,clock_timestamp())",
+          [messageId, ownerId, visual.data.body, thread.id, target.id],
+        );
+        return {
+          ok: true as const,
+          alreadySent: false,
+          botId: target.id,
+          externalForward: {
+            threadId: thread.id,
+            messageId,
+            text: visual.data.body,
+            botId: target.id,
+          },
+          submitted: { threadId: thread.id, turnId: messageId, messageId },
+        };
+      }
       const submitted = await (dependencies.submitMessage ?? submitUserMessage)(
         visual.data.body,
         [],
@@ -1049,6 +1150,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
       });
     }
     refresh();
+    if ('externalForward' in result && result.externalForward)
+      void dependencies.onExternalMessage?.(result.externalForward).catch(() => {});
     return {
       botId: result.botId,
       alreadySent: result.alreadySent,
@@ -1170,22 +1273,59 @@ export async function createApp(dependencies: AppDependencies = {}) {
       throw Object.assign(new Error('This verification request is no longer available.'), {
         statusCode: 409,
       });
-    if (!publicConfiguration().llmReady)
-      throw Object.assign(
-        new Error('Configure an agent provider before starting a conversation.'),
-        { statusCode: 503 },
-      );
+    const config = publicConfiguration();
     const result = await pool.query(
       'SELECT * FROM artifacts WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND deleting_at IS NULL',
       [input.attachmentIds, ownerId],
     );
     if (result.rowCount !== input.attachmentIds.length)
       throw Object.assign(new Error('An attachment is unavailable.'), { statusCode: 400 });
+    const attachments = input.attachmentIds.map((id) =>
+      artifactView(result.rows.find((artifact) => artifact.id === id)!),
+    );
+    if (!config.llmReady && input.text.trim().toLowerCase() !== '/clear') {
+      if (!config.externalAgentReady)
+        throw Object.assign(
+          new Error('Configure an agent provider before starting a conversation.'),
+          { statusCode: 503 },
+        );
+      const thread = await activeThread(pool);
+      await pool.query(
+        "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,display_text,attachments,reply_to_message_id,reply_quote,question_answer,card_choice,bot_id,created_at) VALUES($1,$2,$3,NULL,'user',$4,$5,$6::jsonb,$7,$8,$9::jsonb,$10,$11,clock_timestamp()) ON CONFLICT (id) DO NOTHING",
+        [
+          clientMessageId,
+          ownerId,
+          thread.id,
+          input.text,
+          input.displayText ?? null,
+          JSON.stringify(attachments),
+          input.replyToMessageId ?? null,
+          input.replyQuote ?? null,
+          input.questionAnswer ? JSON.stringify(input.questionAnswer) : null,
+          Boolean(input.cardChoice),
+          input.botId ?? null,
+        ],
+      );
+      refresh();
+      void dependencies
+        .onExternalMessage?.({
+          threadId: thread.id,
+          messageId: clientMessageId,
+          text: input.text,
+          ...(input.botId ? { botId: input.botId } : {}),
+          attachments: attachments.map((item) => ({ name: item.name, mimeType: item.mimeType })),
+        })
+        .catch(() => {});
+      return {
+        threadId: thread.id,
+        turnId: clientMessageId,
+        messageId: clientMessageId,
+        ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
+      };
+    }
     const submitted = await (dependencies.submitMessage ?? submitUserMessage)(
       input.text,
-      input.attachmentIds.map((id) =>
-        artifactView(result.rows.find((artifact) => artifact.id === id)!),
-      ),
+      attachments,
       {
         channel: 'web',
         displayText: input.displayText,

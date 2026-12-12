@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>Nod Agent HUD</title>
+    <style>
+      :root {
+        --bg: rgba(255, 255, 255, 0.92);
+        --bg-solid: #ffffff;
+        --border: rgba(15, 23, 42, 0.12);
+        --text: #0f172a;
+        --muted: #64748b;
+        --surface: rgba(15, 23, 42, 0.05);
+        --surface-hover: rgba(15, 23, 42, 0.09);
+        --green: #10b981;
+        --gray: #94a3b8;
+        --danger: #e11d48;
+        --danger-bg: rgba(225, 29, 72, 0.1);
+        --accent: #2563eb;
+        --accent-bg: rgba(37, 99, 235, 0.1);
+        --shadow: 0 8px 28px rgba(15, 23, 42, 0.18), 0 1px 3px rgba(15, 23, 42, 0.08);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: rgba(24, 24, 27, 0.92);
+          --bg-solid: #18181b;
+          --border: rgba(255, 255, 255, 0.13);
+          --text: #f4f4f5;
+          --muted: #a1a1aa;
+          --surface: rgba(255, 255, 255, 0.07);
+          --surface-hover: rgba(255, 255, 255, 0.12);
+          --danger: #fb7185;
+          --danger-bg: rgba(251, 113, 133, 0.16);
+          --accent: #60a5fa;
+          --accent-bg: rgba(96, 165, 250, 0.18);
+          --shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 4px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+        color: var(--text);
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .shell {
+        width: 100%;
+        background: var(--bg);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        box-shadow: var(--shadow);
+        overflow: hidden;
+        transition: border-radius 0.15s ease;
+      }
+      .shell.expanded {
+        border-radius: 14px;
+      }
+      .pill {
+        height: 36px;
+        padding: 0 8px 0 12px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        -webkit-app-region: drag;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: var(--gray);
+      }
+      .dot.live {
+        background: var(--green);
+        box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+        animation: pulse 2s ease-in-out infinite;
+      }
+      @keyframes pulse {
+        50% {
+          opacity: 0.45;
+        }
+      }
+      .label-wrap {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+      }
+      .agent-name {
+        font-size: 13px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .agent-sub {
+        font-size: 10.5px;
+        color: var(--muted);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .toggle-btn {
+        -webkit-app-region: no-drag;
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        border: 0;
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        padding: 0;
+        flex-shrink: 0;
+      }
+      .toggle-btn:hover {
+        background: var(--surface-hover);
+      }
+      .panel {
+        display: none;
+        padding: 10px 12px 12px;
+        border-top: 1px solid var(--border);
+        -webkit-app-region: no-drag;
+      }
+      .shell.expanded .panel {
+        display: block;
+      }
+      .status-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .status-text {
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.3;
+      }
+      .btn {
+        border: 0;
+        border-radius: 8px;
+        padding: 5px 10px;
+        font:
+          600 11.5px/1 -apple-system,
+          BlinkMacSystemFont,
+          system-ui,
+          sans-serif;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .btn-danger {
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+      .btn-danger:hover:not(:disabled) {
+        filter: brightness(1.06);
+      }
+      .btn-connect {
+        background: var(--accent-bg);
+        color: var(--accent);
+      }
+      .btn-connect:hover:not(:disabled) {
+        filter: brightness(1.08);
+      }
+      .btn-primary {
+        width: 100%;
+        padding: 7px 10px;
+        background: var(--accent);
+        color: #fff;
+      }
+      .btn-ghost {
+        background: transparent;
+        color: var(--muted);
+        padding: 4px 6px;
+        font-size: 13px;
+      }
+      .btn-ghost:hover {
+        color: var(--danger);
+      }
+      .section-title {
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        margin: 8px 0 6px;
+      }
+      .list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        max-height: 120px;
+        overflow-y: auto;
+      }
+      .item {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        border-radius: 9px;
+        background: var(--surface);
+      }
+      .item-meta {
+        flex: 1;
+        min-width: 0;
+      }
+      .item-name {
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .item-sub {
+        font-size: 10.5px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .badge-active {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--green);
+        padding: 3px 7px;
+        border-radius: 99px;
+        background: rgba(16, 185, 129, 0.14);
+      }
+      .add-form {
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .input {
+        width: 100%;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 6px 8px;
+        font:
+          12px/1.2 -apple-system,
+          BlinkMacSystemFont,
+          system-ui,
+          sans-serif;
+        background: var(--bg-solid);
+        color: var(--text);
+        outline: none;
+      }
+      .input:focus {
+        border-color: var(--accent);
+      }
+      .toast {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--muted);
+        min-height: 14px;
+      }
+      .toast.ok {
+        color: var(--green);
+      }
+      .toast.err {
+        color: var(--danger);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell" id="shell">
+      <div class="pill">
+        <span class="dot" id="dot"></span>
+        <div class="label-wrap">
+          <span class="agent-name" id="agentName">Cargando…</span>
+          <span class="agent-sub" id="agentSub"></span>
+        </div>
+        <button class="toggle-btn" id="toggleBtn" title="Cambiar o desconectar agente">▾</button>
+      </div>
+      <div class="panel" id="panel">
+        <div class="status-row">
+          <span class="status-text" id="statusText"></span>
+          <button class="btn btn-danger" id="disconnectBtn" hidden>Pausar</button>
+        </div>
+        <div class="section-title">Agentes</div>
+        <div class="list" id="agentList"></div>
+        <form class="add-form" id="addForm">
+          <div class="section-title" style="margin: 0">Conectar otro agente</div>
+          <input
+            class="input"
+            id="newName"
+            type="text"
+            maxlength="60"
+            placeholder="Nombre (ej. Muse, Claude, Grok)"
+            required
+          />
+          <input
+            class="input"
+            id="newRecipient"
+            type="text"
+            maxlength="200"
+            placeholder="Correo de aviso (opcional)"
+          />
+          <button class="btn btn-primary" id="addSubmit" type="submit">Guardar y conectar</button>
+        </form>
+        <div class="toast" id="toast"></div>
+      </div>
+    </div>
+    <script>
+      const shell = document.getElementById('shell');
+      const dot = document.getElementById('dot');
+      const agentNameEl = document.getElementById('agentName');
+      const agentSubEl = document.getElementById('agentSub');
+      const toggleBtn = document.getElementById('toggleBtn');
+      const statusText = document.getElementById('statusText');
+      const disconnectBtn = document.getElementById('disconnectBtn');
+      const agentList = document.getElementById('agentList');
+      const addForm = document.getElementById('addForm');
+      const newName = document.getElementById('newName');
+      const newRecipient = document.getElementById('newRecipient');
+      const addSubmit = document.getElementById('addSubmit');
+      const toastEl = document.getElementById('toast');
+
+      let currentState = null;
+      let expanded = false;
+      let busy = false;
+      let toastTimer = null;
+
+      function showToast(msg, kind) {
+        clearTimeout(toastTimer);
+        toastEl.textContent = msg || '';
+        toastEl.className = 'toast' + (kind ? ' ' + kind : '');
+        if (msg) {
+          toastTimer = setTimeout(() => {
+            toastEl.textContent = '';
+            toastEl.className = 'toast';
+          }, 4000);
+        }
+      }
+
+      async function setExpanded(next) {
+        expanded = Boolean(next);
+        shell.classList.toggle('expanded', expanded);
+        toggleBtn.textContent = expanded ? '▴' : '▾';
+        await window.nodHud.setExpanded(expanded);
+      }
+
+      function render(state) {
+        currentState = state;
+        const connected = Boolean(state && state.connected && state.activeName);
+        dot.classList.toggle('live', connected);
+        agentNameEl.textContent = connected ? state.activeName : 'En pausa';
+        agentSubEl.textContent = connected ? 'alerta' : 'sin alerta';
+        statusText.textContent = connected
+          ? state.activeName + ' está alerta en tu Mac'
+          : 'Elige qué agente activar al arrancar';
+        disconnectBtn.hidden = !connected;
+        disconnectBtn.disabled = busy;
+
+        agentList.innerHTML = '';
+        const profiles = Array.isArray(state?.profiles) ? state.profiles : [];
+        for (const p of profiles) {
+          const isCurrent = connected && state.activeId === p.id;
+          const row = document.createElement('div');
+          row.className = 'item';
+
+          const meta = document.createElement('div');
+          meta.className = 'item-meta';
+          const name = document.createElement('div');
+          name.className = 'item-name';
+          name.textContent = p.name;
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          const parts = [];
+          if (p.verifiedAt) parts.push('Conectado ✓');
+          if (p.recipient) parts.push(p.recipient);
+          sub.textContent = parts.length ? parts.join(' · ') : 'Listo para conectar';
+          meta.appendChild(name);
+          meta.appendChild(sub);
+          row.appendChild(meta);
+
+          if (isCurrent) {
+            const badge = document.createElement('span');
+            badge.className = 'badge-active';
+            badge.textContent = 'Activo';
+            row.appendChild(badge);
+          } else {
+            const connectBtn = document.createElement('button');
+            connectBtn.className = 'btn btn-connect';
+            connectBtn.textContent = 'Activar';
+            connectBtn.disabled = busy;
+            connectBtn.addEventListener('click', async () => {
+              busy = true;
+              render(currentState);
+              try {
+                const res = await window.nodHud.connect(p.id);
+                render(res.state);
+                showToast(
+                  res.notified
+                    ? 'Conectado a ' + p.name + ' · aviso enviado'
+                    : 'Conectado a ' + p.name,
+                  'ok',
+                );
+                setTimeout(() => {
+                  if (expanded) void setExpanded(false);
+                }, 900);
+              } catch (err) {
+                showToast(err?.message || 'Error al conectar', 'err');
+              } finally {
+                busy = false;
+                render(currentState);
+              }
+            });
+            row.appendChild(connectBtn);
+
+            if (profiles.length > 1) {
+              const delBtn = document.createElement('button');
+              delBtn.className = 'btn btn-ghost';
+              delBtn.textContent = '×';
+              delBtn.title = 'Quitar perfil';
+              delBtn.disabled = busy;
+              delBtn.addEventListener('click', async () => {
+                busy = true;
+                try {
+                  const res = await window.nodHud.removeProfile(p.id);
+                  render(res.state);
+                } finally {
+                  busy = false;
+                  render(currentState);
+                }
+              });
+              row.appendChild(delBtn);
+            }
+          }
+          agentList.appendChild(row);
+        }
+      }
+
+      toggleBtn.addEventListener('click', () => {
+        void setExpanded(!expanded);
+      });
+
+      disconnectBtn.addEventListener('click', async () => {
+        if (busy) return;
+        busy = true;
+        render(currentState);
+        try {
+          const res = await window.nodHud.disconnect();
+          render(res.state);
+          showToast(res.notified ? 'En pausa · aviso enviado' : 'Agente en pausa', 'ok');
+        } catch (err) {
+          showToast(err?.message || 'Error al desconectar', 'err');
+        } finally {
+          busy = false;
+          render(currentState);
+        }
+      });
+
+      addForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const name = newName.value.trim();
+        const recipient = newRecipient.value.trim();
+        if (!name || busy) return;
+        busy = true;
+        addSubmit.disabled = true;
+        try {
+          const res = await window.nodHud.addAndConnect({ name, recipient });
+          newName.value = '';
+          newRecipient.value = '';
+          render(res.state);
+          showToast(
+            res.notified ? 'Conectado a ' + name + ' · aviso enviado' : 'Conectado a ' + name,
+            'ok',
+          );
+          setTimeout(() => {
+            if (expanded) void setExpanded(false);
+          }, 900);
+        } catch (err) {
+          showToast(err?.message || 'No se pudo conectar', 'err');
+        } finally {
+          busy = false;
+          addSubmit.disabled = false;
+          render(currentState);
+        }
+      });
+
+      window.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && expanded) void setExpanded(false);
+      });
+
+      window.nodHud.onState((state) => {
+        if (state && state._forceExpand) {
+          expanded = true;
+          shell.classList.add('expanded');
+          toggleBtn.textContent = '▴';
+        }
+        if (state && state._forceCollapse) {
+          expanded = false;
+          shell.classList.remove('expanded');
+          toggleBtn.textContent = '▾';
+        }
+        render(state);
+      });
+
+      window.nodHud
+        .getState()
+        .then((state) => {
+          if (state && state._forceExpand) {
+            expanded = true;
+            shell.classList.add('expanded');
+            toggleBtn.textContent = '▴';
+          }
+          render(state);
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>

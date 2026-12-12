@@ -39,6 +39,7 @@ const appSteps = new Set([
   'find',
   'screenshot',
   'press',
+  'hover',
   'focus',
   'select',
   'set_value',
@@ -996,6 +997,7 @@ export function createComputerHelper({
       ),
     screenshot: (request) => observe(request, () => screenshot(request)),
     press: (request) => act(request, ['click', check(request.ref, ref, 'ref')]),
+    hover: (request) => act(request, ['hover', check(request.ref, ref, 'ref'), '--headed']),
     focus: (request) =>
       act(request, ['focus', check(request.ref, ref, 'ref')], { front: platform === 'win32' }),
     select: (request) =>

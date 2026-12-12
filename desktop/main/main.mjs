@@ -21,9 +21,9 @@ import {
   Tray,
   utilityProcess,
 } from 'electron';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, watch } from 'node:fs';
 import {
   access,
   appendFile,
@@ -57,6 +57,7 @@ import {
 import { createAppPreferencesStore } from './app-preferences.mjs';
 import { createComputerHelper } from './computer-helper.mjs';
 import { createComputerOverlay } from './computer-overlay.mjs';
+import { createAgentHud } from './agent-hud.mjs';
 import { createChatReadCursorStore } from './chat-read-cursors.mjs';
 import { chromiumFetch } from './chromium-fetch.mjs';
 import { registerArtifactFileHandlers } from './artifact-file-handlers.mjs';
@@ -173,6 +174,25 @@ const computerOverlay = createComputerOverlay({
     }).catch(() => {});
   },
   focusSelf: () => showEngine(),
+});
+const agentHud = createAgentHud({
+  desktopRoot,
+  profileRoot,
+  getPublicEndpoint: async () => {
+    try {
+      const saved = JSON.parse(await readFile(join(profileRoot, 'mcp-public-url.json'), 'utf8'));
+      if (typeof saved?.publicUrl === 'string' && saved.publicUrl.trim()) {
+        return saved.publicUrl.trim();
+      }
+    } catch {}
+    try {
+      const tunnel = JSON.parse(await readFile(join(profileRoot, 'mcp-tunnel.json'), 'utf8'));
+      if (typeof tunnel?.publicUrl === 'string' && tunnel.publicUrl.trim()) {
+        return tunnel.publicUrl.trim();
+      }
+    } catch {}
+    return '';
+  },
 });
 const computerHelper = createComputerHelper({
   presence: computerOverlay,
@@ -1803,6 +1823,326 @@ function availablePort(preferred = 0) {
   });
 }
 
+async function desktopMcpConfiguration() {
+  const tokenPattern = /^[A-Za-z0-9_-]{43,}$/;
+  const tokenPath = join(profileRoot, 'mcp-token');
+  const fromEnv = process.env.NOD_MCP_TOKEN?.trim();
+  let token = fromEnv && tokenPattern.test(fromEnv) ? fromEnv : '';
+  if (!token) {
+    const saved = (await readFile(tokenPath, 'utf8').catch(() => '')).trim();
+    if (tokenPattern.test(saved)) {
+      token = saved;
+    } else {
+      token = randomBytes(32).toString('base64url');
+      await mkdir(profileRoot, { recursive: true, mode: 0o700 });
+      await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
+    }
+  }
+  const envPort = Number(process.env.NOD_MCP_PORT ?? 4310);
+  const preferredPort =
+    Number.isSafeInteger(envPort) && envPort >= 1 && envPort <= 65_535 ? envPort : 4310;
+  return { token, preferredPort };
+}
+
+let mcpTunnelProcess;
+let mcpTunnelTimer;
+let mcpTunnelPort;
+let mcpTunnelWatcher;
+let lastStartupNotifiedUrl = '';
+
+const startupMailScript = [
+  'on run argv',
+  '  set targetAddr to item 1 of argv',
+  '  set msgSubject to item 2 of argv',
+  '  set msgBody to item 3 of argv',
+  '  tell application "Mail"',
+  '    set newMsg to make new outgoing message with properties {subject:msgSubject, content:msgBody & return & return, visible:false}',
+  '    tell newMsg',
+  '      make new to recipient at end of to recipients with properties {address:targetAddr}',
+  '      send',
+  '    end tell',
+  '  end tell',
+  'end run',
+].join('\n');
+
+const startupMessagesScript = [
+  'on run argv',
+  '  set targetBuddy to item 1 of argv',
+  '  set msgText to item 2 of argv',
+  '  tell application "Messages"',
+  '    set targetAccount to missing value',
+  '    try',
+  '      set targetAccount to 1st account whose service type = iMessage',
+  '    end try',
+  '    if targetAccount is missing value then',
+  '      set targetAccount to 1st account whose service type = SMS',
+  '    end if',
+  '    send msgText to participant targetBuddy of targetAccount',
+  '  end tell',
+  'end run',
+].join('\n');
+
+async function notifyStartupRelay(publicEndpoint) {
+  if (process.platform !== 'darwin' || !publicEndpoint || publicEndpoint === lastStartupNotifiedUrl)
+    return;
+  let relay;
+  try {
+    relay = JSON.parse(await readFile(join(profileRoot, 'mcp-relay.json'), 'utf8'));
+  } catch {
+    return;
+  }
+  const recipient = typeof relay?.recipient === 'string' ? relay.recipient.trim() : '';
+  if (relay?.enabled !== true || !recipient) return;
+  const channel =
+    relay.channel === 'email' || relay.channel === 'imessage'
+      ? relay.channel
+      : recipient.includes('@')
+        ? 'email'
+        : 'imessage';
+  const tokenPath = process.env.NOD_MCP_TOKEN_FILE?.trim() || join(profileRoot, 'mcp-token');
+  const token =
+    (await readFile(tokenPath, 'utf8').catch(() => '')).trim() ||
+    process.env.NOD_MCP_TOKEN?.trim() ||
+    '';
+  const origin = publicEndpoint.replace(/\/api\/mcp\/?$/, '');
+  const base = token ? `${origin}/api/instinct/${token}` : origin;
+  const nowIso = new Date().toISOString();
+  const body = ['Origen: nod_app', 'Evento: startup', `Hora: ${nowIso}`, `URL base: ${base}`].join(
+    '\n',
+  );
+  lastStartupNotifiedUrl = publicEndpoint;
+  await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+  if (quitting) return;
+  const args =
+    channel === 'email'
+      ? ['-e', startupMailScript, recipient, '[Nod] Nod iniciado', body]
+      : ['-e', startupMessagesScript, recipient, body];
+  await new Promise((resolveDone) => {
+    execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
+      const safeError = error
+        ? String(error.message || 'Startup notification failed.').replace(
+            /\/api\/instinct\/[^\s]+/g,
+            '/api/instinct/[redacted]',
+          )
+        : undefined;
+      void writeFile(
+        join(profileRoot, 'mcp-relay-status.json'),
+        `${JSON.stringify(
+          {
+            ok: !error,
+            at: nowIso,
+            channel,
+            recipient,
+            startup: true,
+            ...(safeError ? { error: safeError } : {}),
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      ).catch(() => {});
+      resolveDone();
+    });
+  });
+}
+
+async function readNamedTunnelConfig() {
+  const tokenFromEnv = process.env.NOD_MCP_TUNNEL_TOKEN?.trim() || '';
+  const tokenFromFile = (
+    await readFile(join(profileRoot, 'mcp-tunnel-token'), 'utf8').catch(() => '')
+  ).trim();
+  const token = tokenFromEnv || tokenFromFile;
+  let publicUrl = '';
+  try {
+    const raw = await readFile(join(profileRoot, 'mcp-public-url.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed.publicUrl === 'string') publicUrl = parsed.publicUrl.trim();
+  } catch {}
+  return { token, publicUrl };
+}
+
+async function writeMcpTunnelState(state) {
+  await mkdir(profileRoot, { recursive: true, mode: 0o700 }).catch(() => {});
+  await writeFile(join(profileRoot, 'mcp-tunnel.json'), `${JSON.stringify(state, null, 2)}\n`, {
+    mode: 0o600,
+  }).catch(() => {});
+}
+
+async function findCloudflaredBinary() {
+  const candidates = [
+    join(process.resourcesPath, 'bin', 'cloudflared'),
+    join(homedir(), '.local', 'bin', 'cloudflared'),
+    '/opt/homebrew/bin/cloudflared',
+    '/usr/local/bin/cloudflared',
+  ];
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {}
+  }
+  return undefined;
+}
+
+function stopMcpTunnel() {
+  mcpTunnelPort = undefined;
+  if (mcpTunnelTimer) {
+    clearTimeout(mcpTunnelTimer);
+    mcpTunnelTimer = undefined;
+  }
+  if (mcpTunnelWatcher) {
+    try {
+      mcpTunnelWatcher.close();
+    } catch {}
+    mcpTunnelWatcher = undefined;
+  }
+  const child = mcpTunnelProcess;
+  mcpTunnelProcess = undefined;
+  if (child && !child.killed) {
+    try {
+      child.kill('SIGTERM');
+    } catch {}
+  }
+  void writeMcpTunnelState({ managed: true, mode: 'quick', status: 'stopped', publicUrl: '' });
+}
+
+function watchMcpTunnelReload(port) {
+  if (mcpTunnelWatcher) {
+    try {
+      mcpTunnelWatcher.close();
+    } catch {}
+    mcpTunnelWatcher = undefined;
+  }
+  let debounce;
+  try {
+    mcpTunnelWatcher = watch(profileRoot, (_event, filename) => {
+      if (filename !== 'mcp-tunnel-reload') return;
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        debounce = undefined;
+        if (!quitting && engineBound && mcpTunnelPort === port) void startMcpTunnel(port);
+      }, 400);
+    });
+  } catch {}
+}
+
+async function startMcpTunnel(port) {
+  stopMcpTunnel();
+  if (quitting || process.env.NOD_MCP_TUNNEL === 'false') return;
+  const binary = await findCloudflaredBinary();
+  if (!binary) {
+    await writeMcpTunnelState({
+      managed: false,
+      mode: 'quick',
+      status: 'unavailable',
+      publicUrl: '',
+      error: 'cloudflared binary is not installed.',
+    });
+    return;
+  }
+  mcpTunnelPort = port;
+  watchMcpTunnelReload(port);
+  const named = await readNamedTunnelConfig();
+  const isNamed = Boolean(named.token);
+  if (!isNamed && named.publicUrl) {
+    await writeMcpTunnelState({
+      managed: false,
+      mode: 'fixed',
+      status: 'running',
+      publicUrl: named.publicUrl,
+    });
+    void notifyStartupRelay(named.publicUrl);
+    return;
+  }
+  await writeMcpTunnelState({
+    managed: true,
+    mode: isNamed ? 'named' : 'quick',
+    status: 'starting',
+    publicUrl: isNamed ? named.publicUrl : '',
+  });
+  const args = isNamed
+    ? ['tunnel', '--no-autoupdate', 'run', '--token', named.token]
+    : [
+        'tunnel',
+        '--no-autoupdate',
+        '--url',
+        `http://127.0.0.1:${port}`,
+        '--http-host-header',
+        `127.0.0.1:${port}`,
+      ];
+  const child = spawn(binary, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  mcpTunnelProcess = child;
+  let announced = '';
+  const inspect = (chunk) => {
+    if (mcpTunnelProcess !== child) return;
+    const text = chunk.toString('utf8');
+    if (isNamed) {
+      if (/Registered tunnel connection/i.test(text) && announced !== 'named') {
+        announced = 'named';
+        void writeMcpTunnelState({
+          managed: true,
+          mode: 'named',
+          status: 'running',
+          publicUrl: named.publicUrl,
+        });
+        if (named.publicUrl) void notifyStartupRelay(named.publicUrl);
+      }
+      return;
+    }
+    const match = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i.exec(text);
+    if (match && match[0] !== announced) {
+      announced = match[0];
+      const publicUrl = `${announced}/api/mcp`;
+      void writeMcpTunnelState({
+        managed: true,
+        mode: 'quick',
+        status: 'running',
+        publicUrl,
+      });
+      void notifyStartupRelay(publicUrl);
+    }
+  };
+  child.stdout?.on('data', inspect);
+  child.stderr?.on('data', inspect);
+  child.once('error', (error) => {
+    if (mcpTunnelProcess !== child) return;
+    mcpTunnelProcess = undefined;
+    void writeMcpTunnelState({
+      managed: true,
+      mode: isNamed ? 'named' : 'quick',
+      status: 'error',
+      publicUrl: '',
+      error: error.message,
+    });
+  });
+  child.once('exit', () => {
+    if (mcpTunnelProcess !== child) return;
+    mcpTunnelProcess = undefined;
+    const retryPort = mcpTunnelPort;
+    if (quitting || !retryPort || !engineBound) {
+      void writeMcpTunnelState({
+        managed: true,
+        mode: isNamed ? 'named' : 'quick',
+        status: 'stopped',
+        publicUrl: '',
+      });
+      return;
+    }
+    void writeMcpTunnelState({
+      managed: true,
+      mode: isNamed ? 'named' : 'quick',
+      status: 'starting',
+      publicUrl: isNamed ? named.publicUrl : '',
+    });
+    mcpTunnelTimer = setTimeout(() => {
+      mcpTunnelTimer = undefined;
+      if (!quitting && mcpTunnelPort === retryPort && engineBound) void startMcpTunnel(retryPort);
+    }, 5000);
+  });
+}
+
 function baseEnvironment() {
   return Object.fromEntries(
     [
@@ -2520,6 +2860,7 @@ async function updateWhenIdle(current) {
 }
 
 async function stopEngine() {
+  stopMcpTunnel();
   void computerHelper.cancel().catch(() => {});
   waiting = undefined;
   stayAwake(false);
@@ -3359,6 +3700,8 @@ async function quitApp() {
 
 async function quit(complete, failure = 'Nod could not finish shutting down.', update = false) {
   quitting = true;
+  await agentHud.disconnectAll({ notify: true, reason: 'nod_cerrado' }).catch(() => {});
+  agentHud.destroy();
   startupFeedback.close();
   stayAwake(false);
   systemAwake?.close();
@@ -3467,12 +3810,19 @@ async function startEngine({ database, signal }) {
   if (quitting || signal.aborted) throw new Error('Nod is closing.');
   if (startup?.isDestroyed() || status.windowError)
     throw new Error('Nod could not open setup. Reopen the window, then try again.');
-  const port = await availablePort(resumePort).catch(() => availablePort());
+  const mcp = await desktopMcpConfiguration();
+  const port = await availablePort(resumePort ?? mcp.preferredPort).catch(() => availablePort());
   if (quitting || signal.aborted) throw new Error('Nod is closing.');
   engineBound = false;
   authToken = randomBytes(32).toString('base64url');
   knownSecrets.add(authToken);
+  knownSecrets.add(mcp.token);
   engineOrigin = `http://127.0.0.1:${port}`;
+  await writeFile(
+    join(profileRoot, 'mcp-runtime.json'),
+    `${JSON.stringify({ port, endpoint: `${engineOrigin}/api/mcp` }, null, 2)}\n`,
+    { mode: 0o600 },
+  ).catch(() => {});
   update({
     phase: 'starting',
     stage: 'storage',
@@ -3513,6 +3863,7 @@ async function startEngine({ database, signal }) {
     NOD_OS_VERSION: process.getSystemVersion(),
     NOD_DESKTOP_OWNER_ID: owner,
     NOD_DESKTOP_AUTH_TOKEN: authToken,
+    NOD_MCP_TOKEN: mcp.token,
     NOD_ANALYTICS_ENABLED: String(!testInstall && analytics.enabled),
     NOD_ANALYTICS_ENVIRONMENT: analyticsEnvironment(nodBuild),
     NOD_PUBLIC_URL: engineOrigin,
@@ -3542,6 +3893,13 @@ async function startEngine({ database, signal }) {
     if (engine === child && message?.type === 'nod-ready' && message.port === port) {
       engineBound = true;
       deadline = Date.now() + 120_000;
+      void agentHud
+        .disconnectAll({ notify: false })
+        .catch(() => {})
+        .finally(() => {
+          void startMcpTunnel(port);
+          void agentHud.show({ expandOnStart: true }).catch(() => {});
+        });
     }
     if (engine === child && message?.type === 'nod-starting') {
       const next = startupEventFacts(undefined, { step: message.step }).step;
@@ -3895,9 +4253,11 @@ else {
     if (launchedInBackground(argv)) return;
     const path = argv.map((value) => appOpenPath(value, appPages)).find(Boolean);
     if (path) pendingAppPath = path;
-    showEngine();
+    if (app.isReady()) showEngine();
   });
-  app.on('activate', () => showEngine());
+  app.on('activate', () => {
+    if (app.isReady()) showEngine();
+  });
   app.on('window-all-closed', () => {});
   app.on('before-quit', (event) => {
     if (installingUpdate) return;
@@ -3955,103 +4315,109 @@ else {
         const windows = process.platform === 'win32';
         if (windows)
           await clearInstalledWindowsUpdates(windowsUpdates, app.getVersion()).catch(() => {});
-        updateSource = createUpdateSource({
-          sourceUrl: nodBuild?.updateSourceUrl,
-          fetch: chromiumFetch,
-        });
-        updates = createDesktopUpdater({
-          source: updateSource,
-          currentVersion: app.getVersion(),
-          native: windows ? undefined : autoUpdater,
-          prepareRuntime: async (candidate, signal, report) => {
-            const { version } = candidate;
-            void updateEvent('offered', {
-              version,
-              commit: candidate.source,
-              installer_bytes: candidate.installer?.bytes,
-              runtime_bytes: candidate.runtime?.bytes ?? candidate.runtime?.archive?.bytes,
-            });
-            const saved = await settings.get();
-            const includeRuntime =
-              !saved.serverUrl &&
-              (saved.onboardingPreferenceStep === 'complete' || saved.welcome?.continued === true);
-            if (windows) {
-              const { stageWindowsUpdate } = await import(
-                pathToFileURL(join(engineRoot, 'desktop/runtime/windows.mjs')).href
-              );
-              void updateEvent('download-started', {
+        if (nodBuild?.autoUpdate === false) {
+          updateSource = undefined;
+          updates = undefined;
+        } else {
+          updateSource = createUpdateSource({
+            sourceUrl: nodBuild?.updateSourceUrl,
+            fetch: chromiumFetch,
+          });
+          updates = createDesktopUpdater({
+            source: updateSource,
+            currentVersion: app.getVersion(),
+            native: windows ? undefined : autoUpdater,
+            prepareRuntime: async (candidate, signal, report) => {
+              const { version } = candidate;
+              void updateEvent('offered', {
                 version,
-                target: 'installer',
-                with_runtime: includeRuntime,
+                commit: candidate.source,
+                installer_bytes: candidate.installer?.bytes,
+                runtime_bytes: candidate.runtime?.bytes ?? candidate.runtime?.archive?.bytes,
               });
-              const staged = await stageWindowsUpdate(candidate, {
-                directory: windowsUpdates,
+              const saved = await settings.get();
+              const includeRuntime =
+                !saved.serverUrl &&
+                (saved.onboardingPreferenceStep === 'complete' ||
+                  saved.welcome?.continued === true);
+              if (windows) {
+                const { stageWindowsUpdate } = await import(
+                  pathToFileURL(join(engineRoot, 'desktop/runtime/windows.mjs')).href
+                );
+                void updateEvent('download-started', {
+                  version,
+                  target: 'installer',
+                  with_runtime: includeRuntime,
+                });
+                const staged = await stageWindowsUpdate(candidate, {
+                  directory: windowsUpdates,
+                  resourcesPath: engineRoot,
+                  signal,
+                  fetch: chromiumFetch,
+                  includeRuntime,
+                  onProgress: (progress) => report('downloading', progress),
+                });
+                void updateEvent('download-finished', {
+                  version,
+                  target: 'installer',
+                  verified: true,
+                });
+                return staged;
+              }
+              if (!includeRuntime) return;
+              void updateEvent('download-started', { version, target: 'runtime' });
+              const { prepareRuntimeUpdate } = await import(
+                pathToFileURL(join(engineRoot, 'desktop/runtime/assets.mjs')).href
+              );
+              const assets = await prepareRuntimeUpdate(candidate.runtime, {
                 resourcesPath: engineRoot,
+                downloadUrl: candidate.downloadUrl,
                 signal,
                 fetch: chromiumFetch,
-                includeRuntime,
-                onProgress: (progress) => report('downloading', progress),
+                onRepair: () => {
+                  void updateEvent('runtime-repair', { version });
+                  if (!engineReady || quitting || reportedRuntimeRepair) return;
+                  reportedRuntimeRepair = true;
+                  captureDesktopEvent('update_runtime_repaired', {});
+                },
+                onStatus: ({ progress }) => {
+                  if (Number.isFinite(progress)) report('downloading', progress);
+                },
               });
-              void updateEvent('download-finished', {
-                version,
-                target: 'installer',
-                verified: true,
-              });
-              return staged;
-            }
-            if (!includeRuntime) return;
-            void updateEvent('download-started', { version, target: 'runtime' });
-            const { prepareRuntimeUpdate } = await import(
-              pathToFileURL(join(engineRoot, 'desktop/runtime/assets.mjs')).href
+              void updateEvent('download-finished', { version, target: 'runtime', verified: true });
+              report('preparing');
+              if (!computerState?.environment || closingEngine) pendingPreload = assets;
+              else await preloadUpdateImages(assets, signal);
+            },
+            restart: restartForUpdate,
+            onStatus: reportUpdateStatus,
+          });
+          if (!windows) {
+            for (const name of [
+              'checking-for-update',
+              'update-available',
+              'update-not-available',
+              'before-quit-for-update',
+            ])
+              autoUpdater.on(name, () => void updateEvent(`native-${name}`));
+            autoUpdater.on(
+              'update-downloaded',
+              (_event, _notes, name) => void updateEvent('native-update-downloaded', { name }),
             );
-            const assets = await prepareRuntimeUpdate(candidate.runtime, {
-              resourcesPath: engineRoot,
-              downloadUrl: candidate.downloadUrl,
-              signal,
-              fetch: chromiumFetch,
-              onRepair: () => {
-                void updateEvent('runtime-repair', { version });
-                if (!engineReady || quitting || reportedRuntimeRepair) return;
-                reportedRuntimeRepair = true;
-                captureDesktopEvent('update_runtime_repaired', {});
-              },
-              onStatus: ({ progress }) => {
-                if (Number.isFinite(progress)) report('downloading', progress);
-              },
-            });
-            void updateEvent('download-finished', { version, target: 'runtime', verified: true });
-            report('preparing');
-            if (!computerState?.environment || closingEngine) pendingPreload = assets;
-            else await preloadUpdateImages(assets, signal);
-          },
-          restart: restartForUpdate,
-          onStatus: reportUpdateStatus,
-        });
-        if (!windows) {
-          for (const name of [
-            'checking-for-update',
-            'update-available',
-            'update-not-available',
-            'before-quit-for-update',
-          ])
-            autoUpdater.on(name, () => void updateEvent(`native-${name}`));
-          autoUpdater.on(
-            'update-downloaded',
-            (_event, _notes, name) => void updateEvent('native-update-downloaded', { name }),
-          );
-          autoUpdater.on(
-            'error',
-            (error) =>
-              void updateEvent('native-error', {
-                message: updateFailureDetails(error),
-              }),
-          );
+            autoUpdater.on(
+              'error',
+              (error) =>
+                void updateEvent('native-error', {
+                  message: updateFailureDetails(error),
+                }),
+            );
+          }
+          stopUpdateChecks = startDesktopUpdateChecks({
+            check: () => checkForUpdates(false),
+            powerMonitor,
+            defer: macInstallerBusy,
+          });
         }
-        stopUpdateChecks = startDesktopUpdateChecks({
-          check: () => checkForUpdates(false),
-          powerMonitor,
-          defer: macInstallerBusy,
-        });
       }
       if (
         app.isPackaged &&

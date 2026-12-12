@@ -65,6 +65,8 @@ export interface Message {
   scheduleId?: string;
   passed?: true;
   botId?: string | null;
+  mcpStatus?: 'received' | 'claimed' | 'answered' | 'action_done' | 'failed';
+  mcpClaimedBy?: string | null;
 }
 export type ApprovalState = 'pending' | 'working' | 'done' | 'declined' | 'expired' | 'uncertain';
 export interface MessageApproval {
@@ -259,6 +261,7 @@ export interface Configuration {
   provider: string;
   model: string;
   llmReady: boolean;
+  externalAgentReady?: boolean;
   modelReconnect: boolean;
   modelChecking?: boolean;
   modelIssue?: ModelIssue;

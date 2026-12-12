@@ -1,0 +1,62 @@
+# Nod MCP Server
+
+Nod exposes an owner-authenticated **Model Context Protocol (MCP)** server (`/api/mcp`) and an **HTTP JSON API** (`/api/instinct/*`) so any external cloud or local AI agent (such as **Muse**, **Instinct**, Claude Desktop, Cursor, or Codex) can act as the brain driving Nod directly — managing local files safely without arbitrary shell commands, controlling desktop apps, driving Nod's Chromium browser (or opening URLs in the native browser for system audio), and exchanging two-way chat messages inside Nod without needing an LLM API key inside Nod.
+
+## Authentication & Live Token Rotation
+
+- **Bearer-only auth:** All `/api/mcp` and `/api/instinct/*` requests authenticate via `Authorization: Bearer <TOKEN>`. Path-token URLs (`/api/instinct/{token}/*`) are disabled and return `{"ok":false,"error":"token_in_path_deprecated"}`.
+- **Per-agent tokens with zero-downtime rotation:** Issue and rotate dedicated tokens per agent profile (`GET /api/mcp/agent-tokens`, `POST /api/mcp/agent-tokens/rotate`) stored in `<dataRoot>/mcp-agent-tokens.json` (`mode 0600`). Rotation keeps the previous token valid during a configurable grace window (10 minutes default) so active connections do not drop.
+- **Global fallback token:** `NOD_MCP_TOKEN_FILE` (or `<dataRoot>/mcp-token`, `mode 0600`) → `NOD_MCP_TOKEN` environment variable. Rotate via **Settings → MCP Agent** (`POST /api/mcp/rotate-token`).
+- Tokens are never written to `/log` or notification bodies.
+
+## Fixed-URL Named Tunnel vs Quick Tunnel
+
+By default, `Nod.app` starts an automatic `cloudflared` quick tunnel (`trycloudflare.com`). For a **permanent fixed URL** that never changes across restarts:
+
+1. Create a free Cloudflare Zero Trust Tunnel pointing to `http://127.0.0.1:4310`.
+2. In **Settings → MCP Agent**, set:
+   - **Fixed public URL**: e.g. `https://nod.yourdomain.com/api/mcp`
+   - **Cloudflare Named Tunnel token**: paste the tunnel token (stored locally in `<profile>/mcp-tunnel-token` with `mode 0600`, or set `NOD_MCP_TUNNEL_TOKEN`).
+3. `Nod.app` automatically switches to `cloudflared tunnel --no-autoupdate run --token <token>` and permits your configured hostname on `/api/mcp` and `/api/instinct/*`.
+
+## Automatic New-Message Notifications (Email or iMessage)
+
+In **Settings → MCP Agent**, enable **Notify agent on new Nod chat message** and choose:
+
+- **Email (`Mail.app`)**: sends a text-only email (no attachments, grouped with a 5-minute cooldown window) via macOS `Mail.app` with `[Nod Chat] <text>`, timestamp, the live base URL, `/messages`, and `/reply?text=<URL_ENCODED_REPLY>`. Delivery failures never block chat and are logged in `/log`.
+- **iMessage (`Messages.app`)**: forwards the same payload via macOS `Messages.app`.
+
+Settings are stored locally in `<profile>/mcp-relay.json` (`mode 0600`) and never committed to git.
+
+## Floating Agent HUD, Exclusive Control & Standby Lifecycle
+
+- `Nod.app` displays a discreet, draggable, always-on-top **Agent HUD** showing whichever agent is currently active (e.g. `Instinct`, `Muse`, or `En pausa`).
+- **Exclusive active-agent lock**: only the agent selected in the HUD can invoke control actions (`/computer`, `/browser`, `/file`, `/exec`, `/reply`, `/send` and their MCP tool counterparts). Any other connected agent receives a clean refusal until selected.
+- **Auto-registration**: any external agent that completes a connection test (`initialize` `clientInfo.name`, `X-Agent-Name`, or `/api/instinct/*`) automatically appears in the HUD dropdown marked `Conectado ✓`.
+- **Standby on close / picker on startup**: quitting `Nod.app` puts all agents in standby (`connected: false`) and sends `Evento: nod_cerrado` to the previously active agent (if it has an email/iMessage contact). Re-opening `Nod.app` starts in standby and opens the HUD picker so the owner chooses which agent to wake up.
+
+## Exposed MCP Tools (17)
+
+| Tool                      | Description                                                                                                                                                                                                                            |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nod_status`              | Returns active thread ID, `activeController` (HUD-selected agent, `alive`/`presence`, and profiles), capabilities (`browserAudioToSystemSpeakers: false`, `openNativeBrowser: true`), active turns, pending approvals, and bots.       |
+| `nod_heartbeat`           | Reports active controller presence for the 60-second heartbeat window.                                                                                                                                                                 |
+| `nod_list_agents`         | Lists all active Nod agent conversations (`"nod"` + custom bots), each with its own isolated `threadId`, stable `agentId`, `agentName`, and `lastMessage`.                                                                             |
+| `nod_get_messages`        | Reads recent messages for a specific `agentId` (isolated by default, includes monotonic `seq`, `status`, and `claimedBy`).                                                                                                             |
+| `nod_wait_message`        | Atomic long-poll waiting up to `timeoutSec` (default 25s) supporting `afterSeq` and `after=<messageId>`. Claims messages atomically per controller and terminates immediately on controller switch.                                    |
+| `nod_post_reply`          | Idempotent assistant reply into `agentId` — deduplicated by `(agentId, replyToMessageId)` returning `deduplicated: true` on duplicates.                                                                                                |
+| `nod_local_file`          | Shell-free file operations (`mkdir`, `list`, `read`, `write`, `delete`) inside allowed user folders; deleting or overwriting existing files creates a pending approval.                                                                |
+| `nod_computer`            | Direct macOS Computer Use (`permissions`, `apps`, `windows`, `open`, `activate`, `snapshot`, `find`, `screenshot`, `move`, `hover`, `press`, `click`, `scroll`, `focus`, `select`, `set_value`, `type`, `key`, `open_native_browser`). |
+| `nod_browser`             | Direct control of Nod's Chromium browser (`open`, `snapshot` + `offset`, `click` by `ref`/`selector`/`x,y`, `fill`, `type`, `press`, `scroll`, `select`, `evaluate`, `wait`, `screenshot`, `open_native_browser`).                     |
+| `nod_open_native_browser` | Opens an `http`/`https` URL directly in the host's native browser so media plays through system speakers.                                                                                                                              |
+| `nod_workspace_exec`      | Executes shell commands inside Nod's Linux workspace sandbox.                                                                                                                                                                          |
+| `nod_send_instruction`    | Sends an instruction through Nod's internal LLM pipeline (requires `llmReady: true`).                                                                                                                                                  |
+| `nod_get_turn`            | Fetches current status, assistant replies, and pending approvals for a `turnId`.                                                                                                                                                       |
+| `nod_list_approvals`      | Lists pending action confirmations (including control approvals for file delete/overwrite, email, and payments).                                                                                                                       |
+| `nod_respond_approval`    | Approves or declines a pending confirmation by `approvalId` (executes deferred control actions upon approval).                                                                                                                         |
+| `nod_stop`                | Stops running or queued turns.                                                                                                                                                                                                         |
+| `nod_list_tasks`          | Lists tasks tracked in Nod's active thread.                                                                                                                                                                                            |
+
+## HTTP JSON API Routes (`POST` for mutations, `GET` legacy deprecated)
+
+See the complete table with JSON response examples in [`README.md`](../README.md#http-get-agent-api-reference).

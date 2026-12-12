@@ -187,8 +187,10 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
           };
         }
         if (!speech || !speech.transcriptionConfigured) throw new SpeechSetupError();
+        const currentConfig = dependencies.configuration?.() ?? configuration();
         if (
-          !(dependencies.configuration?.() ?? configuration()).llmReady &&
+          !currentConfig.llmReady &&
+          !currentConfig.externalAgentReady &&
           !verificationRequests.length
         )
           throw invalid(
@@ -256,10 +258,72 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
       submitting = false;
       if (verificationRequestId)
         throw privateConflict('This verification request is no longer available.');
-      if (!(dependencies.configuration?.() ?? configuration()).llmReady)
-        throw invalid(
-          `Connect an AI provider in ${appPages['/settings/models']} before sending a message.`,
-        );
+      const submitConfig = dependencies.configuration?.() ?? configuration();
+      if (!submitConfig.llmReady) {
+        if (!submitConfig.externalAgentReady)
+          throw invalid(
+            `Connect an AI provider in ${appPages['/settings/models']} before sending a message.`,
+          );
+        signal.throwIfAborted();
+        submitting = true;
+        let storedAttachments = [...accepted.attachments];
+        const response: SubmitMessageResponse = {
+          threadId: input.threadId,
+          turnId: input.clientMessageId,
+          messageId: input.clientMessageId,
+          messageText: text,
+          displayText,
+          audioCaption: input.text,
+        };
+        await transaction(async (client) => {
+          const thread = await lockThread(client);
+          if (thread.id !== input.threadId)
+            throw Object.assign(
+              new Error('This conversation has been reset. Reload it before continuing.'),
+              { statusCode: 409 },
+            );
+          const clip = await artifacts.storeArtifact(
+            recording.bytes,
+            recording.name,
+            recording.mimeType,
+            thread.id,
+            client,
+            (remove) => cleanup.push(remove),
+          );
+          storedAttachments = [...accepted.attachments, clip];
+          await client.query(
+            "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,attachments,reply_to_message_id,reply_quote,audio_caption,question_answer,bot_id,created_at) VALUES($1,$2,'user',$3,$4,$5,NULL,$6::jsonb,$7,$8,$9,$10::jsonb,$11,clock_timestamp()) ON CONFLICT (id) DO NOTHING",
+            [
+              input.clientMessageId,
+              ownerId,
+              text,
+              displayText ?? null,
+              thread.id,
+              JSON.stringify(storedAttachments),
+              input.replyToMessageId ?? null,
+              input.replyQuote ?? null,
+              input.text || null,
+              input.questionAnswer ? JSON.stringify(input.questionAnswer) : null,
+              input.botId ?? null,
+            ],
+          );
+          await persist(client, response);
+        }, pool);
+        refresh();
+        void dependencies
+          .onExternalMessage?.({
+            threadId: input.threadId,
+            messageId: input.clientMessageId,
+            text,
+            ...(input.botId ? { botId: input.botId } : {}),
+            attachments: storedAttachments.map((item) => ({
+              name: item.name,
+              mimeType: item.mimeType,
+            })),
+          })
+          .catch(() => {});
+        return response;
+      }
       signal.throwIfAborted();
       submitting = true;
       const submitted = await (dependencies.submitMessage ?? submitUserMessage)(

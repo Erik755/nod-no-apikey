@@ -1,0 +1,5365 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { watch as watchDir, type FSWatcher } from 'node:fs';
+import {
+  appendFile,
+  cp as copyPath,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename as movePath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import type { Pool } from 'pg';
+import { z } from 'zod';
+import type {
+  CreateMcpHttpAdapter,
+  McpAgentSummary,
+  McpApprovalDecisionInput,
+  McpApprovalDecisionResult,
+  McpBotSummary,
+  McpBrowserInput,
+  McpBrowserResult,
+  McpComputerInput,
+  McpComputerResult,
+  McpInstructionInput,
+  McpInstructionResult,
+  McpLocalFileInput,
+  McpLocalFileResult,
+  McpMessageLifecycleState,
+  McpMessageSummary,
+  McpMessagesQuery,
+  McpMessagesResult,
+  McpPendingApproval,
+  McpPostReplyInput,
+  McpPostReplyResult,
+  McpServerHandlers,
+  McpStatusResult,
+  McpStopInput,
+  McpTaskSummary,
+  McpTurnDetailResult,
+  McpTurnSummary,
+  McpWaitMessageInput,
+  McpWaitMessageResult,
+  McpWorkspaceExecInput,
+  McpWorkspaceExecResult,
+} from '../ports/mcp-server.ts';
+import type { Computer, Workspace } from '../ports/computer.ts';
+import type { DesktopControl } from '../ports/desktop.ts';
+import type { Bot } from '../shared/bots.ts';
+import type { Configuration, Task } from '../shared/contracts.ts';
+import {
+  getAuthenticatedAgent,
+  listAllKnownTokensSync,
+  readAgentTokensSync,
+  rotateAgentToken,
+} from './access.ts';
+import { systemShortcut } from './computer-use.ts';
+import {
+  dataRoot as defaultDataRoot,
+  ownerId,
+  publicOrigin as defaultPublicOrigin,
+} from './config.ts';
+import { pool as defaultPool } from './db.ts';
+import { events, refresh } from './events.ts';
+import { activeThread, resetThread, stopSignal, stopThread, submitUserMessage } from './thread.ts';
+
+export type McpRelayChannel = 'email' | 'imessage';
+
+export type McpErrorCode =
+  | 'controller_not_active'
+  | 'token_in_path_deprecated'
+  | 'message_already_claimed'
+  | 'deduplicated'
+  | 'file_too_large'
+  | 'not_found'
+  | 'unauthorized'
+  | 'approval_required'
+  | 'invalid_request'
+  | 'internal_error';
+
+export interface McpMessageStatusRecord {
+  status: McpMessageLifecycleState;
+  claimedBy: string | null;
+  claimedAt?: string;
+  updatedAt: string;
+  error?: string;
+}
+
+class McpApiError extends Error {
+  readonly code: McpErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: McpErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function toStructuredError(
+  error: unknown,
+  fallbackMessage: string,
+  fallbackCode: McpErrorCode = 'internal_error',
+): { ok: false; error: McpErrorCode; message: string; [key: string]: unknown } {
+  if (error instanceof McpApiError) {
+    return {
+      ok: false,
+      error: error.code,
+      message: error.message,
+      ...(error.details ?? {}),
+    };
+  }
+  const message = error instanceof Error ? error.message : fallbackMessage;
+  const lower = message.toLowerCase();
+  const code: McpErrorCode =
+    lower.includes('not found') || lower.includes('enoent')
+      ? 'not_found'
+      : lower.includes('exceeds') || lower.includes('larger than') || lower.includes('too large')
+        ? 'file_too_large'
+        : lower.includes('provide ') ||
+            lower.includes('invalid ') ||
+            lower.includes('must start') ||
+            lower.includes('not allowed') ||
+            lower.includes('requires ') ||
+            lower.includes('cannot delete') ||
+            lower.includes('cannot move')
+          ? 'invalid_request'
+          : fallbackCode;
+  return { ok: false, error: code, message };
+}
+
+function agentThreadId(baseThreadId: string, botId: string | null): string {
+  if (!botId) return baseThreadId;
+  const hex = createHash('sha256').update(`${baseThreadId}:${botId}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+const boolInput = z
+  .union([z.boolean(), z.enum(['true', 'false'])])
+  .transform((value) => (typeof value === 'boolean' ? value : value === 'true'));
+
+export interface McpServerDependencies {
+  pool?: Pool;
+  ownerId?: string;
+  dataRoot?: string;
+  localFilesHome?: string;
+  publicOrigin?: string;
+  serverVersion?: string;
+  heartbeatTimeoutMs?: number;
+  heartbeatAutoDisconnect?: boolean;
+  now?: () => number;
+  requireControlApprovals?: boolean;
+  openNativeBrowser?: (url: string) => Promise<void>;
+  token?: () => Promise<string | undefined>;
+  desktop?: DesktopControl;
+  computer?: Pick<Computer, 'act' | 'screenshot'>;
+  workspace?: Pick<Workspace, 'open' | 'available'>;
+  createAdapter: CreateMcpHttpAdapter;
+  configuration: () => Configuration;
+  submitMessage?: typeof submitUserMessage;
+  stopExecution?: (scope: { botId?: string; all?: true }) => Promise<void>;
+  listBots?: () => Promise<Bot[]>;
+  listTasks?: (threadId?: string) => Promise<Task[]>;
+  sendRelay?: (input: {
+    channel: McpRelayChannel;
+    recipient: string;
+    subject: string;
+    text: string;
+  }) => Promise<void>;
+}
+
+const execFileAsync = promisify(execFile);
+
+const iMessageScript = [
+  'on run argv',
+  '  set targetBuddy to item 1 of argv',
+  '  set msgText to item 2 of argv',
+  '  tell application "Messages"',
+  '    set targetAccount to missing value',
+  '    try',
+  '      set targetAccount to 1st account whose service type = iMessage',
+  '    end try',
+  '    if targetAccount is missing value then',
+  '      set targetAccount to 1st account whose service type = SMS',
+  '    end if',
+  '    send msgText to participant targetBuddy of targetAccount',
+  '  end tell',
+  'end run',
+].join('\n');
+
+const mailAppScript = [
+  'on run argv',
+  '  set targetAddr to item 1 of argv',
+  '  set msgSubject to item 2 of argv',
+  '  set msgBody to item 3 of argv',
+  '  tell application "Mail"',
+  '    set newMsg to make new outgoing message with properties {subject:msgSubject, content:msgBody & return & return, visible:false}',
+  '    tell newMsg',
+  '      make new to recipient at end of to recipients with properties {address:targetAddr}',
+  '      send',
+  '    end tell',
+  '  end tell',
+  'end run',
+].join('\n');
+
+const jxaClickScript = [
+  'function run(argv) {',
+  '  ObjC.import("CoreGraphics");',
+  '  const x = Number(argv[0]);',
+  '  const y = Number(argv[1]);',
+  '  const clicks = Math.max(1, Math.min(3, Number(argv[2] || 1)));',
+  '  const right = argv[3] === "right";',
+  '  const appName = argv[4] || "";',
+  '  if (appName) { try { Application(appName).activate(); delay(0.15); } catch (e) {} }',
+  '  const point = $.CGPointMake(x, y);',
+  '  const downType = right ? $.kCGEventRightMouseDown : $.kCGEventLeftMouseDown;',
+  '  const upType = right ? $.kCGEventRightMouseUp : $.kCGEventLeftMouseUp;',
+  '  const button = right ? $.kCGMouseButtonRight : $.kCGMouseButtonLeft;',
+  '  for (let i = 1; i <= clicks; i++) {',
+  '    const down = $.CGEventCreateMouseEvent(null, downType, point, button);',
+  '    $.CGEventSetIntegerValueField(down, $.kCGMouseEventClickState, i);',
+  '    const up = $.CGEventCreateMouseEvent(null, upType, point, button);',
+  '    $.CGEventSetIntegerValueField(up, $.kCGMouseEventClickState, i);',
+  '    $.CGEventPost($.kCGHIDEventTap, down);',
+  '    $.CGEventPost($.kCGHIDEventTap, up);',
+  '  }',
+  '  return JSON.stringify({ x, y, clicks, button: right ? "right" : "left" });',
+  '}',
+].join('\n');
+
+const jxaMoveScript = [
+  'function run(argv) {',
+  '  ObjC.import("CoreGraphics");',
+  '  const points = JSON.parse(argv[0]);',
+  '  const durationMs = Math.max(0, Math.min(15000, Number(argv[1] || 0)));',
+  '  const stepsPerSegment = Math.max(1, Math.min(200, Number(argv[2] || 1)));',
+  '  const appName = argv[3] || "";',
+  '  if (appName) { try { Application(appName).activate(); delay(0.15); } catch (e) {} }',
+  '  const curEv = $.CGEventCreate(null);',
+  '  const curPt = $.CGEventGetLocation(curEv);',
+  '  let fromX = curPt.x;',
+  '  let fromY = curPt.y;',
+  '  const totalSteps = Math.max(1, points.length * stepsPerSegment);',
+  '  const stepDelaySec = durationMs > 0 ? durationMs / 1000 / totalSteps : 0;',
+  '  for (let p = 0; p < points.length; p++) {',
+  '    const toX = points[p].x;',
+  '    const toY = points[p].y;',
+  '    for (let s = 1; s <= stepsPerSegment; s++) {',
+  '      const t = s / stepsPerSegment;',
+  '      const px = fromX + (toX - fromX) * t;',
+  '      const py = fromY + (toY - fromY) * t;',
+  '      const move = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, $.CGPointMake(px, py), $.kCGMouseButtonLeft);',
+  '      $.CGEventPost($.kCGHIDEventTap, move);',
+  '      if (stepDelaySec > 0) delay(stepDelaySec);',
+  '    }',
+  '    fromX = toX;',
+  '    fromY = toY;',
+  '  }',
+  '  const last = points[points.length - 1];',
+  '  return JSON.stringify({ x: last.x, y: last.y, points: points.length });',
+  '}',
+].join('\n');
+
+const jxaScrollScript = [
+  'function run(argv) {',
+  '  ObjC.import("CoreGraphics");',
+  '  const direction = argv[0] || "down";',
+  '  const amount = Math.max(1, Math.min(100, Number(argv[1] || 5)));',
+  '  const hasX = argv[2] !== "";',
+  '  const hasY = argv[3] !== "";',
+  '  const appName = argv[4] || "";',
+  '  if (appName) { try { Application(appName).activate(); delay(0.15); } catch (e) {} }',
+  '  if (hasX && hasY) {',
+  '    const move = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, $.CGPointMake(Number(argv[2]), Number(argv[3])), $.kCGMouseButtonLeft);',
+  '    $.CGEventPost($.kCGHIDEventTap, move);',
+  '  }',
+  '  const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;',
+  '  const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;',
+  '  const ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, dy, dx);',
+  '  $.CGEventPost($.kCGHIDEventTap, ev);',
+  '  return JSON.stringify({ direction, amount });',
+  '}',
+].join('\n');
+
+const jxaTypeScript = [
+  'function run(argv) {',
+  '  ObjC.import("AppKit");',
+  '  ObjC.import("CoreGraphics");',
+  '  const text = argv[0] || "";',
+  '  const appName = argv[1] || "";',
+  '  if (appName) { try { Application(appName).activate(); delay(0.15); } catch (e) {} }',
+  '  const pb = $.NSPasteboard.generalPasteboard;',
+  '  const prev = pb.stringForType($.NSPasteboardTypeString);',
+  '  const hasPrev = !prev.isNil();',
+  '  const prevStr = hasPrev ? ObjC.unwrap(prev) : "";',
+  '  pb.clearContents;',
+  '  pb.setStringForType($(text), $.NSPasteboardTypeString);',
+  '  const expectedCount = Number(pb.changeCount);',
+  '  delay(0.05);',
+  '  const down = $.CGEventCreateKeyboardEvent(null, 9, true);',
+  '  $.CGEventSetFlags(down, $.kCGEventFlagMaskCommand);',
+  '  const up = $.CGEventCreateKeyboardEvent(null, 9, false);',
+  '  $.CGEventSetFlags(up, $.kCGEventFlagMaskCommand);',
+  '  $.CGEventPost($.kCGHIDEventTap, down);',
+  '  $.CGEventPost($.kCGHIDEventTap, up);',
+  '  delay(0.2);',
+  '  if (hasPrev && Number(pb.changeCount) === expectedCount) {',
+  '    pb.clearContents;',
+  '    pb.setStringForType($(prevStr), $.NSPasteboardTypeString);',
+  '  }',
+  '  return JSON.stringify({ typed: text.length });',
+  '}',
+].join('\n');
+
+const macKeyCodes: Record<string, number> = {
+  enter: 36,
+  return: 36,
+  tab: 48,
+  space: 49,
+  delete: 51,
+  backspace: 51,
+  escape: 53,
+  esc: 53,
+  left: 123,
+  right: 124,
+  down: 125,
+  up: 126,
+  home: 115,
+  end: 119,
+  pageup: 116,
+  pagedown: 121,
+  forwarddelete: 117,
+};
+
+async function runMacClick(input: {
+  x: number;
+  y: number;
+  clicks?: number;
+  button?: 'left' | 'right';
+  app?: string;
+}) {
+  if (process.platform !== 'darwin')
+    throw new Error('Coordinate click is only available on macOS.');
+  await execFileAsync(
+    '/usr/bin/osascript',
+    [
+      '-l',
+      'JavaScript',
+      '-e',
+      jxaClickScript,
+      String(input.x),
+      String(input.y),
+      String(input.clicks ?? 1),
+      input.button ?? 'left',
+      input.app ?? '',
+    ],
+    { timeout: 10_000, maxBuffer: 64 * 1024 },
+  );
+}
+
+function parsePointerWaypoints(input: { x?: number; y?: number; path?: string }) {
+  const points: Array<{ x: number; y: number }> = [];
+  if (input.path?.trim()) {
+    const rawSegments = input.path
+      .split(/[;:|]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (!rawSegments.length || rawSegments.length > 100)
+      throw new Error('Provide between 1 and 100 x,y waypoints separated by ":".');
+    for (const seg of rawSegments) {
+      const [xs, ys, extra] = seg.split(',').map((part) => part.trim());
+      if (extra !== undefined || !xs || !ys)
+        throw new Error(`Invalid waypoint "${seg}". Use x,y pairs separated by ":".`);
+      const x = Number(xs);
+      const y = Number(ys);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 20_000 || y > 20_000)
+        throw new Error(`Coordinates out of range in waypoint "${seg}".`);
+      points.push({ x, y });
+    }
+    return points;
+  }
+  if (input.x !== undefined && input.y !== undefined) {
+    points.push({ x: input.x, y: input.y });
+    return points;
+  }
+  return points;
+}
+
+async function runMacMove(input: {
+  points: Array<{ x: number; y: number }>;
+  durationMs?: number;
+  steps?: number;
+  app?: string;
+}) {
+  if (process.platform !== 'darwin')
+    throw new Error('Pointer movement is only available on macOS.');
+  const durationMs = Math.max(
+    0,
+    Math.min(15_000, input.durationMs ?? (input.points.length > 1 ? 1000 : 0)),
+  );
+  const steps = Math.max(
+    1,
+    Math.min(
+      200,
+      input.steps ??
+        (durationMs > 0
+          ? Math.min(40, Math.max(8, Math.round(durationMs / 40 / input.points.length)))
+          : 1),
+    ),
+  );
+  await execFileAsync(
+    '/usr/bin/osascript',
+    [
+      '-l',
+      'JavaScript',
+      '-e',
+      jxaMoveScript,
+      JSON.stringify(input.points),
+      String(durationMs),
+      String(steps),
+      input.app ?? '',
+    ],
+    { timeout: durationMs + 10_000, maxBuffer: 64 * 1024 },
+  );
+  const last = input.points[input.points.length - 1]!;
+  return { x: last.x, y: last.y, points: input.points.length, durationMs };
+}
+
+async function runMacScroll(input: {
+  direction: 'up' | 'down' | 'left' | 'right';
+  amount: number;
+  x?: number;
+  y?: number;
+  app?: string;
+}) {
+  if (process.platform !== 'darwin') throw new Error('Desktop scroll is only available on macOS.');
+  await execFileAsync(
+    '/usr/bin/osascript',
+    [
+      '-l',
+      'JavaScript',
+      '-e',
+      jxaScrollScript,
+      input.direction,
+      String(input.amount),
+      input.x !== undefined ? String(input.x) : '',
+      input.y !== undefined ? String(input.y) : '',
+      input.app ?? '',
+    ],
+    { timeout: 10_000, maxBuffer: 64 * 1024 },
+  );
+}
+
+async function runMacType(input: { text: string; app?: string }) {
+  if (process.platform !== 'darwin') throw new Error('Desktop typing is only available on macOS.');
+  await execFileAsync(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', '-e', jxaTypeScript, input.text, input.app ?? ''],
+    {
+      timeout: 15_000,
+      maxBuffer: 64 * 1024,
+    },
+  );
+}
+
+async function runMacKey(input: { keys: string; app?: string }) {
+  if (process.platform !== 'darwin')
+    throw new Error('Desktop key combos are only available on macOS.');
+  const parts = input.keys
+    .toLowerCase()
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!parts.length) throw new Error('Provide keys like cmd+s or enter.');
+  const mainKey = parts[parts.length - 1]!;
+  const mods: string[] = [];
+  for (const mod of parts.slice(0, -1)) {
+    if (mod === 'cmd' || mod === 'command' || mod === 'meta') mods.push('command down');
+    else if (mod === 'ctrl' || mod === 'control') mods.push('control down');
+    else if (mod === 'alt' || mod === 'opt' || mod === 'option') mods.push('option down');
+    else if (mod === 'shift') mods.push('shift down');
+    else throw new Error(`Unsupported modifier: ${mod}`);
+  }
+  const usingClause = mods.length ? ` using {${mods.join(', ')}}` : '';
+  const code = macKeyCodes[mainKey];
+  const actionLine =
+    code !== undefined
+      ? `    key code ${code}${usingClause}`
+      : mainKey.length === 1
+        ? `    keystroke (item 1 of argv)${usingClause}`
+        : undefined;
+  if (!actionLine) throw new Error(`Unsupported key: ${mainKey}`);
+  const script = [
+    'on run argv',
+    '  set appName to item 2 of argv',
+    '  if appName is not "" then',
+    '    tell application appName to activate',
+    '    delay 0.15',
+    '  end if',
+    '  tell application "System Events"',
+    actionLine,
+    '  end tell',
+    'end run',
+  ].join('\n');
+  await execFileAsync('/usr/bin/osascript', ['-e', script, mainKey, input.app ?? ''], {
+    timeout: 10_000,
+    maxBuffer: 64 * 1024,
+  });
+}
+
+async function sendDefaultRelay(input: {
+  channel: McpRelayChannel;
+  recipient: string;
+  subject: string;
+  text: string;
+}) {
+  if (process.platform !== 'darwin')
+    throw new Error('Mail and Messages forwarding is only available on macOS.');
+  if (input.channel === 'email') {
+    await execFileAsync(
+      '/usr/bin/osascript',
+      ['-e', mailAppScript, input.recipient, input.subject, input.text],
+      { timeout: 20_000, maxBuffer: 256 * 1024 },
+    );
+    return;
+  }
+  await execFileAsync('/usr/bin/osascript', ['-e', iMessageScript, input.recipient, input.text], {
+    timeout: 15_000,
+    maxBuffer: 256 * 1024,
+  });
+}
+
+function normalizeRelayRecipient(value: string) {
+  return value.trim().slice(0, 160);
+}
+
+function inferRelayChannel(channel: unknown, recipient: string): McpRelayChannel {
+  if (channel === 'email' || channel === 'imessage') return channel;
+  return recipient.includes('@') ? 'email' : 'imessage';
+}
+
+const exposedMcpTools = [
+  'nod_status',
+  'nod_heartbeat',
+  'nod_computer',
+  'nod_browser',
+  'nod_open_native_browser',
+  'nod_workspace_exec',
+  'nod_local_file',
+  'nod_send_instruction',
+  'nod_get_turn',
+  'nod_list_agents',
+  'nod_get_messages',
+  'nod_wait_message',
+  'nod_post_reply',
+  'nod_list_approvals',
+  'nod_respond_approval',
+  'nod_stop',
+  'nod_list_tasks',
+] as const;
+
+const allowedLocalRoots = new Set([
+  'Desktop',
+  'Documents',
+  'Downloads',
+  'Pictures',
+  'Movies',
+  'Music',
+  'Public',
+]);
+
+const deleteAllowedLocalRoots = new Set(['Desktop', 'Documents', 'Downloads', 'Pictures']);
+
+async function resolveSafeLocalPath(
+  homeDir: string,
+  rawPath: string,
+  roots: Set<string> = allowedLocalRoots,
+) {
+  const cleaned = rawPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!cleaned) throw new Error('Provide a relative path like Desktop/instinct/logo.png.');
+  const segments = cleaned.split('/').filter(Boolean);
+  if (!segments.length || !roots.has(segments[0]!))
+    throw new Error(`Path must start inside ${[...roots].join(', ')}.`);
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..' || segment.startsWith('.') || segment.includes('\0'))
+      throw new Error('Hidden files and parent directory traversal are not allowed.');
+  }
+  const baseRoot = await realpath(homeDir);
+  const allowedBase = resolve(baseRoot, segments[0]!);
+  const target = resolve(baseRoot, ...segments);
+  const rel = relative(allowedBase, target);
+  if (rel.startsWith('..') || rel.includes(`..${sep}`))
+    throw new Error('Path escapes allowed folder.');
+  let ancestor = target;
+  while (true) {
+    try {
+      const realAncestor = await realpath(ancestor);
+      const ancestorRel = relative(baseRoot, realAncestor);
+      if (ancestorRel.startsWith('..'))
+        throw new Error('Symlinks outside your home directory are not allowed.');
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
+    }
+  }
+  return { normalized: segments.join('/'), absolute: target, segments };
+}
+
+function decodeBase64Payload(raw: string): Buffer {
+  const normalized = raw.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) throw new Error('Invalid base64 payload.');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  return Buffer.from(padded, 'base64');
+}
+
+function tokenizeSafeCommand(cmd: string): string[] {
+  const trimmed = cmd.trim();
+  if (!trimmed) throw new Error('Provide a command (mkdir, mv, cp, rm, or ls).');
+  if (/[\r\n]/.test(trimmed))
+    throw new Error('Multi-line commands are not allowed in restricted /exec.');
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote === '"' && i + 1 < trimmed.length) {
+        current += trimmed[++i]!;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (';|&`$<>'.includes(ch))
+      throw new Error(
+        'Shell operators are not allowed. Restricted /exec only runs a single mkdir, mv, cp, rm, or ls command.',
+      );
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (quote) throw new Error('Unterminated quote in command.');
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function stripHomePrefix(homeDir: string, rawPath: string): string {
+  const normalizedHome = homeDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const cleaned = rawPath.replace(/\\/g, '/');
+  if (cleaned.startsWith('~/')) return cleaned.slice(2);
+  if (cleaned.startsWith('$HOME/')) return cleaned.slice(6);
+  if (cleaned.startsWith(`${normalizedHome}/`)) return cleaned.slice(normalizedHome.length + 1);
+  return cleaned;
+}
+
+async function runRestrictedMacExec(homeDir: string, rawCmd: string) {
+  const tokens = tokenizeSafeCommand(rawCmd);
+  const verb = tokens[0]!;
+  if (!['mkdir', 'mv', 'cp', 'rm', 'ls'].includes(verb))
+    throw new Error(
+      'Restricted /exec only allows mkdir, mv, cp, rm, and ls inside Desktop, Documents, Downloads, and Pictures.',
+    );
+  const flags = new Set<string>();
+  const rawPaths: string[] = [];
+  for (const token of tokens.slice(1)) {
+    if (token.startsWith('-') && token.length > 1 && rawPaths.length === 0) {
+      for (const flag of token.slice(1)) flags.add(flag);
+    } else {
+      rawPaths.push(token);
+    }
+  }
+  if (!rawPaths.length) throw new Error(`Provide at least one path for ${verb}.`);
+  const resolved = await Promise.all(
+    rawPaths.map((item) =>
+      resolveSafeLocalPath(homeDir, stripHomePrefix(homeDir, item), deleteAllowedLocalRoots),
+    ),
+  );
+  if (verb === 'mkdir') {
+    for (const target of resolved) await mkdir(target.absolute, { recursive: true });
+    return {
+      exitCode: 0,
+      command: verb,
+      output: resolved.map((item) => `created ${item.normalized}`).join('\n'),
+    };
+  }
+  if (verb === 'ls') {
+    const lines: string[] = [];
+    for (const target of resolved) {
+      const info = await stat(target.absolute);
+      if (info.isFile()) {
+        lines.push(`${target.normalized} (${info.size} bytes)`);
+        continue;
+      }
+      const items = await readdir(target.absolute, { withFileTypes: true });
+      const visible = items.filter((item) => !item.name.startsWith('.')).slice(0, 200);
+      if (resolved.length > 1) lines.push(`${target.normalized}:`);
+      for (const item of visible) {
+        if (flags.has('l')) {
+          const itemInfo = item.isFile()
+            ? await stat(join(target.absolute, item.name)).catch(() => undefined)
+            : undefined;
+          lines.push(
+            `${item.isDirectory() ? 'dir ' : 'file'} ${itemInfo ? String(itemInfo.size).padStart(8) : '       -'} ${item.name}`,
+          );
+        } else {
+          lines.push(item.isDirectory() ? `${item.name}/` : item.name);
+        }
+      }
+    }
+    return { exitCode: 0, command: verb, output: lines.join('\n') };
+  }
+  if (verb === 'rm') {
+    const force = flags.has('f');
+    const recursive = flags.has('r') || flags.has('R');
+    const removed: string[] = [];
+    for (const target of resolved) {
+      if (target.segments.length < 2)
+        throw new Error(
+          'Cannot delete a top-level user folder; specify a file or subfolder inside Desktop, Documents, Downloads, or Pictures.',
+        );
+      const info = await lstat(target.absolute).catch((error: NodeJS.ErrnoException) => {
+        if (force && error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!info) continue;
+      if (info.isDirectory() && !recursive)
+        throw new Error(`${target.normalized} is a directory; pass rm -r or rm -rf to remove it.`);
+      await rm(target.absolute, { recursive, force });
+      removed.push(target.normalized);
+    }
+    return {
+      exitCode: 0,
+      command: verb,
+      output: removed.map((path) => `removed ${path}`).join('\n'),
+    };
+  }
+  if (resolved.length !== 2) throw new Error(`${verb} requires exactly a source and destination.`);
+  const [src, dst] = resolved as [(typeof resolved)[number], (typeof resolved)[number]];
+  if (verb === 'mv' && src.segments.length < 2)
+    throw new Error('Cannot move a top-level user folder.');
+  const dstStat = await stat(dst.absolute).catch(() => undefined);
+  const finalDstPath = dstStat?.isDirectory()
+    ? join(dst.absolute, src.segments[src.segments.length - 1]!)
+    : dst.absolute;
+  const finalDstLabel = dstStat?.isDirectory()
+    ? `${dst.normalized}/${src.segments[src.segments.length - 1]!}`
+    : dst.normalized;
+  await mkdir(dirname(finalDstPath), { recursive: true });
+  if (verb === 'mv') {
+    await movePath(src.absolute, finalDstPath);
+    return { exitCode: 0, command: verb, output: `moved ${src.normalized} -> ${finalDstLabel}` };
+  }
+  const srcStat = await lstat(src.absolute);
+  const recursive = flags.has('r') || flags.has('R');
+  if (srcStat.isDirectory() && !recursive)
+    throw new Error(`${src.normalized} is a directory; pass cp -r to copy it.`);
+  await copyPath(src.absolute, finalDstPath, { recursive, force: true });
+  return { exitCode: 0, command: verb, output: `copied ${src.normalized} -> ${finalDstLabel}` };
+}
+function normalizePublicMcpUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw Object.assign(new Error('Enter a valid http or https URL.'), { statusCode: 400 });
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol))
+    throw Object.assign(new Error('Only http and https URLs are supported.'), { statusCode: 400 });
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    throw Object.assign(new Error('Use a plain endpoint URL without credentials or query text.'), {
+      statusCode: 400,
+    });
+  const base = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  return base.endsWith('/api/mcp') ? base : `${base}/api/mcp`;
+}
+
+const terminalTurnStatuses = new Set(['completed', 'failed', 'cancelled', 'waiting']);
+
+function iso(value: Date | string | null | undefined): string {
+  if (!value) return '';
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+export function createMcpServer(dependencies: McpServerDependencies) {
+  const db = dependencies.pool ?? defaultPool;
+  const owner = dependencies.ownerId ?? ownerId;
+  const submit = dependencies.submitMessage ?? submitUserMessage;
+  const nowFn = dependencies.now ?? (() => Date.now());
+  const startedAtMs = nowFn();
+  const serverVersion = dependencies.serverVersion ?? '0.1.0';
+  const heartbeatTimeoutMs = Math.max(50, dependencies.heartbeatTimeoutMs ?? 60_000);
+  const heartbeatAutoDisconnect =
+    dependencies.heartbeatAutoDisconnect ??
+    ['1', 'true', 'yes'].includes(
+      (process.env.NOD_MCP_HEARTBEAT_AUTO_DISCONNECT ?? '').trim().toLowerCase(),
+    );
+  const requireControlApprovals = dependencies.requireControlApprovals ?? true;
+  const openNativeBrowserImpl =
+    dependencies.openNativeBrowser ??
+    (async (url: string) => {
+      if (process.platform !== 'darwin') {
+        throw new McpApiError(
+          'invalid_request',
+          'Opening native browser is only supported on macOS.',
+        );
+      }
+      await execFileAsync('/usr/bin/open', [url], { timeout: 10_000 });
+    });
+
+  type McpRequestContext = {
+    channel: 'mcp' | 'instinct' | 'agent';
+    route: string;
+    method: string;
+    callerName: string;
+    authenticatedAgentId?: string;
+    replyDeduplicated?: {
+      agentId: string;
+      replyToMessageId: string;
+      messageId: string;
+      activeController: string | null;
+    };
+    approvalCreated?: {
+      approvalId: string;
+      action: string;
+    };
+  };
+  const requestContext = new AsyncLocalStorage<McpRequestContext>();
+
+  type MessageClaim = {
+    messageId: string;
+    controllerId: string;
+    controllerName: string;
+    claimedAt: string;
+    claimedAtMs: number;
+    controllerEpoch: number;
+  };
+  const messageClaims = new Map<string, MessageClaim>();
+  const messageStatuses = new Map<string, McpMessageStatusRecord>();
+  const conversationSeq = new Map<string, { next: number; byId: Map<string, number> }>();
+  const replyLocks = new Map<string, Promise<void>>();
+  const controllerEvents = new EventEmitter();
+  controllerEvents.setMaxListeners(100);
+  let controllerEpoch = 0;
+  let lastControllerKey: string | null = null;
+  let lastControllerIdentity: { id: string | null; name: string | null; connected: boolean } = {
+    id: null,
+    name: null,
+    connected: false,
+  };
+  let lastHeartbeatAtMs = 0;
+  let heartbeatWatchdog: ReturnType<typeof setInterval> | undefined;
+  let controllerWatcher: FSWatcher | undefined;
+  let controllerRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let serverClosed = false;
+
+  type ControlApprovalRecord = {
+    id: string;
+    action: string;
+    title: string;
+    detail: string;
+    args: Record<string, unknown>;
+    agentId: string;
+    controllerName: string;
+    status: 'pending' | 'approved' | 'declined' | 'executed' | 'failed';
+    createdAt: string;
+    confirmationMessageId: string | null;
+    result?: Record<string, unknown>;
+    error?: string;
+    execute?: () => Promise<Record<string, unknown>>;
+  };
+  const controlApprovals = new Map<string, ControlApprovalRecord>();
+
+  type UploadSession = {
+    sessionId: string;
+    path: string;
+    absolutePath: string;
+    dirPath: string;
+    totalSize: number;
+    receivedChunks: Map<number, number>;
+    createdAtMs: number;
+  };
+  const uploadSessions = new Map<string, UploadSession>();
+
+  function assignMessageSeq(agentId: string, msgId: string): number {
+    let bucket = conversationSeq.get(agentId);
+    if (!bucket) {
+      bucket = { next: 1, byId: new Map() };
+      conversationSeq.set(agentId, bucket);
+    }
+    const existing = bucket.byId.get(msgId);
+    if (existing !== undefined) return existing;
+    const seq = bucket.next;
+    bucket.next += 1;
+    bucket.byId.set(msgId, seq);
+    return seq;
+  }
+
+  function setMessageStatus(
+    msgId: string,
+    status: McpMessageLifecycleState,
+    options: { claimedBy?: string | null; claimedAt?: string; error?: string } = {},
+  ) {
+    const prev = messageStatuses.get(msgId);
+    const nowIso = new Date(nowFn()).toISOString();
+    messageStatuses.set(msgId, {
+      status,
+      claimedBy: options.claimedBy !== undefined ? options.claimedBy : (prev?.claimedBy ?? null),
+      ...((options.claimedAt ?? prev?.claimedAt)
+        ? { claimedAt: options.claimedAt ?? prev?.claimedAt }
+        : {}),
+      updatedAt: nowIso,
+      ...(options.error ? { error: options.error } : {}),
+    });
+    if (messageStatuses.size > 2000) {
+      const oldestKey = messageStatuses.keys().next().value;
+      if (oldestKey) messageStatuses.delete(oldestKey);
+    }
+  }
+
+  function getMessageStatus(msgId: string, role?: string): McpMessageStatusRecord | undefined {
+    const existing = messageStatuses.get(msgId);
+    if (existing) return existing;
+    if (role === 'user') {
+      return { status: 'received', claimedBy: null, updatedAt: new Date(nowFn()).toISOString() };
+    }
+    return undefined;
+  }
+
+  async function withReplyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = replyLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    replyLocks.set(key, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (replyLocks.get(key) === chained) {
+        replyLocks.delete(key);
+      }
+    }
+  }
+
+  function recordMessageClaim(
+    msgId: string,
+    controllerId: string,
+    controllerName: string,
+    epoch: number,
+  ): MessageClaim {
+    const nowMs = nowFn();
+    const claimedAt = new Date(nowMs).toISOString();
+    const claim: MessageClaim = {
+      messageId: msgId,
+      controllerId,
+      controllerName,
+      claimedAt,
+      claimedAtMs: nowMs,
+      controllerEpoch: epoch,
+    };
+    messageClaims.set(msgId, claim);
+    setMessageStatus(msgId, 'claimed', { claimedBy: controllerName, claimedAt });
+    if (messageClaims.size > 1000) {
+      const oldestKey = messageClaims.keys().next().value;
+      if (oldestKey) messageClaims.delete(oldestKey);
+    }
+    return claim;
+  }
+
+  function claimNextUnclaimedUserMessage(
+    users: McpMessageSummary[],
+    options: { baselineId?: string; afterSeq?: number },
+    controllerId: string,
+    controllerName: string,
+    epoch: number,
+  ): McpMessageSummary | undefined {
+    if (!users.length) return undefined;
+    let candidates: McpMessageSummary[];
+    if (options.afterSeq !== undefined) {
+      candidates = users.filter((item) => item.seq > options.afterSeq!);
+    } else if (options.baselineId) {
+      const idx = users.findIndex((item) => item.id === options.baselineId);
+      candidates = idx >= 0 ? users.slice(idx + 1) : users;
+    } else {
+      candidates = users;
+    }
+    for (const candidate of candidates) {
+      if (options.baselineId && candidate.id === options.baselineId) continue;
+      const existing = messageClaims.get(candidate.id);
+      if (
+        existing &&
+        existing.controllerEpoch === epoch &&
+        existing.controllerId === controllerId
+      ) {
+        continue;
+      }
+      recordMessageClaim(candidate.id, controllerId, controllerName, epoch);
+      return {
+        ...candidate,
+        status: 'claimed',
+        claimedBy: controllerName,
+      };
+    }
+    return undefined;
+  }
+
+  async function createControlApproval(input: {
+    action: string;
+    title: string;
+    detail: string;
+    args: Record<string, unknown>;
+    agentId?: string;
+    execute?: () => Promise<Record<string, unknown>>;
+  }): Promise<ControlApprovalRecord> {
+    const id = randomUUID();
+    const ctrl = await readControllerState();
+    const target = await resolveAgentTarget(input.agentId).catch(() => ({
+      botId: null,
+      agentId: defaultAgentId,
+      agentName: defaultAgentName,
+    }));
+    const thread = await activeThread(db, owner);
+    const confirmationMessageId = randomUUID();
+    const noticeText = `Aprobación requerida (${input.action}): ${input.title}\n${input.detail}\nID: ${id}`;
+    await db
+      .query(
+        "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,attachments,reply_to_message_id,bot_id,created_at) VALUES($1,$2,$3,NULL,'assistant',$4,'[]'::jsonb,NULL,$5,clock_timestamp())",
+        [confirmationMessageId, owner, thread.id, noticeText, target.botId],
+      )
+      .catch(() => {});
+    const record: ControlApprovalRecord = {
+      id,
+      action: input.action,
+      title: input.title,
+      detail: input.detail,
+      args: input.args,
+      agentId: target.agentId,
+      controllerName: ctrl.activeName ?? 'MCP',
+      status: 'pending',
+      createdAt: new Date(nowFn()).toISOString(),
+      confirmationMessageId,
+      execute: input.execute,
+    };
+    controlApprovals.set(id, record);
+    if (controlApprovals.size > 200) {
+      const oldest = controlApprovals.keys().next().value;
+      if (oldest) controlApprovals.delete(oldest);
+    }
+    const ctx = requestContext.getStore();
+    if (ctx) {
+      ctx.approvalCreated = { approvalId: id, action: input.action };
+    }
+    refresh();
+    return record;
+  }
+
+  async function resolveControlApproval(
+    approvalId: string,
+    approved: boolean,
+    comment?: string,
+  ): Promise<{
+    approvalId: string;
+    approved: boolean;
+    status: ControlApprovalRecord['status'];
+    threadId: string;
+    turnId: string;
+    result?: Record<string, unknown>;
+    error?: string;
+  }> {
+    const record = controlApprovals.get(approvalId);
+    if (!record) {
+      throw new McpApiError('not_found', 'Approval request not found.');
+    }
+    if (record.status !== 'pending') {
+      throw new McpApiError('invalid_request', 'This approval request is no longer pending.');
+    }
+    const thread = await activeThread(db, owner);
+    if (!approved) {
+      record.status = 'declined';
+      record.error = comment || 'Declined by owner.';
+      refresh();
+      return {
+        approvalId: record.id,
+        approved: false,
+        status: 'declined',
+        threadId: thread.id,
+        turnId: 'control-approval',
+      };
+    }
+    record.status = 'approved';
+    if (record.execute) {
+      try {
+        const res = await record.execute();
+        record.status = 'executed';
+        record.result = res;
+        refresh();
+        return {
+          approvalId: record.id,
+          approved: true,
+          status: 'executed',
+          threadId: thread.id,
+          turnId: 'control-approval',
+          result: res,
+        };
+      } catch (error) {
+        record.status = 'failed';
+        record.error = error instanceof Error ? error.message : 'Approved operation failed.';
+        refresh();
+        return {
+          approvalId: record.id,
+          approved: true,
+          status: 'failed',
+          threadId: thread.id,
+          turnId: 'control-approval',
+          error: record.error,
+        };
+      }
+    }
+    record.status = 'executed';
+    refresh();
+    return {
+      approvalId: record.id,
+      approved: true,
+      status: 'executed',
+      threadId: thread.id,
+      turnId: 'control-approval',
+    };
+  }
+
+  function listControlApprovals(includeResolved = false) {
+    return [...controlApprovals.values()]
+      .filter((item) => includeResolved || item.status === 'pending')
+      .map((item) => ({
+        id: item.id,
+        action: item.action,
+        title: item.title,
+        detail: item.detail,
+        args: item.args,
+        agentId: item.agentId,
+        controllerName: item.controllerName,
+        status: item.status,
+        createdAt: item.createdAt,
+        confirmationMessageId: item.confirmationMessageId,
+        ...(item.result ? { result: item.result } : {}),
+        ...(item.error ? { error: item.error } : {}),
+      }));
+  }
+
+  function validateNativeBrowserUrl(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) throw new McpApiError('invalid_request', 'Provide a valid http or https URL.');
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new McpApiError('invalid_request', 'Provide a valid http or https URL.');
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new McpApiError(
+        'invalid_request',
+        'Only http and https URLs are permitted for open_native_browser.',
+      );
+    }
+    return parsed.toString();
+  }
+
+  async function readPendingApprovals(threadId: string, turnId?: string) {
+    const result = await db.query<{
+      id: string;
+      turn_id: string;
+      confirmation_message_id: string | null;
+      action: string;
+      title: string | null;
+      card_question: string | null;
+      question: string | null;
+      args: unknown;
+      created_at: Date | string;
+    }>(
+      `SELECT a.id,a.turn_id,a.confirmation_message_id,a.action,a.title,a.card_question,m.text AS question,a.args,a.created_at
+       FROM approvals a
+       JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id
+       LEFT JOIN messages m ON m.id=a.confirmation_message_id AND m.owner_id=a.owner_id
+       WHERE a.owner_id=$1 AND a.thread_id=$2 AND a.status='pending'
+         AND u.status IN ('running','waiting')
+         AND ($3::uuid IS NULL OR a.turn_id=$3::uuid)
+       ORDER BY a.created_at ASC,a.id ASC`,
+      [owner, threadId, turnId ?? null],
+    );
+    return result.rows.map((row): McpPendingApproval => ({
+      id: row.id,
+      turnId: row.turn_id,
+      confirmationMessageId: row.confirmation_message_id,
+      action: row.action,
+      title: row.title,
+      question: row.card_question ?? row.question,
+      args: row.args,
+      createdAt: iso(row.created_at),
+    }));
+  }
+
+  async function readTurnRow(turnId: string): Promise<McpTurnSummary | null> {
+    const result = await db.query<{
+      id: string;
+      status: string;
+      source: string;
+      channel: string;
+      bot_id: string | null;
+      error: string | null;
+      created_at: Date | string;
+      finished_at: Date | string | null;
+    }>(
+      `SELECT id,status,source,channel,bot_id,error,created_at,finished_at
+       FROM turns WHERE owner_id=$1 AND id=$2`,
+      [owner, turnId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      status: row.status,
+      source: row.source,
+      channel: row.channel,
+      botId: row.bot_id,
+      error: row.error,
+      createdAt: iso(row.created_at),
+      finishedAt: row.finished_at ? iso(row.finished_at) : null,
+    };
+  }
+
+  const defaultAgentId = 'nod';
+  const defaultAgentName = 'Nod';
+
+  async function resolveAgentTarget(
+    rawAgentId?: string,
+    rawBotId?: string,
+  ): Promise<{ botId: string | null; agentId: string; agentName: string }> {
+    const candidate = (rawAgentId ?? rawBotId)?.trim();
+    if (!candidate) {
+      return { botId: null, agentId: defaultAgentId, agentName: defaultAgentName };
+    }
+    const lower = candidate.toLowerCase();
+    if (lower === 'nod' || lower === 'main') {
+      return { botId: null, agentId: defaultAgentId, agentName: defaultAgentName };
+    }
+    const parsedUuid = z.uuid().safeParse(candidate);
+    if (!parsedUuid.success) {
+      throw new McpApiError(
+        'invalid_request',
+        'Invalid agentId. Use "nod" or an agent UUID from /agents.',
+      );
+    }
+    const found = await db.query<{ id: string; name: string }>(
+      'SELECT id,name FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL',
+      [parsedUuid.data, owner],
+    );
+    const bot = found.rows[0];
+    if (!bot) throw new McpApiError('not_found', 'Agent not found.');
+    return { botId: bot.id, agentId: bot.id, agentName: bot.name };
+  }
+
+  async function readTurnMessages(turnId: string): Promise<McpMessageSummary[]> {
+    const thread = await activeThread(db, owner);
+    const result = await db.query<{
+      id: string;
+      role: string;
+      text: string;
+      turn_id: string | null;
+      bot_id: string | null;
+      bot_name: string | null;
+      created_at: Date | string;
+    }>(
+      `SELECT m.id,m.role,m.text,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
+       FROM messages m
+       LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id
+       WHERE m.owner_id=$1 AND m.turn_id=$2 AND m.role='assistant' AND m.hidden_at IS NULL
+       ORDER BY m.created_at ASC,m.id ASC`,
+      [owner, turnId],
+    );
+    return result.rows.map((row) => {
+      const rowAgentId = row.bot_id ?? defaultAgentId;
+      return {
+        id: row.id,
+        seq: assignMessageSeq(rowAgentId, row.id),
+        threadId: agentThreadId(thread.id, row.bot_id),
+        role: row.role,
+        text: row.text,
+        turnId: row.turn_id,
+        botId: row.bot_id,
+        agentId: rowAgentId,
+        agentName: row.bot_name ?? defaultAgentName,
+        createdAt: iso(row.created_at),
+      };
+    });
+  }
+
+  async function waitForTurn(
+    threadId: string,
+    turnId: string,
+    timeoutMs: number,
+  ): Promise<{
+    turn: McpTurnSummary | null;
+    replies: McpMessageSummary[];
+    pendingApprovals: McpPendingApproval[];
+    completed: boolean;
+  }> {
+    const deadline = Date.now() + timeoutMs;
+    let notify: (() => void) | undefined;
+    const onEvent = (event: { type?: string }) => {
+      if (event.type === 'refresh') {
+        const wake = notify;
+        notify = undefined;
+        wake?.();
+      }
+    };
+    events.on('event', onEvent);
+    try {
+      while (true) {
+        const [turn, pendingApprovals] = await Promise.all([
+          readTurnRow(turnId),
+          readPendingApprovals(threadId, turnId),
+        ]);
+        const done = !turn || terminalTurnStatuses.has(turn.status) || pendingApprovals.length > 0;
+        if (done || Date.now() >= deadline) {
+          const replies = await readTurnMessages(turnId);
+          return {
+            turn,
+            replies,
+            pendingApprovals,
+            completed: done,
+          };
+        }
+        const remaining = Math.max(50, Math.min(1000, deadline - Date.now()));
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (notify === wake) notify = undefined;
+            resolve();
+          }, remaining);
+          const wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          notify = wake;
+        });
+      }
+    } finally {
+      events.off('event', onEvent);
+    }
+  }
+
+  const handlers: McpServerHandlers = {
+    async getStatus(): Promise<McpStatusResult> {
+      const thread = await activeThread(db, owner);
+      const [activeTurnsResult, pendingApprovals, bots] = await Promise.all([
+        db.query<{
+          id: string;
+          status: string;
+          source: string;
+          channel: string;
+          bot_id: string | null;
+          error: string | null;
+          created_at: Date | string;
+          finished_at: Date | string | null;
+        }>(
+          `SELECT id,status,source,channel,bot_id,error,created_at,finished_at
+           FROM turns
+           WHERE owner_id=$1 AND thread_id=$2 AND status IN ('queued','running','waiting')
+           ORDER BY created_at DESC LIMIT 25`,
+          [owner, thread.id],
+        ),
+        readPendingApprovals(thread.id),
+        dependencies.listBots ? dependencies.listBots() : Promise.resolve([]),
+      ]);
+      const config = dependencies.configuration();
+      const controller = await readControllerState();
+      const computerEnabled = dependencies.desktop
+        ? Boolean(
+            (
+              await db
+                .query<{ computer_use: boolean }>(
+                  'SELECT computer_use FROM preferences WHERE owner_id=$1',
+                  [owner],
+                )
+                .catch(() => ({ rows: [] }))
+            ).rows[0]?.computer_use,
+          )
+        : false;
+      return {
+        threadId: thread.id,
+        configuration: {
+          provider: config.provider,
+          model: config.model,
+          llmReady: config.llmReady,
+          integrationsReady: config.integrationsReady,
+        },
+        activeController: {
+          connected: controller.connected,
+          ...controllerPresence(controller),
+          id: controller.activeId,
+          name: controller.activeName,
+          source: controller.source,
+          updatedAt: controller.updatedAt,
+          ...(controller.lastSeenAt ? { lastSeenAt: controller.lastSeenAt } : {}),
+          profiles: controller.profiles.map((item) => ({ id: item.id, name: item.name })),
+        },
+        capabilities: {
+          directComputerUse: computerEnabled,
+          directBrowser: Boolean(dependencies.computer),
+          directWorkspace: Boolean(
+            dependencies.workspace &&
+            (!dependencies.workspace.available || dependencies.workspace.available()),
+          ),
+          nodLlm: config.llmReady,
+          browserAudioToSystemSpeakers: false,
+          openNativeBrowser:
+            process.platform === 'darwin' || Boolean(dependencies.openNativeBrowser),
+        },
+        activeTurns: activeTurnsResult.rows.map((row) => ({
+          id: row.id,
+          status: row.status,
+          source: row.source,
+          channel: row.channel,
+          botId: row.bot_id,
+          error: row.error,
+          createdAt: iso(row.created_at),
+          finishedAt: row.finished_at ? iso(row.finished_at) : null,
+        })),
+        pendingApprovals,
+        bots: bots.map((bot): McpBotSummary => ({
+          id: bot.id,
+          name: bot.name,
+          job: bot.job,
+          status: bot.status,
+        })),
+      };
+    },
+
+    async sendInstruction(input: McpInstructionInput): Promise<McpInstructionResult> {
+      if (!dependencies.configuration().llmReady)
+        throw new Error('Configure a model provider in Nod before sending an instruction.');
+      const arrival = stopSignal();
+      const submitted = await submit(input.text, [], {
+        channel: 'mcp',
+        botId: input.botId,
+        replyToMessageId: input.replyToMessageId,
+        clientMessageId: randomUUID(),
+        stopSignal: arrival,
+      });
+      if (input.wait === false) {
+        return {
+          threadId: submitted.threadId,
+          turnId: submitted.turnId,
+          messageId: submitted.messageId,
+          status: 'queued',
+          completed: false,
+          replies: [],
+          pendingApprovals: [],
+          error: null,
+        };
+      }
+      const timeoutMs = input.timeoutMs ?? 60_000;
+      const result = await waitForTurn(submitted.threadId, submitted.turnId, timeoutMs);
+      return {
+        threadId: submitted.threadId,
+        turnId: submitted.turnId,
+        messageId: submitted.messageId,
+        status: result.turn?.status ?? 'unknown',
+        completed: result.completed,
+        replies: result.replies,
+        pendingApprovals: result.pendingApprovals,
+        error: result.turn?.error ?? null,
+      };
+    },
+
+    async getTurn(turnId: string): Promise<McpTurnDetailResult | null> {
+      const turn = await readTurnRow(turnId);
+      if (!turn) return null;
+      const thread = await activeThread(db, owner);
+      const [messages, pendingApprovals] = await Promise.all([
+        readTurnMessages(turnId),
+        readPendingApprovals(thread.id, turnId),
+      ]);
+      return { turn, messages, pendingApprovals };
+    },
+
+    async listAgents(): Promise<{ threadId: string; agents: McpAgentSummary[] }> {
+      const thread = await activeThread(db, owner);
+      const [mainLast, botRows] = await Promise.all([
+        db.query<{
+          id: string;
+          role: string;
+          text: string;
+          created_at: Date | string;
+        }>(
+          `SELECT id,role,text,created_at
+           FROM messages
+           WHERE owner_id=$1 AND thread_id=$2 AND bot_id IS NULL AND hidden_at IS NULL
+           ORDER BY created_at DESC,id DESC LIMIT 1`,
+          [owner, thread.id],
+        ),
+        db.query<{
+          id: string;
+          name: string;
+          job: string;
+          last_id: string | null;
+          last_role: string | null;
+          last_text: string | null;
+          last_at: Date | string | null;
+        }>(
+          `SELECT b.id,b.name,b.job,
+             last.id AS last_id,last.role AS last_role,last.text AS last_text,last.created_at AS last_at
+           FROM bots b
+           LEFT JOIN LATERAL (
+             SELECT m.id,m.role,m.text,m.created_at
+             FROM messages m
+             WHERE m.owner_id=b.owner_id AND m.thread_id=$2 AND m.bot_id=b.id AND m.hidden_at IS NULL
+             ORDER BY m.created_at DESC,m.id DESC LIMIT 1
+           ) last ON true
+           WHERE b.owner_id=$1 AND b.archived_at IS NULL
+           ORDER BY COALESCE(last.created_at,b.created_at) DESC,b.id`,
+          [owner, thread.id],
+        ),
+      ]);
+      const mainRow = mainLast.rows[0];
+      const agents: McpAgentSummary[] = [
+        {
+          agentId: defaultAgentId,
+          agentName: defaultAgentName,
+          isDefault: true,
+          job: '',
+          threadId: thread.id,
+          lastMessage: mainRow
+            ? {
+                id: mainRow.id,
+                role: mainRow.role,
+                text: mainRow.text,
+                createdAt: iso(mainRow.created_at),
+              }
+            : null,
+        },
+        ...botRows.rows.map((row) => ({
+          agentId: row.id,
+          agentName: row.name,
+          isDefault: false,
+          job: row.job ?? '',
+          threadId: agentThreadId(thread.id, row.id),
+          lastMessage:
+            row.last_id && row.last_role && row.last_at
+              ? {
+                  id: row.last_id,
+                  role: row.last_role,
+                  text: row.last_text ?? '',
+                  createdAt: iso(row.last_at),
+                }
+              : null,
+        })),
+      ];
+      return { threadId: thread.id, agents };
+    },
+
+    async getMessages(input: McpMessagesQuery): Promise<McpMessagesResult> {
+      const thread = await activeThread(db, owner);
+      const limit = Math.max(1, Math.min(100, input.limit ?? 20));
+      const rawFilter = (input.agentId ?? input.botId)?.trim();
+      const filterAll = rawFilter?.toLowerCase() === 'all';
+      const target = filterAll
+        ? undefined
+        : await resolveAgentTarget(input.agentId ?? defaultAgentId, input.botId);
+      const result = filterAll
+        ? await db.query<{
+            id: string;
+            role: string;
+            text: string;
+            turn_id: string | null;
+            bot_id: string | null;
+            bot_name: string | null;
+            created_at: Date | string;
+          }>(
+            `SELECT m.id,m.role,m.text,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
+             FROM messages m
+             LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id
+             WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
+               AND (m.bot_id IS NULL OR b.archived_at IS NULL)
+             ORDER BY m.created_at DESC,m.id DESC LIMIT $3`,
+            [owner, thread.id, limit],
+          )
+        : await db.query<{
+            id: string;
+            role: string;
+            text: string;
+            turn_id: string | null;
+            bot_id: string | null;
+            bot_name: string | null;
+            created_at: Date | string;
+          }>(
+            `SELECT m.id,m.role,m.text,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
+             FROM messages m
+             LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id
+             WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
+               AND m.bot_id IS NOT DISTINCT FROM $3::uuid
+             ORDER BY m.created_at DESC,m.id DESC LIMIT $4`,
+            [owner, thread.id, target?.botId ?? null, limit],
+          );
+      const resolvedThreadId = filterAll
+        ? thread.id
+        : agentThreadId(thread.id, target?.botId ?? null);
+      return {
+        threadId: resolvedThreadId,
+        messages: result.rows.reverse().map((row) => {
+          const rowAgentId = row.bot_id ?? defaultAgentId;
+          const statusInfo = getMessageStatus(row.id, row.role);
+          return {
+            id: row.id,
+            seq: assignMessageSeq(rowAgentId, row.id),
+            threadId: agentThreadId(thread.id, row.bot_id),
+            role: row.role,
+            text: row.text,
+            turnId: row.turn_id,
+            botId: row.bot_id,
+            agentId: rowAgentId,
+            agentName: row.bot_name ?? defaultAgentName,
+            ...(statusInfo ? { status: statusInfo.status, claimedBy: statusInfo.claimedBy } : {}),
+            createdAt: iso(row.created_at),
+          };
+        }),
+      };
+    },
+
+    async waitMessage(input: McpWaitMessageInput): Promise<McpWaitMessageResult> {
+      const effectiveTimeoutSec = Math.max(0.2, Math.min(55, input.timeoutSec ?? 25));
+      const ctx = requestContext.getStore();
+      const channel = ctx?.channel === 'instinct' ? 'instinct' : 'mcp';
+      const callerName = ctx?.callerName ?? '';
+      const targetAgentId = input.agentId ?? defaultAgentId;
+      const readSnapshot = async () => {
+        const [result, ctrl] = await Promise.all([
+          handlers.getMessages({ limit: 100, agentId: targetAgentId }),
+          readControllerState(),
+        ]);
+        return {
+          threadId: result.threadId,
+          users: result.messages.filter((item) => item.role === 'user'),
+          ctrl,
+          activeController: {
+            connected: ctrl.connected,
+            id: ctrl.activeId,
+            name: ctrl.activeName,
+          },
+        };
+      };
+      const initial = await readSnapshot();
+      const initialAccess = evaluateControllerAccess(channel, callerName, initial.ctrl);
+      const initialLastUser = initial.users[initial.users.length - 1];
+      if (!initialAccess.allowed) {
+        return {
+          timeout: true,
+          threadId: initial.threadId,
+          lastMessageId: input.after ?? initialLastUser?.id ?? null,
+          lastSeq: input.afterSeq ?? initialLastUser?.seq ?? null,
+          activeController: initial.activeController,
+        };
+      }
+      touchControllerHeartbeat(initial.ctrl, callerName || channel);
+      const startEpoch = controllerEpoch;
+      const startControllerId = initial.ctrl.activeId ?? 'default';
+      const startControllerName = initial.ctrl.activeName ?? 'default';
+      let baselineId = input.after;
+      const afterSeq = input.afterSeq;
+      if (afterSeq !== undefined || baselineId) {
+        const claimed = claimNextUnclaimedUserMessage(
+          initial.users,
+          { baselineId, afterSeq },
+          startControllerId,
+          startControllerName,
+          startEpoch,
+        );
+        if (claimed) {
+          return {
+            timeout: false,
+            threadId: claimed.threadId,
+            lastMessageId: claimed.id,
+            lastSeq: claimed.seq,
+            agentId: claimed.agentId,
+            agentName: claimed.agentName,
+            message: claimed,
+            activeController: initial.activeController,
+          };
+        }
+      } else {
+        baselineId = initialLastUser?.id;
+      }
+      const baselineSeq = afterSeq ?? initialLastUser?.seq ?? null;
+      const deadline = Date.now() + Math.round(effectiveTimeoutSec * 1000);
+      return await new Promise<McpWaitMessageResult>((resolveWait) => {
+        let settled = false;
+        let checking = false;
+        const finish = (payload: McpWaitMessageResult) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
+          clearInterval(pollTimer);
+          events.off('event', onEvent);
+          controllerEvents.off('change', onControllerChange);
+          resolveWait(payload);
+        };
+        const onControllerChange = (nextCtrl: ControllerState) => {
+          finish({
+            timeout: true,
+            threadId: initial.threadId,
+            lastMessageId: baselineId ?? null,
+            lastSeq: baselineSeq,
+            activeController: {
+              connected: nextCtrl.connected,
+              id: nextCtrl.activeId,
+              name: nextCtrl.activeName,
+            },
+          });
+        };
+        const check = async () => {
+          if (settled || checking) return;
+          checking = true;
+          try {
+            const latest = await readSnapshot();
+            const access = evaluateControllerAccess(channel, callerName, latest.ctrl);
+            if (controllerEpoch !== startEpoch || !access.allowed) {
+              finish({
+                timeout: true,
+                threadId: latest.threadId,
+                lastMessageId: baselineId ?? null,
+                lastSeq: baselineSeq,
+                activeController: latest.activeController,
+              });
+              return;
+            }
+            if (latest.users.length > 0) {
+              const candidate = claimNextUnclaimedUserMessage(
+                latest.users,
+                { baselineId, afterSeq },
+                startControllerId,
+                startControllerName,
+                startEpoch,
+              );
+              if (candidate) {
+                finish({
+                  timeout: false,
+                  threadId: candidate.threadId,
+                  lastMessageId: candidate.id,
+                  lastSeq: candidate.seq,
+                  agentId: candidate.agentId,
+                  agentName: candidate.agentName,
+                  message: candidate,
+                  activeController: latest.activeController,
+                });
+                return;
+              }
+            }
+            if (Date.now() >= deadline) {
+              finish({
+                timeout: true,
+                threadId: latest.threadId,
+                lastMessageId: baselineId ?? null,
+                lastSeq: baselineSeq,
+                activeController: latest.activeController,
+              });
+            }
+          } catch {
+            if (Date.now() >= deadline) {
+              finish({
+                timeout: true,
+                threadId: initial.threadId,
+                lastMessageId: baselineId ?? null,
+                lastSeq: baselineSeq,
+                activeController: initial.activeController,
+              });
+            }
+          } finally {
+            checking = false;
+          }
+        };
+        const onEvent = () => {
+          void check();
+        };
+        const timeoutTimer = setTimeout(() => void check(), Math.max(50, deadline - Date.now()));
+        const pollTimer = setInterval(() => void check(), 350);
+        events.on('event', onEvent);
+        controllerEvents.on('change', onControllerChange);
+      });
+    },
+
+    async postReply(input: McpPostReplyInput): Promise<McpPostReplyResult> {
+      const thread = await activeThread(db, owner);
+      const target = await resolveAgentTarget(input.agentId, input.botId);
+      const resolvedThreadId = agentThreadId(thread.id, target.botId);
+      const execute = async (): Promise<McpPostReplyResult> => {
+        if (input.replyToMessageId) {
+          const existing = await db.query<{ id: string }>(
+            `SELECT id
+             FROM messages
+             WHERE owner_id=$1 AND thread_id=$2 AND role='assistant' AND hidden_at IS NULL
+               AND reply_to_message_id=$3::uuid
+               AND bot_id IS NOT DISTINCT FROM $4::uuid
+             ORDER BY created_at ASC, id ASC
+             LIMIT 1`,
+            [owner, thread.id, input.replyToMessageId, target.botId],
+          );
+          const hit = existing.rows[0];
+          if (hit) {
+            const ctrl = await readControllerState();
+            const activeName = ctrl.connected ? ctrl.activeName : null;
+            const ctx = requestContext.getStore();
+            if (ctx && ctx.channel === 'instinct') {
+              ctx.replyDeduplicated = {
+                agentId: target.agentId,
+                replyToMessageId: input.replyToMessageId,
+                messageId: hit.id,
+                activeController: activeName,
+              };
+            } else {
+              recordRequestLog({
+                method: ctx?.method ?? 'POST',
+                route: ctx?.route ?? '/api/mcp:nod_post_reply',
+                tool: 'nod_post_reply',
+                statusCode: 200,
+                ok: true,
+                result: 'deduplicated',
+                durationMs: 0,
+                event: 'reply_deduplicated',
+                agentId: target.agentId,
+                replyToMessageId: input.replyToMessageId,
+                activeController: activeName,
+                ...(ctx?.callerName ? { caller: ctx.callerName } : {}),
+                summary: JSON.stringify({
+                  ok: true,
+                  deduplicated: true,
+                  messageId: hit.id,
+                  agentId: target.agentId,
+                  replyToMessageId: input.replyToMessageId,
+                  activeController: activeName,
+                }),
+              });
+            }
+            return {
+              ok: true,
+              deduplicated: true,
+              threadId: resolvedThreadId,
+              messageId: hit.id,
+              agentId: target.agentId,
+              agentName: target.agentName,
+            };
+          }
+        }
+        const messageId = randomUUID();
+        await db.query(
+          "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,attachments,reply_to_message_id,bot_id,created_at) VALUES($1,$2,$3,NULL,'assistant',$4,'[]'::jsonb,$5,$6,clock_timestamp())",
+          [messageId, owner, thread.id, input.text, input.replyToMessageId ?? null, target.botId],
+        );
+        assignMessageSeq(target.agentId, messageId);
+        if (input.replyToMessageId) {
+          const ctrl = await readControllerState();
+          if (!messageClaims.has(input.replyToMessageId)) {
+            recordMessageClaim(
+              input.replyToMessageId,
+              ctrl.activeId ?? 'default',
+              ctrl.activeName ?? 'default',
+              controllerEpoch,
+            );
+          }
+          setMessageStatus(input.replyToMessageId, 'answered', {
+            claimedBy: ctrl.activeName ?? undefined,
+          });
+        }
+        refresh();
+        return {
+          ok: true,
+          threadId: resolvedThreadId,
+          messageId,
+          agentId: target.agentId,
+          agentName: target.agentName,
+        };
+      };
+      if (input.replyToMessageId) {
+        return withReplyLock(`${thread.id}:${target.agentId}:${input.replyToMessageId}`, execute);
+      }
+      return execute();
+    },
+
+    async listPendingApprovals(): Promise<McpPendingApproval[]> {
+      const thread = await activeThread(db, owner);
+      const dbApprovals = await readPendingApprovals(thread.id);
+      const controlPending: McpPendingApproval[] = [...controlApprovals.values()]
+        .filter((item) => item.status === 'pending')
+        .map((item) => ({
+          id: item.id,
+          turnId: 'control-approval',
+          confirmationMessageId: item.confirmationMessageId,
+          action: item.action,
+          title: item.title,
+          question: item.detail,
+          args: item.args,
+          createdAt: item.createdAt,
+        }));
+      return [...dbApprovals, ...controlPending];
+    },
+
+    async respondApproval(input: McpApprovalDecisionInput): Promise<McpApprovalDecisionResult> {
+      if (controlApprovals.has(input.approvalId)) {
+        const res = await resolveControlApproval(input.approvalId, input.approved, input.comment);
+        return {
+          approvalId: res.approvalId,
+          approved: res.approved,
+          threadId: res.threadId,
+          turnId: res.turnId,
+        };
+      }
+      const found = await db.query<{
+        id: string;
+        thread_id: string;
+        confirmation_message_id: string | null;
+        bot_id: string | null;
+        status: string;
+      }>(
+        `SELECT a.id,a.thread_id,a.confirmation_message_id,u.bot_id,a.status
+         FROM approvals a
+         JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id
+         WHERE a.id=$1 AND a.owner_id=$2`,
+        [input.approvalId, owner],
+      );
+      const row = found.rows[0];
+      if (!row) throw new McpApiError('not_found', 'Approval request not found.');
+      if (row.status !== 'pending' || !row.confirmation_message_id)
+        throw new McpApiError('invalid_request', 'This approval request is no longer pending.');
+      const text = input.comment?.trim() || (input.approved ? 'Approve' : 'Cancel');
+      const submitted = await submit(text, [], {
+        channel: 'mcp',
+        threadId: row.thread_id,
+        botId: row.bot_id ?? undefined,
+        replyToMessageId: row.confirmation_message_id,
+        approvalAnswer: { approvalId: row.id, approved: input.approved },
+        stopSignal: stopSignal(),
+      });
+      return {
+        approvalId: row.id,
+        approved: input.approved,
+        threadId: submitted.threadId,
+        turnId: submitted.turnId,
+        messageId: submitted.messageId,
+      };
+    },
+
+    async stopExecution(input: McpStopInput): Promise<{ ok: boolean }> {
+      const scope = input.all ? { all: true as const } : input.botId ? { botId: input.botId } : {};
+      if (dependencies.stopExecution) {
+        await dependencies.stopExecution(scope);
+      } else {
+        await stopThread(undefined, scope);
+      }
+      return { ok: true };
+    },
+
+    async listTasks(): Promise<McpTaskSummary[]> {
+      if (!dependencies.listTasks) return [];
+      const thread = await activeThread(db, owner);
+      const tasks = await dependencies.listTasks(thread.id);
+      return tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        now: task.now,
+        result: task.result,
+        question: task.question,
+        updatedAt: task.updatedAt,
+      }));
+    },
+
+    async computerAction(input: McpComputerInput): Promise<McpComputerResult> {
+      if (input.op === 'open_native_browser') {
+        const opened = await handlers.openNativeBrowser({ url: input.url ?? '' });
+        return { data: opened };
+      }
+      if (!dependencies.desktop)
+        throw new Error('Computer use is only available when Nod runs as the desktop app.');
+      if (input.op !== 'permissions') {
+        const pref = await db
+          .query<{ computer_use: boolean }>(
+            'SELECT computer_use FROM preferences WHERE owner_id=$1',
+            [owner],
+          )
+          .catch(() => ({ rows: [] }));
+        if (!pref.rows[0]?.computer_use)
+          throw new Error(
+            'Enable "Let Nod use apps on this Mac" in Settings > Computer use first.',
+          );
+      }
+      if (input.op === 'key' && input.keys && systemShortcut(input.keys))
+        throw new Error('System shortcuts are blocked for safety.');
+      if (input.op === 'activate') {
+        if (!input.app && !input.bundle)
+          throw new Error('Provide app name or bundle id for op=activate.');
+        if (process.platform === 'darwin') {
+          if (input.bundle) {
+            await execFileAsync('/usr/bin/open', ['-b', input.bundle], { timeout: 10_000 });
+          } else {
+            await execFileAsync('/usr/bin/open', ['-a', input.app!], { timeout: 10_000 });
+          }
+          return { data: { op: 'activate', app: input.app ?? input.bundle } };
+        }
+      }
+      if (input.op === 'open' && input.app && !input.bundle && process.platform === 'darwin') {
+        await execFileAsync('/usr/bin/open', ['-a', input.app], { timeout: 10_000 });
+        return { data: { op: 'open', app: input.app } };
+      }
+      if (input.op === 'click') {
+        if (input.ref) {
+          const result = await dependencies.desktop.request(
+            {
+              op: 'press',
+              ref: input.ref,
+              ...(input.app !== undefined ? { app: input.app } : {}),
+              ...(input.bundle !== undefined ? { bundle: input.bundle } : {}),
+              ...(input.pid !== undefined ? { pid: input.pid } : {}),
+              ...(input.window !== undefined ? { window: input.window } : {}),
+              ...(input.role !== undefined ? { role: input.role } : {}),
+            },
+            AbortSignal.timeout(45_000),
+          );
+          return { data: { op: 'click', ref: input.ref, ...result } };
+        }
+        if (input.x === undefined || input.y === undefined)
+          throw new Error('Provide ref (e.g. @e12) or numeric x and y coordinates for op=click.');
+        await runMacClick({
+          x: input.x,
+          y: input.y,
+          clicks: input.clicks ?? 1,
+          button: input.button ?? 'left',
+          app: input.app,
+        });
+        return {
+          data: {
+            op: 'click',
+            x: input.x,
+            y: input.y,
+            clicks: input.clicks ?? 1,
+            button: input.button ?? 'left',
+          },
+        };
+      }
+      if (input.op === 'move') {
+        const points = parsePointerWaypoints({ x: input.x, y: input.y, path: input.path });
+        if (!points.length)
+          throw new Error('Provide numeric x and y coordinates or path="x1,y1:x2,y2" for op=move.');
+        const moved = await runMacMove({
+          points,
+          durationMs: input.durationMs,
+          steps: input.steps,
+          app: input.app,
+        });
+        return { data: { op: 'move', ...moved } };
+      }
+      if (input.op === 'hover') {
+        if (input.ref) {
+          const result = await dependencies.desktop.request(
+            {
+              op: 'hover',
+              ref: input.ref,
+              ...(input.app !== undefined ? { app: input.app } : {}),
+              ...(input.bundle !== undefined ? { bundle: input.bundle } : {}),
+              ...(input.pid !== undefined ? { pid: input.pid } : {}),
+              ...(input.window !== undefined ? { window: input.window } : {}),
+              ...(input.role !== undefined ? { role: input.role } : {}),
+            },
+            AbortSignal.timeout(45_000),
+          );
+          return { data: { op: 'hover', ref: input.ref, ...result } };
+        }
+        const points = parsePointerWaypoints({ x: input.x, y: input.y, path: input.path });
+        if (!points.length)
+          throw new Error('Provide ref (e.g. @e12) or numeric x and y coordinates for op=hover.');
+        const moved = await runMacMove({
+          points,
+          durationMs: input.durationMs,
+          steps: input.steps,
+          app: input.app,
+        });
+        return { data: { op: 'hover', ...moved } };
+      }
+      if (input.op === 'scroll') {
+        const direction = input.direction ?? 'down';
+        const amount = input.amount ?? 5;
+        await runMacScroll({
+          direction,
+          amount,
+          x: input.x,
+          y: input.y,
+          app: input.app,
+        });
+        return { data: { op: 'scroll', direction, amount } };
+      }
+      if (input.op === 'type' && !input.ref) {
+        if (!input.text) throw new Error('Provide text to type.');
+        await runMacType({ text: input.text, app: input.app });
+        return { data: { op: 'type', typed: input.text.length } };
+      }
+      if (input.op === 'key' && !input.bundle && !input.pid && !input.window) {
+        if (!input.keys) throw new Error('Provide keys such as cmd+s or enter.');
+        await runMacKey({ keys: input.keys, app: input.app });
+        return { data: { op: 'key', keys: input.keys } };
+      }
+      const payload: { op: string } & Record<string, unknown> = {
+        op: input.op,
+        ...(input.app !== undefined ? { app: input.app } : {}),
+        ...(input.bundle !== undefined ? { bundle: input.bundle } : {}),
+        ...(input.pid !== undefined ? { pid: input.pid } : {}),
+        ...(input.window !== undefined ? { window: input.window } : {}),
+        ...(input.ref !== undefined ? { ref: input.ref } : {}),
+        ...(input.role !== undefined ? { role: input.role } : {}),
+        ...(input.text !== undefined ? { text: input.text } : {}),
+        ...(input.option !== undefined ? { option: input.option } : {}),
+        ...(input.keys !== undefined ? { keys: input.keys } : {}),
+        ...(input.menu !== undefined ? { menu: input.menu } : {}),
+        ...(input.op === 'screenshot' || input.op === 'key' ? { noSecureFocus: true } : {}),
+      };
+      const result = await dependencies.desktop.request(payload, AbortSignal.timeout(45_000));
+      if (input.op === 'screenshot' && typeof result.image === 'string') {
+        const { image, ...rest } = result;
+        return { data: rest, imageBase64: image };
+      }
+      return { data: result };
+    },
+
+    async browserAction(input: McpBrowserInput): Promise<McpBrowserResult> {
+      if (input.action === 'open_native_browser') {
+        const opened = await handlers.openNativeBrowser({ url: input.url ?? '' });
+        return { text: `Opened ${opened.url} in native Mac browser.`, url: opened.url };
+      }
+      if (!dependencies.computer)
+        throw new Error('Nod browser container is not available right now.');
+      const thread = await activeThread(db, owner);
+      if (input.action === 'screenshot') {
+        const png = await dependencies.computer.screenshot(thread.id, AbortSignal.timeout(30_000));
+        if (!png)
+          throw new Error(
+            'No browser screen is open yet. Call nod_browser with action="open" first.',
+          );
+        return { imageBase64: png.toString('base64') };
+      }
+      const resolvedSelector = input.selector?.trim() || input.ref?.trim() || undefined;
+      const resolvedText = input.text ?? input.value;
+      const hasCoords = input.x !== undefined && input.y !== undefined;
+      if (input.action === 'click' && !resolvedSelector && !hasCoords) {
+        throw new Error(
+          'Provide ref (e.g. e321), selector, or normalized coordinates x and y (0..1) for click.',
+        );
+      }
+      if (
+        ['fill', 'type', 'select', 'check', 'uncheck', 'hover'].includes(input.action) &&
+        !resolvedSelector
+      ) {
+        throw new Error(`Provide ref (e.g. e321) or selector for action="${input.action}".`);
+      }
+      if (
+        input.action === 'wait' &&
+        resolvedText === undefined &&
+        input.url === undefined &&
+        input.load === undefined &&
+        input.waitMs !== undefined
+      ) {
+        const ms = Math.min(Math.max(1, input.waitMs), 15_000);
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        const observation = await dependencies.computer.act(
+          thread.id,
+          { action: 'snapshot', ...(input.offset !== undefined ? { offset: input.offset } : {}) },
+          AbortSignal.timeout(60_000),
+        );
+        return { text: observation.text, url: observation.url };
+      }
+      const observation = await dependencies.computer.act(
+        thread.id,
+        {
+          action: input.action,
+          ...(input.url !== undefined ? { url: input.url } : {}),
+          ...(resolvedSelector !== undefined ? { selector: resolvedSelector } : {}),
+          ...(resolvedText !== undefined ? { text: resolvedText } : {}),
+          ...(input.key !== undefined ? { key: input.key } : {}),
+          ...(input.script !== undefined ? { script: input.script } : {}),
+          ...(input.tabId !== undefined ? { tabId: input.tabId } : {}),
+          ...(input.direction !== undefined ? { direction: input.direction } : {}),
+          ...(input.amount !== undefined ? { amount: input.amount } : {}),
+          ...(input.waitMs !== undefined ? { waitMs: input.waitMs } : {}),
+          ...(hasCoords ? { x: input.x, y: input.y } : {}),
+          ...(input.offset !== undefined ? { offset: input.offset } : {}),
+          ...(input.load !== undefined ? { load: input.load } : {}),
+        },
+        AbortSignal.timeout(60_000),
+      );
+      return { text: observation.text, url: observation.url };
+    },
+
+    async openNativeBrowser(input: {
+      url: string;
+    }): Promise<{ ok: true; url: string; opened: boolean }> {
+      const validUrl = validateNativeBrowserUrl(input.url);
+      await openNativeBrowserImpl(validUrl);
+      return { ok: true, url: validUrl, opened: true };
+    },
+
+    async heartbeat(): Promise<{
+      ok: true;
+      at: string;
+      activeController: { connected: boolean; id: string | null; name: string | null };
+    }> {
+      const ctrl = await readControllerState();
+      const ctx = requestContext.getStore();
+      const channel = ctx?.channel === 'instinct' ? 'instinct' : 'mcp';
+      const access = evaluateControllerAccess(channel, ctx?.callerName ?? '', ctrl);
+      if (!access.allowed) {
+        throw new McpApiError(
+          'controller_not_active',
+          access.reason ?? 'Controller is not active in Nod HUD.',
+          {
+            activeController: {
+              connected: access.connected,
+              id: access.activeId,
+              name: access.activeName,
+            },
+          },
+        );
+      }
+      const at = touchControllerHeartbeat(ctrl, ctx?.callerName || channel);
+      return {
+        ok: true,
+        at,
+        activeController: {
+          connected: ctrl.connected,
+          id: ctrl.activeId,
+          name: ctrl.activeName,
+        },
+      };
+    },
+
+    async workspaceExec(input: McpWorkspaceExecInput): Promise<McpWorkspaceExecResult> {
+      if (!dependencies.workspace)
+        throw new Error('Nod workspace container is not available right now.');
+      if (dependencies.workspace.available && !dependencies.workspace.available())
+        throw new Error('Nod workspace container is still starting. Retry in a few seconds.');
+      const thread = await activeThread(db, owner);
+      const timeoutMs = input.timeoutMs ?? 30_000;
+      const controller = new AbortController();
+      const session = dependencies.workspace.open({
+        threadId: thread.id,
+        workspacePath: join(dependencies.dataRoot ?? defaultDataRoot, 'workspaces', thread.id),
+        signal: controller.signal,
+      });
+      const maxBytes = 128 * 1024;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let truncated = false;
+      const { exitCode } = await session.exec(input.command, {
+        signal: controller.signal,
+        timeoutMs,
+        onData: (chunk) => {
+          if (total >= maxBytes) {
+            truncated = true;
+            return;
+          }
+          const slice =
+            total + chunk.length > maxBytes ? chunk.subarray(0, maxBytes - total) : chunk;
+          chunks.push(slice);
+          total += slice.length;
+          if (slice.length < chunk.length) truncated = true;
+        },
+      });
+      return {
+        exitCode,
+        output: Buffer.concat(chunks).toString('utf8'),
+        ...(truncated ? { truncated: true } : {}),
+      };
+    },
+
+    async localFile(input: McpLocalFileInput): Promise<McpLocalFileResult> {
+      const homeDir = dependencies.localFilesHome ?? homedir();
+      if (input.op === 'delete') {
+        const target = await resolveSafeLocalPath(homeDir, input.path, deleteAllowedLocalRoots);
+        if (target.segments.length < 2)
+          throw new McpApiError(
+            'invalid_request',
+            'Cannot delete a top-level user folder; specify a file or subfolder inside Desktop, Documents, Downloads, or Pictures.',
+          );
+        await lstat(target.absolute).catch(() => {
+          throw new McpApiError('not_found', `Path not found: ${target.normalized}`);
+        });
+        if (requireControlApprovals) {
+          const approval = await createControlApproval({
+            action: 'file_delete',
+            title: `Eliminar ${target.normalized}`,
+            detail: `Se solicitó eliminar ${target.normalized} del equipo.`,
+            args: { path: target.normalized },
+            execute: async () => {
+              await rm(target.absolute, { recursive: true, force: false });
+              return { op: 'delete', path: target.normalized };
+            },
+          });
+          throw new McpApiError(
+            'approval_required',
+            `Approval required to delete ${target.normalized}.`,
+            {
+              approvalId: approval.id,
+              approval: {
+                id: approval.id,
+                action: approval.action,
+                title: approval.title,
+                detail: approval.detail,
+                args: approval.args,
+                status: approval.status,
+                createdAt: approval.createdAt,
+              },
+            },
+          );
+        }
+        await rm(target.absolute, { recursive: true, force: false });
+        return { op: 'delete', path: target.normalized };
+      }
+      const target = await resolveSafeLocalPath(homeDir, input.path);
+      if (input.op === 'mkdir') {
+        await mkdir(target.absolute, { recursive: true });
+        return { op: 'mkdir', path: target.normalized };
+      }
+      if (input.op === 'list') {
+        const items = await readdir(target.absolute, { withFileTypes: true }).catch(() => {
+          throw new McpApiError('not_found', `Directory not found: ${target.normalized}`);
+        });
+        const entries = await Promise.all(
+          items
+            .filter((item) => !item.name.startsWith('.'))
+            .slice(0, 200)
+            .map(async (item) => {
+              const info = item.isFile()
+                ? await stat(join(target.absolute, item.name)).catch(() => undefined)
+                : undefined;
+              return {
+                name: item.name,
+                kind: (item.isDirectory() ? 'dir' : 'file') as 'file' | 'dir',
+                ...(info ? { size: info.size } : {}),
+              };
+            }),
+        );
+        return { op: 'list', path: target.normalized, entries };
+      }
+      if (input.op === 'read') {
+        const info = await stat(target.absolute).catch(() => {
+          throw new McpApiError('not_found', `File not found: ${target.normalized}`);
+        });
+        if (info.size > 5 * 1024 * 1024)
+          throw new McpApiError('file_too_large', 'File is larger than the 5 MB read limit.');
+        const data = await readFile(target.absolute);
+        if (input.encoding === 'base64') {
+          return {
+            op: 'read',
+            path: target.normalized,
+            bytes: data.length,
+            b64: data.toString('base64'),
+          };
+        }
+        return {
+          op: 'read',
+          path: target.normalized,
+          bytes: data.length,
+          text: data.toString('utf8'),
+        };
+      }
+      const bytes =
+        input.b64 !== undefined
+          ? decodeBase64Payload(input.b64)
+          : input.text !== undefined
+            ? Buffer.from(input.text, 'utf8')
+            : undefined;
+      if (!bytes) throw new McpApiError('invalid_request', 'Provide text or b64 content to write.');
+      if (bytes.length > 5 * 1024 * 1024)
+        throw new McpApiError('file_too_large', 'File write payload exceeds 5 MB limit.');
+      if (requireControlApprovals && !input.append) {
+        const alreadyExists = await stat(target.absolute)
+          .then(() => true)
+          .catch(() => false);
+        if (alreadyExists) {
+          const approval = await createControlApproval({
+            action: 'file_overwrite',
+            title: `Sobrescribir ${target.normalized}`,
+            detail: `Se solicitó sobrescribir el archivo existente ${target.normalized} (${bytes.length} bytes).`,
+            args: { path: target.normalized, bytes: bytes.length },
+            execute: async () => {
+              await mkdir(dirname(target.absolute), { recursive: true });
+              await writeFile(target.absolute, bytes);
+              const infoAfter = await stat(target.absolute);
+              return {
+                op: 'write',
+                path: target.normalized,
+                bytes: infoAfter.size,
+                appended: false,
+              };
+            },
+          });
+          throw new McpApiError(
+            'approval_required',
+            `Approval required to overwrite existing file ${target.normalized}.`,
+            {
+              approvalId: approval.id,
+              approval: {
+                id: approval.id,
+                action: approval.action,
+                title: approval.title,
+                detail: approval.detail,
+                args: approval.args,
+                status: approval.status,
+                createdAt: approval.createdAt,
+              },
+            },
+          );
+        }
+      }
+      await mkdir(dirname(target.absolute), { recursive: true });
+      if (input.append) {
+        await appendFile(target.absolute, bytes);
+      } else {
+        await writeFile(target.absolute, bytes);
+      }
+      const finalInfo = await stat(target.absolute);
+      return {
+        op: 'write',
+        path: target.normalized,
+        bytes: finalInfo.size,
+        appended: Boolean(input.append),
+      };
+    },
+  };
+
+  const adapter = dependencies.createAdapter(handlers);
+  const rootDir = dependencies.dataRoot ?? defaultDataRoot;
+  const localOrigin = (dependencies.publicOrigin ?? defaultPublicOrigin).replace(/\/+$/, '');
+  const publicUrlFile = join(rootDir, 'mcp-public-url.json');
+  const tunnelStateFile = join(rootDir, 'mcp-tunnel.json');
+  const tunnelTokenFile = join(rootDir, 'mcp-tunnel-token');
+  const tunnelReloadFile = join(rootDir, 'mcp-tunnel-reload');
+  const tokenFile = process.env.NOD_MCP_TOKEN_FILE?.trim() || join(rootDir, 'mcp-token');
+  const capturesDir = join(rootDir, 'mcp-captures');
+  const relayFile = join(rootDir, 'mcp-relay.json');
+  const relayStatusFile = join(rootDir, 'mcp-relay-status.json');
+  const controllerFile = join(rootDir, 'mcp-controller.json');
+  const sendRelay = dependencies.sendRelay ?? sendDefaultRelay;
+
+  type ControllerHistoryEntry = {
+    at: string;
+    event: 'connected' | 'switched' | 'disconnected' | 'heartbeat_timeout' | 'identified';
+    fromId: string | null;
+    fromName: string | null;
+    toId: string | null;
+    toName: string | null;
+    origin: string;
+  };
+  type ControllerProfile = {
+    id: string;
+    name: string;
+    channel: McpRelayChannel;
+    recipient: string;
+    verifiedAt?: string;
+  };
+  type ControllerState = {
+    connected: boolean;
+    activeId: string | null;
+    activeName: string | null;
+    source: 'external_mcp' | 'nod_llm' | 'none';
+    updatedAt: string;
+    lastSeenAt?: string;
+    profiles: ControllerProfile[];
+    history: ControllerHistoryEntry[];
+  };
+  const uploadsDir = join(rootDir, 'mcp-uploads');
+
+  function inferControllerName(recipient: string): string {
+    const clean = recipient.trim();
+    if (!clean) return 'Agente MCP';
+    const at = clean.indexOf('@');
+    if (at > 0) {
+      const domain = clean.slice(at + 1).toLowerCase();
+      if (domain.includes('instinct')) return 'Instinct';
+      const parts = domain.split('.').filter((part) => part && part !== 'mail' && part !== 'com');
+      const host = parts[0] || clean.slice(0, at);
+      return host.charAt(0).toUpperCase() + host.slice(1);
+    }
+    return 'Agente MCP';
+  }
+
+  function controllerSlug(name: string): string {
+    const base = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    return base || `agent-${Date.now().toString(36)}`;
+  }
+
+  function controllerTransitionKey(state: {
+    connected: boolean;
+    activeId: string | null;
+    activeName: string | null;
+  }) {
+    return `${state.connected ? '1' : '0'}:${state.activeId ?? ''}:${state.activeName ?? ''}`;
+  }
+
+  function applyControllerTransition(state: ControllerState, origin = 'disk') {
+    const nextKey = controllerTransitionKey(state);
+    if (lastControllerKey === null) {
+      lastControllerKey = nextKey;
+      lastControllerIdentity = {
+        id: state.activeId,
+        name: state.activeName,
+        connected: state.connected,
+      };
+      if (state.connected) {
+        const parsedLast = Date.parse(state.lastSeenAt ?? state.updatedAt);
+        lastHeartbeatAtMs = Number.isFinite(parsedLast) ? parsedLast : nowFn();
+      }
+      return;
+    }
+    if (nextKey !== lastControllerKey) {
+      const prev = lastControllerIdentity;
+      lastControllerKey = nextKey;
+      lastControllerIdentity = {
+        id: state.activeId,
+        name: state.activeName,
+        connected: state.connected,
+      };
+      controllerEpoch += 1;
+      messageClaims.clear();
+      if (state.connected) {
+        const parsedLast = Date.parse(state.lastSeenAt ?? state.updatedAt);
+        lastHeartbeatAtMs = Number.isFinite(parsedLast) ? parsedLast : nowFn();
+      } else {
+        lastHeartbeatAtMs = 0;
+      }
+      const eventKind: ControllerHistoryEntry['event'] = !state.connected
+        ? origin === 'heartbeat_watchdog'
+          ? 'heartbeat_timeout'
+          : 'disconnected'
+        : prev.connected && prev.id && prev.id !== state.activeId
+          ? 'switched'
+          : origin === 'identify'
+            ? 'identified'
+            : 'connected';
+      const lastEntry = state.history[state.history.length - 1];
+      const alreadyRecorded =
+        lastEntry &&
+        lastEntry.event === eventKind &&
+        lastEntry.toId === state.activeId &&
+        lastEntry.fromId === prev.id &&
+        Math.abs(Date.parse(lastEntry.at) - nowFn()) < 1000;
+      if (!alreadyRecorded) {
+        state.history = [
+          ...state.history.slice(-49),
+          {
+            at: new Date(nowFn()).toISOString(),
+            event: eventKind,
+            fromId: prev.id,
+            fromName: prev.name,
+            toId: state.connected ? state.activeId : null,
+            toName: state.connected ? state.activeName : null,
+            origin,
+          },
+        ];
+      }
+      controllerEvents.emit('change', state);
+    }
+  }
+
+  function touchControllerHeartbeat(state: ControllerState, _origin: string): string {
+    const ts = nowFn();
+    const at = new Date(ts).toISOString();
+    if (state.connected) {
+      lastHeartbeatAtMs = Math.max(lastHeartbeatAtMs, ts);
+    }
+    return at;
+  }
+
+  async function syncControllerStateFromDisk(retryOnParseError = true): Promise<void> {
+    if (serverClosed) return;
+    try {
+      const raw = await readFile(controllerFile, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object') return;
+      const state = await readControllerState();
+      applyControllerTransition(state, 'hud_or_disk');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        const state = await readControllerState();
+        applyControllerTransition(state, 'disk');
+        return;
+      }
+      if (retryOnParseError && !serverClosed) {
+        if (controllerRetryTimer) clearTimeout(controllerRetryTimer);
+        controllerRetryTimer = setTimeout(() => {
+          controllerRetryTimer = undefined;
+          void syncControllerStateFromDisk(false);
+        }, 25);
+      }
+    }
+  }
+
+  function ensureControllerWatcher() {
+    if (serverClosed || controllerWatcher) return;
+    try {
+      controllerWatcher = watchDir(rootDir, (_eventType, filename) => {
+        if (!filename || filename === 'mcp-controller.json') {
+          void syncControllerStateFromDisk();
+        }
+      });
+      controllerWatcher.on('error', () => {
+        controllerWatcher?.close();
+        controllerWatcher = undefined;
+      });
+    } catch {}
+  }
+
+  ensureControllerWatcher();
+
+  function controllerPresence(state: ControllerState): {
+    alive: boolean;
+    presence: 'online' | 'stale' | 'offline';
+  } {
+    if (!state.connected || !state.activeId || state.source === 'none') {
+      return { alive: false, presence: 'offline' };
+    }
+    if (state.source !== 'external_mcp' || state.activeId === 'mcp-agent') {
+      return { alive: true, presence: 'online' };
+    }
+    const parsedFileActivity = Date.parse(state.lastSeenAt ?? state.updatedAt);
+    const fileActivityMs = Number.isFinite(parsedFileActivity) ? parsedFileActivity : 0;
+    const latestActivityMs = Math.max(fileActivityMs, lastHeartbeatAtMs);
+    if (latestActivityMs <= 0) {
+      return { alive: true, presence: 'online' };
+    }
+    const fresh = nowFn() - latestActivityMs < heartbeatTimeoutMs;
+    return { alive: fresh, presence: fresh ? 'online' : 'stale' };
+  }
+
+  let enforcingHeartbeat = false;
+
+  async function enforceHeartbeatTimeout(state: ControllerState): Promise<ControllerState> {
+    if (
+      !heartbeatAutoDisconnect ||
+      enforcingHeartbeat ||
+      !state.connected ||
+      state.source !== 'external_mcp' ||
+      !state.activeId ||
+      state.activeId === 'mcp-agent'
+    ) {
+      return state;
+    }
+    const parsedFileActivity = Date.parse(state.lastSeenAt ?? state.updatedAt);
+    const fileActivityMs = Number.isFinite(parsedFileActivity) ? parsedFileActivity : 0;
+    const latestActivityMs = Math.max(fileActivityMs, lastHeartbeatAtMs);
+    if (latestActivityMs <= 0) {
+      lastHeartbeatAtMs = nowFn();
+      return state;
+    }
+    if (nowFn() - latestActivityMs < heartbeatTimeoutMs) {
+      return state;
+    }
+    enforcingHeartbeat = true;
+    try {
+      const nowIso = new Date(nowFn()).toISOString();
+      const history: ControllerHistoryEntry[] = [
+        ...state.history.slice(-49),
+        {
+          at: nowIso,
+          event: 'heartbeat_timeout',
+          fromId: state.activeId,
+          fromName: state.activeName,
+          toId: null,
+          toName: null,
+          origin: 'heartbeat_watchdog',
+        },
+      ];
+      const timedOut: ControllerState = {
+        ...state,
+        connected: false,
+        activeId: null,
+        activeName: null,
+        source: 'none',
+        updatedAt: nowIso,
+        history,
+      };
+      await writeControllerState(timedOut, 'heartbeat_watchdog');
+      return timedOut;
+    } finally {
+      enforcingHeartbeat = false;
+    }
+  }
+
+  heartbeatWatchdog = setInterval(
+    () => {
+      if (serverClosed) return;
+      void readControllerState().catch(() => {});
+    },
+    Math.min(5_000, Math.max(50, Math.floor(heartbeatTimeoutMs / 3))),
+  );
+  heartbeatWatchdog.unref?.();
+
+  async function readControllerState(skipHeartbeatCheck = false): Promise<ControllerState> {
+    let state: ControllerState;
+    try {
+      const raw = await readFile(controllerFile, 'utf8');
+      const parsed = JSON.parse(raw) as Omit<Partial<ControllerState>, 'profiles' | 'history'> & {
+        profiles?: Array<Partial<ControllerProfile>>;
+        history?: Array<Partial<ControllerHistoryEntry>>;
+      };
+      const profiles: ControllerProfile[] = Array.isArray(parsed.profiles)
+        ? parsed.profiles
+            .filter((item): item is Partial<ControllerProfile> & { id: string; name: string } =>
+              Boolean(item && typeof item.id === 'string' && typeof item.name === 'string'),
+            )
+            .map((item) => {
+              const recipient = typeof item.recipient === 'string' ? item.recipient.trim() : '';
+              return {
+                id: item.id,
+                name: item.name.trim(),
+                channel: inferRelayChannel(item.channel, recipient),
+                recipient,
+                ...(typeof item.verifiedAt === 'string' ? { verifiedAt: item.verifiedAt } : {}),
+              };
+            })
+        : [];
+      const history: ControllerHistoryEntry[] = Array.isArray(parsed.history)
+        ? parsed.history
+            .filter((item): item is ControllerHistoryEntry =>
+              Boolean(item && typeof item.at === 'string' && typeof item.event === 'string'),
+            )
+            .slice(-50)
+        : [];
+      const source =
+        parsed.source === 'nod_llm' || parsed.source === 'none' ? parsed.source : 'external_mcp';
+      state = {
+        connected: parsed.connected === true,
+        activeId: typeof parsed.activeId === 'string' ? parsed.activeId : null,
+        activeName: typeof parsed.activeName === 'string' ? parsed.activeName : null,
+        source,
+        updatedAt:
+          typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(nowFn()).toISOString(),
+        ...(typeof parsed.lastSeenAt === 'string' ? { lastSeenAt: parsed.lastSeenAt } : {}),
+        profiles,
+        history,
+      };
+    } catch {
+      const relay = await readRelaySettings();
+      const config = dependencies.configuration();
+      const now = new Date(nowFn()).toISOString();
+      if (relay.recipient) {
+        const name = inferControllerName(relay.recipient);
+        const id = controllerSlug(name);
+        state = {
+          connected: true,
+          activeId: id,
+          activeName: name,
+          source: 'external_mcp',
+          updatedAt: now,
+          profiles: [{ id, name, channel: relay.channel, recipient: relay.recipient }],
+          history: [],
+        };
+      } else if (config.llmReady) {
+        state = {
+          connected: true,
+          activeId: 'nod-llm',
+          activeName: config.model,
+          source: 'nod_llm',
+          updatedAt: now,
+          profiles: [],
+          history: [],
+        };
+      } else {
+        state = {
+          connected: true,
+          activeId: 'mcp-agent',
+          activeName: 'Agente MCP',
+          source: 'external_mcp',
+          updatedAt: now,
+          profiles: [],
+          history: [],
+        };
+      }
+    }
+    applyControllerTransition(state, 'disk');
+    if (!skipHeartbeatCheck) {
+      return enforceHeartbeatTimeout(state);
+    }
+    return state;
+  }
+
+  async function writeControllerState(state: ControllerState, origin = 'server'): Promise<void> {
+    applyControllerTransition(state, origin);
+    await mkdir(rootDir, { recursive: true, mode: 0o700 });
+    ensureControllerWatcher();
+    await writeFile(controllerFile, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  function evaluateControllerAccess(
+    channel: 'instinct' | 'mcp',
+    headerAgent: string,
+    ctrl: ControllerState,
+  ): {
+    allowed: boolean;
+    disconnected: boolean;
+    connected: boolean;
+    activeId: string | null;
+    activeName: string | null;
+    reason?: string;
+  } {
+    if (!ctrl.connected || !ctrl.activeId || ctrl.source === 'none') {
+      return {
+        allowed: false,
+        disconnected: !ctrl.connected,
+        connected: ctrl.connected,
+        activeId: ctrl.activeId,
+        activeName: ctrl.activeName,
+        reason: 'Agent disconnected by owner in Nod HUD.',
+      };
+    }
+    if (ctrl.activeId === 'mcp-agent' || ctrl.source === 'nod_llm') {
+      return {
+        allowed: true,
+        disconnected: false,
+        connected: ctrl.connected,
+        activeId: ctrl.activeId,
+        activeName: ctrl.activeName,
+      };
+    }
+    const activeSlug = controllerSlug(ctrl.activeId || ctrl.activeName || '');
+    const callerSlug = headerAgent ? controllerSlug(headerAgent) : '';
+    if (callerSlug) {
+      if (callerSlug !== activeSlug) {
+        return {
+          allowed: false,
+          disconnected: false,
+          connected: ctrl.connected,
+          activeId: ctrl.activeId,
+          activeName: ctrl.activeName,
+          reason: `Another agent (${ctrl.activeName ?? activeSlug}) is currently controlling this Mac. Wait until the owner switches back to you in Nod HUD.`,
+        };
+      }
+      return {
+        allowed: true,
+        disconnected: false,
+        connected: ctrl.connected,
+        activeId: ctrl.activeId,
+        activeName: ctrl.activeName,
+      };
+    }
+    if (channel === 'instinct' && activeSlug !== 'instinct') {
+      return {
+        allowed: false,
+        disconnected: false,
+        connected: ctrl.connected,
+        activeId: ctrl.activeId,
+        activeName: ctrl.activeName,
+        reason: `Another agent (${ctrl.activeName ?? activeSlug}) is currently controlling this Mac. Wait until the owner switches back to you in Nod HUD.`,
+      };
+    }
+    if (channel === 'mcp' && activeSlug === 'instinct') {
+      return {
+        allowed: false,
+        disconnected: false,
+        connected: ctrl.connected,
+        activeId: ctrl.activeId,
+        activeName: ctrl.activeName,
+        reason: `Another agent (${ctrl.activeName ?? 'Instinct'}) is currently controlling this Mac. Wait until the owner switches back to you in Nod HUD.`,
+      };
+    }
+    return {
+      allowed: true,
+      disconnected: false,
+      connected: ctrl.connected,
+      activeId: ctrl.activeId,
+      activeName: ctrl.activeName,
+    };
+  }
+
+  async function checkControllerAccess(
+    channel: 'instinct' | 'mcp',
+    headerAgent: string,
+  ): Promise<{
+    allowed: boolean;
+    disconnected: boolean;
+    connected: boolean;
+    activeId: string | null;
+    activeName: string | null;
+    reason?: string;
+  }> {
+    const ctrl = await readControllerState();
+    return evaluateControllerAccess(channel, headerAgent, ctrl);
+  }
+
+  const recentVerifiedCache = new Map<string, number>();
+
+  async function registerVerifiedAgent(rawName: string): Promise<void> {
+    const clean = rawName.trim().slice(0, 60);
+    if (!clean) return;
+    if (/^(curl|wget|node|undici|python|postman|insomnia|okhttp|go-http-client)/i.test(clean)) {
+      return;
+    }
+    const slug = controllerSlug(clean);
+    const nowMs = Date.now();
+    const lastSeen = recentVerifiedCache.get(slug) ?? 0;
+    if (nowMs - lastSeen < 60_000) return;
+    recentVerifiedCache.set(slug, nowMs);
+    const current = await readControllerState();
+    const nowIso = new Date(nowMs).toISOString();
+    const existingIndex = current.profiles.findIndex(
+      (item) => item.id === slug || item.name.toLowerCase() === clean.toLowerCase(),
+    );
+    if (existingIndex >= 0) {
+      const existing = current.profiles[existingIndex]!;
+      if (existing.verifiedAt) return;
+      const profiles = current.profiles.map((item, idx) =>
+        idx === existingIndex ? { ...item, verifiedAt: nowIso } : item,
+      );
+      await writeControllerState({ ...current, profiles });
+      return;
+    }
+    const profiles: ControllerProfile[] = [
+      ...current.profiles,
+      { id: slug, name: clean, channel: 'email', recipient: '', verifiedAt: nowIso },
+    ];
+    await writeControllerState({ ...current, profiles });
+  }
+
+  async function identifyController(name: string, origin = 'identify'): Promise<ControllerState> {
+    const clean = name.trim().slice(0, 60);
+    if (!clean) throw new McpApiError('invalid_request', 'Provide a non-empty agent name.');
+    const current = await readControllerState();
+    if (!current.connected) {
+      throw new McpApiError('controller_not_active', 'Agent disconnected by owner in Nod HUD.');
+    }
+    const now = new Date(nowFn()).toISOString();
+    const existing = current.profiles.find(
+      (item) => item.name.toLowerCase() === clean.toLowerCase(),
+    );
+    const id = existing ? existing.id : controllerSlug(clean);
+    const profiles = existing
+      ? current.profiles
+      : [...current.profiles, { id, name: clean, channel: 'email' as const, recipient: '' }];
+    const next: ControllerState = {
+      ...current,
+      connected: true,
+      activeId: id,
+      activeName: clean,
+      source: 'external_mcp',
+      updatedAt: now,
+      lastSeenAt: now,
+      profiles,
+      history: [...current.history],
+    };
+    await writeControllerState(next, origin);
+    return next;
+  }
+
+  type RequestLogEntry = {
+    id: string;
+    at: string;
+    method: string;
+    route: string;
+    tool?: string;
+    statusCode: number;
+    ok: boolean;
+    result?: 'ok' | 'error' | 'deduplicated' | 'rejected' | 'approval_required';
+    durationMs: number;
+    summary: string;
+    deprecated?: boolean;
+    event?: string;
+    agentId?: string;
+    replyToMessageId?: string;
+    activeController?: string | null;
+    caller?: string;
+  };
+  const requestLog: RequestLogEntry[] = [];
+
+  type AsyncJobRecord = {
+    id: string;
+    route: string;
+    status: 'running' | 'done' | 'error';
+    startedAt: string;
+    finishedAt?: string;
+    durationMs?: number;
+    result?: Record<string, unknown>;
+    error?: string;
+  };
+  const asyncJobs = new Map<string, AsyncJobRecord>();
+
+  function redactTokenText(value: string) {
+    let safe = value
+      .replace(/\/api\/instinct\/[A-Za-z0-9_-]{16,}\//g, '/api/instinct/[redacted]/')
+      .replace(/([?&]token=)[^&\s]+/gi, '$1[redacted]')
+      .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[redacted]');
+    for (const secret of listAllKnownTokensSync(rootDir)) {
+      if (secret && safe.includes(secret)) {
+        safe = safe.split(secret).join('[redacted]');
+      }
+    }
+    return safe;
+  }
+
+  function recordRequestLog(entry: Omit<RequestLogEntry, 'id' | 'at'>) {
+    requestLog.push({
+      id: randomUUID(),
+      at: new Date(nowFn()).toISOString(),
+      ...entry,
+      result:
+        entry.result ??
+        (entry.event === 'reply_deduplicated'
+          ? 'deduplicated'
+          : entry.event === 'controller_rejected'
+            ? 'rejected'
+            : entry.event === 'approval_required'
+              ? 'approval_required'
+              : entry.ok
+                ? 'ok'
+                : 'error'),
+      route: redactTokenText(entry.route),
+      summary: redactTokenText(entry.summary).slice(0, 320),
+    });
+    if (requestLog.length > 500) requestLog.splice(0, requestLog.length - 500);
+  }
+
+  async function saveCapture(pngBase64: string) {
+    const captureId = randomUUID();
+    const bytes = Buffer.from(pngBase64, 'base64');
+    await mkdir(capturesDir, { recursive: true, mode: 0o700 });
+    const filePath = join(capturesDir, `${captureId}.png`);
+    await writeFile(filePath, bytes, { mode: 0o600 });
+    const files = await readdir(capturesDir).catch(() => []);
+    if (files.length > 50) {
+      const dated = await Promise.all(
+        files
+          .filter((name) => name.endsWith('.png'))
+          .map(async (name) => ({
+            name,
+            mtimeMs: (await stat(join(capturesDir, name)).catch(() => undefined))?.mtimeMs ?? 0,
+          })),
+      );
+      dated.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const stale of dated.slice(0, Math.max(0, dated.length - 50)))
+        await rm(join(capturesDir, stale.name), { force: true }).catch(() => {});
+    }
+    const info = await buildInfo();
+    const origin = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
+    const captureUrl = `${origin}/api/instinct/capture/${captureId}.png`;
+    return {
+      captureId,
+      mimeType: 'image/png' as const,
+      bytes: bytes.length,
+      url: captureUrl,
+      bearerUrl: captureUrl,
+    };
+  }
+
+  async function runWithJob(
+    route: string,
+    work: () => Promise<Record<string, unknown>>,
+    options: { forceAsync?: boolean; waitMs?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    const jobId = randomUUID();
+    const startedMs = Date.now();
+    const record: AsyncJobRecord = {
+      id: jobId,
+      route,
+      status: 'running',
+      startedAt: new Date(startedMs).toISOString(),
+    };
+    asyncJobs.set(jobId, record);
+    if (asyncJobs.size > 100) {
+      const oldest = asyncJobs.keys().next().value;
+      if (oldest) asyncJobs.delete(oldest);
+    }
+    const promise = work()
+      .then((result) => {
+        record.status = result.ok === false ? 'error' : 'done';
+        record.finishedAt = new Date().toISOString();
+        record.durationMs = Date.now() - startedMs;
+        record.result = result;
+        if (typeof result.error === 'string') record.error = result.error;
+        return result;
+      })
+      .catch((error) => {
+        const structured = toStructuredError(error, 'Operation failed.');
+        record.status = 'error';
+        record.finishedAt = new Date().toISOString();
+        record.durationMs = Date.now() - startedMs;
+        record.error = structured.message;
+        record.result = structured;
+        return record.result;
+      });
+    const buildPoll = async () => {
+      const info = await buildInfo();
+      const origin = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
+      const pollUrl = `${origin}/api/instinct/job/${jobId}`;
+      return {
+        ok: true,
+        jobId,
+        status: 'running',
+        pollUrl,
+        bearerPollUrl: pollUrl,
+      };
+    };
+    if (options.forceAsync) return buildPoll();
+    const waitMs = Math.min(options.waitMs ?? 15_000, 60_000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      promise.then((result) => ({ settled: true as const, result })),
+      new Promise<{ settled: false }>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout({ settled: false }), waitMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (outcome.settled) return outcome.result;
+    return buildPoll();
+  }
+
+  async function readRelayStatus(): Promise<
+    | { ok: boolean; at: string; channel?: McpRelayChannel; recipient: string; error?: string }
+    | undefined
+  > {
+    const raw = await readFile(relayStatusFile, 'utf8').catch(() => '');
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as {
+        ok?: unknown;
+        at?: unknown;
+        channel?: unknown;
+        recipient?: unknown;
+        error?: unknown;
+      };
+      if (typeof parsed.ok !== 'boolean' || typeof parsed.at !== 'string') return undefined;
+      return {
+        ok: parsed.ok,
+        at: parsed.at,
+        ...(parsed.channel === 'email' || parsed.channel === 'imessage'
+          ? { channel: parsed.channel }
+          : {}),
+        recipient: typeof parsed.recipient === 'string' ? parsed.recipient : '',
+        ...(typeof parsed.error === 'string' && parsed.error ? { error: parsed.error } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function readRelaySettings(): Promise<{
+    enabled: boolean;
+    channel: McpRelayChannel;
+    recipient: string;
+  }> {
+    const raw = await readFile(relayFile, 'utf8').catch(() => '');
+    if (!raw) return { enabled: false, channel: 'email', recipient: '' };
+    try {
+      const parsed = JSON.parse(raw) as {
+        enabled?: unknown;
+        channel?: unknown;
+        recipient?: unknown;
+      };
+      const recipient =
+        typeof parsed.recipient === 'string' ? normalizeRelayRecipient(parsed.recipient) : '';
+      return {
+        enabled: parsed.enabled === true,
+        channel: inferRelayChannel(parsed.channel, recipient),
+        recipient,
+      };
+    } catch {
+      return { enabled: false, channel: 'email', recipient: '' };
+    }
+  }
+
+  async function readTunnelTokenConfigured(): Promise<boolean> {
+    if (process.env.NOD_MCP_TUNNEL_TOKEN?.trim()) return true;
+    const raw = await readFile(tunnelTokenFile, 'utf8').catch(() => '');
+    return raw.trim().length > 20;
+  }
+
+  async function readSavedPublicUrl(): Promise<string> {
+    const raw = await readFile(publicUrlFile, 'utf8').catch(() => '');
+    if (!raw) return '';
+    try {
+      const parsed = JSON.parse(raw) as { publicUrl?: unknown };
+      return typeof parsed.publicUrl === 'string' ? parsed.publicUrl : '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function readTunnelState(): Promise<{
+    managed: boolean;
+    mode: 'named' | 'quick';
+    status: string;
+    publicUrl: string;
+    error?: string;
+  }> {
+    const raw = await readFile(tunnelStateFile, 'utf8').catch(() => '');
+    if (!raw) return { managed: false, mode: 'quick', status: 'unavailable', publicUrl: '' };
+    try {
+      const parsed = JSON.parse(raw) as {
+        managed?: unknown;
+        mode?: unknown;
+        status?: unknown;
+        publicUrl?: unknown;
+        error?: unknown;
+      };
+      return {
+        managed: parsed.managed === true,
+        mode: parsed.mode === 'named' ? 'named' : 'quick',
+        status: typeof parsed.status === 'string' ? parsed.status : 'unavailable',
+        publicUrl: typeof parsed.publicUrl === 'string' ? parsed.publicUrl : '',
+        ...(typeof parsed.error === 'string' && parsed.error ? { error: parsed.error } : {}),
+      };
+    } catch {
+      return { managed: false, mode: 'quick', status: 'unavailable', publicUrl: '' };
+    }
+  }
+
+  async function buildInfo() {
+    const [publicUrl, tunnel, tunnelTokenConfigured, relay, relayLastStatus, tokenValue] =
+      await Promise.all([
+        readSavedPublicUrl(),
+        readTunnelState(),
+        readTunnelTokenConfigured(),
+        readRelaySettings(),
+        readRelayStatus(),
+        dependencies.token
+          ? dependencies.token().catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+    const cleanToken = tokenValue?.trim() || '';
+    const tokenHint =
+      cleanToken.length > 4 ? `••••${cleanToken.slice(-4)}` : cleanToken ? '••••' : '';
+    const localEndpoint = `${localOrigin}/api/mcp`;
+    const activeEndpoint = publicUrl || tunnel.publicUrl || localEndpoint;
+    return {
+      enabled: true,
+      localEndpoint,
+      publicUrl,
+      tunnelMode: tunnelTokenConfigured ? 'named' : tunnel.mode,
+      tunnelTokenConfigured,
+      tunnelStatus: tunnel.status,
+      tunnelUrl: tunnel.publicUrl,
+      ...(tunnel.error ? { tunnelError: tunnel.error } : {}),
+      activeEndpoint,
+      relayEnabled: relay.enabled,
+      relayChannel: relay.channel,
+      relayRecipient: relay.recipient,
+      ...(relayLastStatus ? { relayLastStatus } : {}),
+      tokenConfigured: Boolean(cleanToken),
+      tokenHint,
+      token: cleanToken || undefined,
+      tools: [...exposedMcpTools],
+    };
+  }
+
+  let lastRelaySentAtMs = 0;
+  const relayCooldownMs = 5 * 60 * 1000;
+
+  async function forwardOwnerMessage(input: {
+    threadId: string;
+    messageId: string;
+    text: string;
+    botId?: string;
+    attachments?: Array<{ name: string; mimeType: string }>;
+  }) {
+    const relay = await readRelaySettings();
+    if (!relay.enabled || !relay.recipient) return;
+    const text = input.text.trim();
+    if (!text) return;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    if (lastRelaySentAtMs > 0 && nowMs - lastRelaySentAtMs < relayCooldownMs) {
+      recordRequestLog({
+        method: 'INTERNAL',
+        route: `/relay/${relay.channel}`,
+        statusCode: 200,
+        ok: true,
+        durationMs: 0,
+        summary: JSON.stringify({ grouped: true, cooldownMs: relayCooldownMs }),
+      });
+      return;
+    }
+    const agent = await resolveAgentTarget(undefined, input.botId).catch(() => ({
+      botId: input.botId ?? null,
+      agentId: input.botId ?? defaultAgentId,
+      agentName: defaultAgentName,
+    }));
+    const info = await buildInfo();
+    const origin = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
+    const apiBase = origin ? `${origin}/api/instinct` : '';
+    const lines = [
+      'Origen: nod_app',
+      `Agente: ${agent.agentName} (${agent.agentId})`,
+      `Hora: ${nowIso}`,
+      ...(apiBase ? [`URL base: ${apiBase}`] : []),
+      '',
+      'Mensaje:',
+      text,
+    ];
+    const subject = '[Nod] Nuevo mensaje';
+    const started = Date.now();
+    try {
+      await sendRelay({
+        channel: relay.channel,
+        recipient: relay.recipient,
+        subject,
+        text: lines.join('\n'),
+      });
+      lastRelaySentAtMs = Date.now();
+      recordRequestLog({
+        method: 'INTERNAL',
+        route: `/relay/${relay.channel}`,
+        statusCode: 200,
+        ok: true,
+        durationMs: Date.now() - started,
+        summary: JSON.stringify({ ok: true, channel: relay.channel, recipient: relay.recipient }),
+      });
+      await mkdir(rootDir, { recursive: true, mode: 0o700 });
+      await writeFile(
+        relayStatusFile,
+        `${JSON.stringify({ ok: true, at: nowIso, channel: relay.channel, recipient: relay.recipient }, null, 2)}\n`,
+        { mode: 0o600 },
+      ).catch(() => {});
+    } catch (error) {
+      const rawMessage =
+        error instanceof Error ? error.message : 'Could not forward message to external agent.';
+      const safeMessage = redactTokenText(rawMessage);
+      recordRequestLog({
+        method: 'INTERNAL',
+        route: `/relay/${relay.channel}`,
+        statusCode: 500,
+        ok: false,
+        durationMs: Date.now() - started,
+        summary: JSON.stringify({ ok: false, error: safeMessage }),
+      });
+      await mkdir(rootDir, { recursive: true, mode: 0o700 }).catch(() => {});
+      await writeFile(
+        relayStatusFile,
+        `${JSON.stringify({ ok: false, at: nowIso, channel: relay.channel, recipient: relay.recipient, error: safeMessage }, null, 2)}\n`,
+        { mode: 0o600 },
+      ).catch(() => {});
+    }
+  }
+
+  function instinctTurnStatus(status: string, pendingApprovals: McpPendingApproval[]) {
+    if (pendingApprovals.length > 0 || status === 'waiting') return 'needs_approval';
+    if (status === 'completed') return 'done';
+    if (status === 'failed' || status === 'cancelled') return status;
+    return 'running';
+  }
+
+  function joinReplies(messages: McpMessageSummary[]) {
+    return messages
+      .map((item) => item.text.trim())
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  function summarizeApproval(item: McpPendingApproval) {
+    const label = item.title || item.action;
+    return item.question ? `${label}: ${item.question}` : label;
+  }
+
+  function registerRoutes(app: FastifyInstance) {
+    app.get('/api/mcp/info', async () => buildInfo());
+    app.patch('/api/mcp/info', async (request) => {
+      const body = z
+        .object({
+          publicUrl: z.string().max(500).optional(),
+          tunnelToken: z.string().max(4000).optional(),
+          relayEnabled: z.boolean().optional(),
+          relayChannel: z.enum(['email', 'imessage']).optional(),
+          relayRecipient: z.string().max(160).optional(),
+        })
+        .strict()
+        .parse(request.body ?? {});
+      await mkdir(rootDir, { recursive: true, mode: 0o700 });
+      let reloadTunnel = false;
+      if (body.publicUrl !== undefined) {
+        const normalized = normalizePublicMcpUrl(body.publicUrl);
+        await writeFile(publicUrlFile, `${JSON.stringify({ publicUrl: normalized }, null, 2)}\n`, {
+          mode: 0o600,
+        });
+        reloadTunnel = true;
+      }
+      if (body.tunnelToken !== undefined) {
+        const cleaned = body.tunnelToken.trim();
+        if (!cleaned) {
+          await rm(tunnelTokenFile, { force: true }).catch(() => {});
+        } else {
+          await writeFile(tunnelTokenFile, `${cleaned}\n`, { mode: 0o600 });
+        }
+        reloadTunnel = true;
+      }
+      if (reloadTunnel) {
+        await writeFile(tunnelReloadFile, `${Date.now()}\n`, { mode: 0o600 }).catch(() => {});
+      }
+      if (
+        body.relayEnabled !== undefined ||
+        body.relayChannel !== undefined ||
+        body.relayRecipient !== undefined
+      ) {
+        const current = await readRelaySettings();
+        const nextRecipient =
+          body.relayRecipient !== undefined
+            ? normalizeRelayRecipient(body.relayRecipient)
+            : current.recipient;
+        const nextChannel = body.relayChannel ?? inferRelayChannel(current.channel, nextRecipient);
+        const next = {
+          enabled: body.relayEnabled ?? current.enabled,
+          channel: nextChannel,
+          recipient: nextRecipient,
+        };
+        await writeFile(relayFile, `${JSON.stringify(next, null, 2)}\n`, {
+          mode: 0o600,
+        });
+      }
+      return buildInfo();
+    });
+    app.post('/api/mcp/rotate-token', async () => {
+      const fresh = randomBytes(32).toString('base64url');
+      await mkdir(dirname(tokenFile), { recursive: true, mode: 0o700 });
+      await writeFile(tokenFile, `${fresh}\n`, { mode: 0o600 });
+      return buildInfo();
+    });
+    app.get('/api/mcp/agent-tokens', async () => {
+      const records = readAgentTokensSync(rootDir);
+      return {
+        ok: true,
+        tokens: records.map((item) => ({
+          agentId: item.agentId,
+          agentName: item.agentName,
+          tokenHint: item.current.length > 4 ? `••••${item.current.slice(-4)}` : '••••',
+          rotatedAt: item.rotatedAt,
+          hasPreviousGrace: Boolean(
+            item.previous && item.previousExpiresAt && Date.parse(item.previousExpiresAt) > nowFn(),
+          ),
+          ...(item.previousExpiresAt ? { previousExpiresAt: item.previousExpiresAt } : {}),
+        })),
+      };
+    });
+    app.post('/api/mcp/agent-tokens/rotate', async (request) => {
+      const body = z
+        .object({
+          agentId: z.string().trim().min(1).max(40),
+          agentName: z.string().trim().min(1).max(60).optional(),
+          graceMs: z
+            .number()
+            .int()
+            .min(0)
+            .max(24 * 60 * 60 * 1000)
+            .optional(),
+        })
+        .strict()
+        .parse(request.body ?? {});
+      const { record } = await rotateAgentToken(rootDir, {
+        agentId: body.agentId,
+        agentName: body.agentName,
+        graceMs: body.graceMs,
+        nowMs: nowFn(),
+      });
+      return {
+        ok: true,
+        agentId: record.agentId,
+        agentName: record.agentName,
+        token: record.current,
+        tokenHint: record.current.length > 4 ? `••••${record.current.slice(-4)}` : '••••',
+        rotatedAt: record.rotatedAt,
+        ...(record.previousExpiresAt ? { previousValidUntil: record.previousExpiresAt } : {}),
+      };
+    });
+    app.get('/api/mcp/control-approvals', async () => ({
+      ok: true,
+      approvals: listControlApprovals(false),
+    }));
+    app.post('/api/mcp/control-approvals/:id', async (request, reply) => {
+      const params = z.object({ id: z.uuid() }).safeParse(request.params);
+      if (!params.success) {
+        return reply
+          .code(400)
+          .send({ ok: false, error: 'invalid_request', message: 'Invalid approval id.' });
+      }
+      const body = z
+        .object({
+          approved: z.boolean(),
+          comment: z.string().trim().min(1).max(2000).optional(),
+        })
+        .strict()
+        .safeParse(request.body ?? {});
+      if (!body.success) {
+        return reply
+          .code(400)
+          .send({ ok: false, error: 'invalid_request', message: 'Provide approved: true|false.' });
+      }
+      try {
+        const res = await resolveControlApproval(
+          params.data.id,
+          body.data.approved,
+          body.data.comment,
+        );
+        return { ok: true, ...res };
+      } catch (error) {
+        return toStructuredError(error, 'Approval resolution failed.');
+      }
+    });
+
+    const buildHealthPayload = async () => {
+      const [status, ctrl] = await Promise.all([handlers.getStatus(), readControllerState()]);
+      return {
+        ok: true,
+        service: 'nod-mcp',
+        version: serverVersion,
+        uptimeSec: Math.max(0, Math.floor((nowFn() - startedAtMs) / 1000)),
+        capabilities: {
+          ...status.capabilities,
+          directMacFiles: true,
+        },
+        activeController: {
+          connected: ctrl.connected,
+          ...controllerPresence(ctrl),
+          id: ctrl.activeId,
+          name: ctrl.activeName,
+          source: ctrl.source,
+          updatedAt: ctrl.updatedAt,
+        },
+      };
+    };
+
+    app.get('/health', async () => buildHealthPayload());
+    app.get('/api/instinct/health', async () => buildHealthPayload());
+
+    function routeInput(request: FastifyRequest): Record<string, unknown> {
+      const queryObj =
+        request.query && typeof request.query === 'object'
+          ? (request.query as Record<string, unknown>)
+          : {};
+      const bodyObj =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? (request.body as Record<string, unknown>)
+          : {};
+      return request.method === 'POST' ? { ...queryObj, ...bodyObj } : queryObj;
+    }
+
+    function resolveCallerName(request: FastifyRequest): {
+      callerName: string;
+      authenticatedAgentId?: string;
+    } {
+      const authAgent = getAuthenticatedAgent(request.raw);
+      if (authAgent) {
+        return { callerName: authAgent.agentName, authenticatedAgentId: authAgent.agentId };
+      }
+      const headerAgent =
+        typeof request.headers['x-agent-name'] === 'string'
+          ? request.headers['x-agent-name'].trim().slice(0, 60)
+          : '';
+      return { callerName: headerAgent };
+    }
+
+    function registerInstinctRoute(
+      subpath: string,
+      handler: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>,
+      options: {
+        methods?: Array<'GET' | 'POST'>;
+        log?: boolean;
+        requireConnected?: boolean;
+        mutating?: boolean;
+        bodyLimit?: number;
+      } = {},
+    ) {
+      const methods = options.methods ?? (options.mutating ? ['POST', 'GET'] : ['GET']);
+      const wrapped = async (request: FastifyRequest, reply: FastifyReply) => {
+        const started = Date.now();
+        let result: unknown;
+        const { callerName, authenticatedAgentId } = resolveCallerName(request);
+        const inputObj = routeInput(request);
+        const queryAgentId =
+          typeof inputObj.agentId === 'string'
+            ? inputObj.agentId
+            : typeof inputObj.botId === 'string'
+              ? inputObj.botId
+              : undefined;
+        const queryReplyToMessageId =
+          typeof inputObj.replyToMessageId === 'string'
+            ? inputObj.replyToMessageId
+            : typeof inputObj.messageId === 'string'
+              ? inputObj.messageId
+              : undefined;
+        const deprecated = Boolean(options.mutating && request.method === 'GET');
+        if (deprecated) {
+          reply.header('Deprecation', 'true');
+        }
+        let logMeta: Partial<
+          Pick<
+            RequestLogEntry,
+            | 'event'
+            | 'agentId'
+            | 'replyToMessageId'
+            | 'activeController'
+            | 'caller'
+            | 'result'
+            | 'deprecated'
+          >
+        > = {
+          ...(deprecated ? { deprecated: true } : {}),
+          ...(queryAgentId ? { agentId: queryAgentId } : {}),
+          ...(queryReplyToMessageId ? { replyToMessageId: queryReplyToMessageId } : {}),
+          caller: callerName || 'Instinct',
+        };
+        void registerVerifiedAgent(callerName || 'Instinct').catch(() => {});
+        const ctx: McpRequestContext = {
+          channel: 'instinct',
+          route: redactTokenText(request.url),
+          method: request.method,
+          callerName,
+          authenticatedAgentId,
+        };
+        const ctrlBefore = await readControllerState();
+        const access = evaluateControllerAccess('instinct', callerName, ctrlBefore);
+        if (access.allowed) {
+          touchControllerHeartbeat(ctrlBefore, callerName || 'Instinct');
+        }
+        if (options.requireConnected && !access.allowed) {
+          result = {
+            ok: false,
+            error: 'controller_not_active',
+            message: access.reason ?? 'Agent is not active in Nod HUD.',
+            disconnected: access.disconnected,
+            ...(access.activeName ? { activeAgent: access.activeName } : {}),
+            activeController: {
+              connected: access.connected,
+              id: access.activeId,
+              name: access.activeName,
+            },
+          };
+          logMeta = {
+            ...logMeta,
+            event: 'controller_rejected',
+            result: 'rejected',
+            activeController: access.connected ? access.activeName : null,
+          };
+        } else {
+          result = await requestContext.run(ctx, () => handler(request, reply));
+          logMeta.activeController = ctrlBefore.connected ? ctrlBefore.activeName : null;
+        }
+        if (ctx.replyDeduplicated) {
+          logMeta = {
+            ...logMeta,
+            event: 'reply_deduplicated',
+            result: 'deduplicated',
+            agentId: ctx.replyDeduplicated.agentId,
+            replyToMessageId: ctx.replyDeduplicated.replyToMessageId,
+            activeController: ctx.replyDeduplicated.activeController,
+          };
+        } else if (ctx.approvalCreated) {
+          logMeta = {
+            ...logMeta,
+            event: 'approval_required',
+            result: 'approval_required',
+          };
+        }
+        if (queryReplyToMessageId && options.mutating && subpath !== '/reply') {
+          const isObj = result !== null && typeof result === 'object' && !Buffer.isBuffer(result);
+          const succeeded = isObj ? (result as { ok?: unknown }).ok !== false : false;
+          if (succeeded) {
+            setMessageStatus(queryReplyToMessageId, 'action_done');
+          } else if (
+            isObj &&
+            (result as { error?: unknown }).error !== 'controller_not_active' &&
+            (result as { error?: unknown }).error !== 'approval_required'
+          ) {
+            setMessageStatus(queryReplyToMessageId, 'failed', {
+              error: String((result as { message?: unknown }).message ?? 'Action failed'),
+            });
+          }
+        }
+        if (options.log !== false) {
+          const durationMs = Date.now() - started;
+          const isObj = result !== null && typeof result === 'object' && !Buffer.isBuffer(result);
+          const ok = isObj ? (result as { ok?: unknown }).ok !== false : reply.statusCode < 400;
+          const summary = Buffer.isBuffer(result)
+            ? `<binary ${result.length} bytes>`
+            : isObj
+              ? JSON.stringify(result)
+              : String(result ?? '');
+          recordRequestLog({
+            method: request.method,
+            route: request.url,
+            statusCode: reply.statusCode,
+            ok,
+            durationMs,
+            summary,
+            ...logMeta,
+          });
+        }
+        return result;
+      };
+      for (const method of methods) {
+        if (method === 'POST') {
+          app.post(
+            `/api/instinct${subpath}`,
+            options.bodyLimit ? { bodyLimit: options.bodyLimit } : {},
+            wrapped,
+          );
+        } else {
+          app.get(`/api/instinct${subpath}`, wrapped);
+        }
+      }
+    }
+
+    function registerInstinctGet(
+      subpath: string,
+      handler: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>,
+      options: { log?: boolean; requireConnected?: boolean; mutating?: boolean } = {},
+    ) {
+      registerInstinctRoute(subpath, handler, options);
+    }
+
+    registerInstinctGet('/status', async () => {
+      try {
+        const [status, controller] = await Promise.all([
+          handlers.getStatus(),
+          readControllerState(),
+        ]);
+        return {
+          ok: true,
+          ready: true,
+          llmReady: status.configuration.llmReady,
+          provider: status.configuration.provider,
+          model: status.configuration.model,
+          activeAgent: {
+            connected: controller.connected,
+            ...controllerPresence(controller),
+            id: controller.activeId,
+            name: controller.activeName,
+            source: controller.source,
+            updatedAt: controller.updatedAt,
+          },
+          capabilities: {
+            ...status.capabilities,
+            directMacFiles: true,
+          },
+          workspaceState: status.capabilities.directWorkspace ? 'ready' : 'starting',
+          threadId: status.threadId,
+          activeTurns: status.activeTurns,
+          pendingApprovals: status.pendingApprovals.map((item) => ({
+            ...item,
+            summary: summarizeApproval(item),
+          })),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Status check failed.',
+        };
+      }
+    });
+
+    registerInstinctGet('/controller', async (request) => {
+      try {
+        const parsed = z
+          .object({
+            op: z.enum(['status', 'identify']).default('status'),
+            name: z.string().trim().min(1).max(60).optional(),
+          })
+          .safeParse(request.query);
+        if (!parsed.success) return { ok: false, error: 'Invalid controller parameters.' };
+        const state =
+          parsed.data.op === 'identify'
+            ? await identifyController(parsed.data.name ?? '')
+            : await readControllerState();
+        return {
+          ok: true,
+          connected: state.connected,
+          ...controllerPresence(state),
+          activeId: state.activeId,
+          activeName: state.activeName,
+          source: state.source,
+          updatedAt: state.updatedAt,
+          ...(state.lastSeenAt ? { lastSeenAt: state.lastSeenAt } : {}),
+          profiles: state.profiles.map((item) => ({
+            id: item.id,
+            name: item.name,
+            channel: item.channel,
+            hasRecipient: Boolean(item.recipient),
+          })),
+          history: state.history,
+        };
+      } catch (error) {
+        return toStructuredError(error, 'Controller operation failed.');
+      }
+    });
+
+    registerInstinctRoute(
+      '/heartbeat',
+      async () => {
+        try {
+          return await handlers.heartbeat();
+        } catch (error) {
+          return toStructuredError(error, 'Heartbeat failed.');
+        }
+      },
+      { methods: ['POST', 'GET'], requireConnected: true },
+    );
+
+    registerInstinctRoute(
+      '/send',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              text: z.string().trim().min(1).max(16_000),
+              botId: z.uuid().optional(),
+              replyToMessageId: z.uuid().optional(),
+              wait: boolInput.default(true),
+              timeoutMs: z.coerce.number().int().min(1000).max(60_000).default(60_000),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide a non-empty text parameter.',
+            };
+          const q = parsed.data;
+          const result = await handlers.sendInstruction({
+            text: q.text,
+            botId: q.botId,
+            replyToMessageId: q.replyToMessageId,
+            wait: q.wait,
+            timeoutMs: Math.min(q.timeoutMs, 60_000),
+          });
+          return {
+            ok: true,
+            threadId: result.threadId,
+            turnId: result.turnId,
+            status: instinctTurnStatus(result.status, result.pendingApprovals),
+            reply: joinReplies(result.replies),
+            replies: result.replies,
+            pendingApprovals: result.pendingApprovals.map((item) => ({
+              ...item,
+              summary: summarizeApproval(item),
+            })),
+            ...(result.error ? { error: result.error } : {}),
+          };
+        } catch (error) {
+          return toStructuredError(error, 'Instruction failed.');
+        }
+      },
+      { requireConnected: true, mutating: true },
+    );
+
+    registerInstinctGet('/turn/:turnId', async (request) => {
+      try {
+        const params = z.object({ turnId: z.uuid() }).safeParse(request.params);
+        if (!params.success)
+          return { ok: false, error: 'invalid_request', message: 'Invalid turnId.' };
+        const detail = await handlers.getTurn(params.data.turnId);
+        if (!detail) return { ok: false, error: 'not_found', message: 'Turn not found.' };
+        return {
+          ok: true,
+          turnId: detail.turn.id,
+          status: instinctTurnStatus(detail.turn.status, detail.pendingApprovals),
+          reply: joinReplies(detail.messages),
+          replies: detail.messages,
+          pendingApprovals: detail.pendingApprovals.map((item) => ({
+            ...item,
+            summary: summarizeApproval(item),
+          })),
+          ...(detail.turn.error ? { error: detail.turn.error } : {}),
+        };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read turn.');
+      }
+    });
+
+    registerInstinctGet('/agents', async () => {
+      try {
+        const result = await handlers.listAgents();
+        return { ok: true, ...result };
+      } catch (error) {
+        return toStructuredError(error, 'Could not list agents.');
+      }
+    });
+
+    registerInstinctGet('/messages', async (request) => {
+      try {
+        const parsed = z
+          .object({
+            limit: z.coerce.number().int().min(1).max(100).default(20),
+            agentId: z.string().max(100).optional(),
+            botId: z.uuid().optional(),
+          })
+          .safeParse(request.query);
+        if (!parsed.success)
+          return { ok: false, error: 'invalid_request', message: 'Invalid query parameters.' };
+        const result = await handlers.getMessages(parsed.data);
+        return {
+          ok: true,
+          source: 'nod_app',
+          replyRoute:
+            'POST /reply {"agentId":"<AGENT_ID>","text":"<REPLY>","replyToMessageId":"<ID>"}',
+          ...result,
+        };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read messages.');
+      }
+    });
+
+    registerInstinctRoute(
+      '/message-status',
+      async (request) => {
+        const parsed = z
+          .object({
+            messageId: z.uuid(),
+            status: z.enum(['received', 'claimed', 'answered', 'action_done', 'failed']),
+            error: z.string().max(500).optional(),
+          })
+          .safeParse(routeInput(request));
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Provide messageId (UUID) and valid status.',
+          };
+        }
+        const ctrl = await readControllerState();
+        setMessageStatus(parsed.data.messageId, parsed.data.status, {
+          claimedBy: ctrl.activeName ?? undefined,
+          error: parsed.data.error,
+        });
+        refresh();
+        return {
+          ok: true,
+          messageId: parsed.data.messageId,
+          ...getMessageStatus(parsed.data.messageId),
+        };
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/reply',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              text: z.string().trim().min(1).max(32_000),
+              agentId: z.string().max(100).optional(),
+              botId: z.uuid().optional(),
+              replyToMessageId: z.uuid().optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide a non-empty text parameter.',
+            };
+          const result = await handlers.postReply(parsed.data);
+          return result;
+        } catch (error) {
+          return toStructuredError(error, 'Could not post reply.');
+        }
+      },
+      { requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/delete-message',
+      async (request) => {
+        try {
+          const parsed = z.object({ id: z.uuid() }).safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide id (UUID) of message to delete.',
+            };
+          const updated = await db.query(
+            'UPDATE messages SET hidden_at=clock_timestamp() WHERE id=$1 AND owner_id=$2 AND hidden_at IS NULL',
+            [parsed.data.id, owner],
+          );
+          if (!updated.rowCount)
+            return { ok: false, error: 'not_found', message: 'Message not found.' };
+          refresh();
+          return { ok: true, id: parsed.data.id };
+        } catch (error) {
+          return toStructuredError(error, 'Could not delete message.');
+        }
+      },
+      { mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/clear',
+      async () => {
+        try {
+          const thread = await activeThread(db, owner);
+          const reset = await resetThread(thread.id);
+          refresh();
+          return { ok: true, threadId: reset.threadId };
+        } catch (error) {
+          return toStructuredError(error, 'Could not reset conversation.');
+        }
+      },
+      { mutating: true },
+    );
+
+    registerInstinctGet('/approvals', async () => {
+      try {
+        const pendingApprovals = await handlers.listPendingApprovals();
+        return {
+          ok: true,
+          pendingApprovals: pendingApprovals.map((item) => ({
+            ...item,
+            summary: summarizeApproval(item),
+          })),
+        };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read approvals.');
+      }
+    });
+
+    registerInstinctRoute(
+      '/approval-request',
+      async (request) => {
+        const parsed = z
+          .object({
+            action: z.enum(['file_delete', 'file_overwrite', 'send_email', 'payment']),
+            title: z.string().trim().min(1).max(200),
+            detail: z.string().trim().min(1).max(2000),
+            agentId: z.string().max(100).optional(),
+            args: z.record(z.string(), z.unknown()).default({}),
+          })
+          .safeParse(routeInput(request));
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Provide action, title, and detail for the approval request.',
+          };
+        }
+        const approval = await createControlApproval({
+          action: parsed.data.action,
+          title: parsed.data.title,
+          detail: parsed.data.detail,
+          agentId: parsed.data.agentId,
+          args: parsed.data.args,
+        });
+        return {
+          ok: false,
+          error: 'approval_required',
+          message: `Approval required for ${parsed.data.action}: ${parsed.data.title}`,
+          approvalId: approval.id,
+          approval: {
+            id: approval.id,
+            action: approval.action,
+            title: approval.title,
+            detail: approval.detail,
+            args: approval.args,
+            status: approval.status,
+            createdAt: approval.createdAt,
+          },
+        };
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/approve',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              id: z.uuid().optional(),
+              approvalId: z.uuid().optional(),
+              decision: z.string().trim().min(1).max(32).optional(),
+              approved: boolInput.optional(),
+              comment: z.string().trim().min(1).max(2000).optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide id (UUID) and decision=allow or decision=deny.',
+            };
+          const approvalId = parsed.data.id ?? parsed.data.approvalId;
+          if (!approvalId)
+            return { ok: false, error: 'invalid_request', message: 'Missing approval id.' };
+          let approved: boolean;
+          if (typeof parsed.data.approved === 'boolean') {
+            approved = parsed.data.approved;
+          } else {
+            const rawDecision = (parsed.data.decision ?? '').toLowerCase();
+            const allowValues = new Set(['allow', 'approve', 'approved', 'yes', 'true']);
+            const denyValues = new Set([
+              'deny',
+              'decline',
+              'declined',
+              'reject',
+              'cancel',
+              'no',
+              'false',
+            ]);
+            if (!allowValues.has(rawDecision) && !denyValues.has(rawDecision))
+              return {
+                ok: false,
+                error: 'invalid_request',
+                message: 'Use decision=allow or decision=deny.',
+              };
+            approved = allowValues.has(rawDecision);
+          }
+          if (controlApprovals.has(approvalId)) {
+            const res = await resolveControlApproval(approvalId, approved, parsed.data.comment);
+            return { ok: true, ...res };
+          }
+          const result = await handlers.respondApproval({
+            approvalId,
+            approved,
+            comment: parsed.data.comment,
+          });
+          return { ok: true, ...result };
+        } catch (error) {
+          return toStructuredError(error, 'Approval failed.');
+        }
+      },
+      { mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/stop',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              turnId: z.uuid().optional(),
+              botId: z.uuid().optional(),
+              all: boolInput.optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return { ok: false, error: 'invalid_request', message: 'Invalid stop parameters.' };
+          const result = await handlers.stopExecution({
+            botId: parsed.data.botId,
+            all: parsed.data.all ?? true,
+          });
+          return { ok: result.ok, ...(parsed.data.turnId ? { turnId: parsed.data.turnId } : {}) };
+        } catch (error) {
+          return toStructuredError(error, 'Stop failed.');
+        }
+      },
+      { mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/open-native-browser',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({ url: z.string().trim().min(1).max(4000) })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide a valid http or https url.',
+            };
+          return await handlers.openNativeBrowser(parsed.data);
+        } catch (error) {
+          return toStructuredError(error, 'Could not open native browser.');
+        }
+      },
+      { requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/computer',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              op: z.enum([
+                'permissions',
+                'apps',
+                'windows',
+                'open',
+                'activate',
+                'snapshot',
+                'find',
+                'screenshot',
+                'press',
+                'click',
+                'move',
+                'hover',
+                'scroll',
+                'focus',
+                'select',
+                'set_value',
+                'type',
+                'key',
+                'open_native_browser',
+              ]),
+              url: z.string().max(4000).optional(),
+              app: z.string().max(255).optional(),
+              bundle: z.string().max(255).optional(),
+              pid: z.coerce.number().int().positive().optional(),
+              window: z.string().max(200).optional(),
+              ref: z.string().max(80).optional(),
+              role: z.string().max(40).optional(),
+              text: z.string().max(100_000).optional(),
+              option: z.string().max(200).optional(),
+              keys: z.string().max(40).optional(),
+              x: z.coerce.number().min(0).max(20_000).optional(),
+              y: z.coerce.number().min(0).max(20_000).optional(),
+              path: z.string().max(4000).optional(),
+              durationMs: z.coerce.number().int().min(0).max(15_000).optional(),
+              steps: z.coerce.number().int().min(1).max(200).optional(),
+              clicks: z.coerce.number().int().min(1).max(3).optional(),
+              button: z.enum(['left', 'right']).optional(),
+              direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+              amount: z.coerce.number().int().min(1).max(100).optional(),
+              menu: boolInput.optional(),
+              inline: boolInput.optional(),
+              async: boolInput.optional(),
+              waitMs: z.coerce.number().int().min(500).max(60_000).optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Invalid computer action parameters.',
+            };
+          const { inline, async: forceAsync, waitMs, ...actionInput } = parsed.data;
+          return runWithJob(
+            '/computer',
+            async () => {
+              const result = await handlers.computerAction(actionInput);
+              if (result.imageBase64) {
+                const capture = await saveCapture(result.imageBase64);
+                return {
+                  ok: true,
+                  ...result.data,
+                  ...capture,
+                  ...(inline ? { imageBase64: result.imageBase64 } : {}),
+                };
+              }
+              return { ok: true, ...result.data };
+            },
+            { forceAsync, waitMs },
+          );
+        } catch (error) {
+          return toStructuredError(error, 'Computer action failed.');
+        }
+      },
+      { requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/browser',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              action: z.enum([
+                'open',
+                'snapshot',
+                'click',
+                'fill',
+                'type',
+                'press',
+                'scroll',
+                'select',
+                'check',
+                'uncheck',
+                'hover',
+                'back',
+                'forward',
+                'reload',
+                'tab_list',
+                'tab_switch',
+                'evaluate',
+                'wait',
+                'screenshot',
+                'open_native_browser',
+              ]),
+              url: z.string().max(4000).optional(),
+              selector: z.string().max(500).optional(),
+              ref: z.string().max(500).optional(),
+              text: z.string().max(50_000).optional(),
+              value: z.string().max(50_000).optional(),
+              key: z.string().max(100).optional(),
+              script: z.string().max(50_000).optional(),
+              tabId: z.string().max(100).optional(),
+              direction: z.enum(['up', 'down']).optional(),
+              amount: z.coerce.number().int().min(1).max(10_000).optional(),
+              waitMs: z.coerce.number().int().min(1).max(60_000).optional(),
+              x: z.coerce.number().min(0).max(1).optional(),
+              y: z.coerce.number().min(0).max(1).optional(),
+              offset: z.coerce.number().int().min(0).optional(),
+              load: z.enum(['load', 'domcontentloaded', 'networkidle']).optional(),
+              inline: boolInput.optional(),
+              async: boolInput.optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Invalid browser action parameters.',
+            };
+          const { inline, async: forceAsync, ...browserInput } = parsed.data;
+          return runWithJob(
+            '/browser',
+            async () => {
+              const result = await handlers.browserAction(browserInput);
+              if (result.imageBase64) {
+                const capture = await saveCapture(result.imageBase64);
+                const { imageBase64, ...rest } = result;
+                return {
+                  ok: true,
+                  ...rest,
+                  ...capture,
+                  ...(inline ? { imageBase64 } : {}),
+                };
+              }
+              return { ok: true, ...result };
+            },
+            { forceAsync, waitMs: 15_000 },
+          );
+        } catch (error) {
+          return toStructuredError(error, 'Browser action failed.');
+        }
+      },
+      { requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/file',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              op: z.enum(['write', 'mkdir', 'list', 'read', 'delete']).optional(),
+              path: z.string().trim().min(1).max(500),
+              text: z.string().max(1_000_000).optional(),
+              b64: z.string().max(7_000_000).optional(),
+              append: boolInput.optional(),
+              encoding: z.enum(['utf8', 'base64']).optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message:
+                'Provide path (e.g. Desktop/instinct/logo.png) and op=mkdir|list|read|delete or text/b64.',
+            };
+          const q = parsed.data;
+          const op = q.op ?? (q.b64 !== undefined || q.text !== undefined ? 'write' : 'read');
+          const result = await handlers.localFile({
+            op,
+            path: q.path,
+            text: q.text,
+            b64: q.b64,
+            append: q.append,
+            encoding: q.encoding,
+          });
+          return { ok: true, ...result };
+        } catch (error) {
+          return toStructuredError(error, 'File operation failed.');
+        }
+      },
+      { requireConnected: true, mutating: true, bodyLimit: 8 * 1024 * 1024 },
+    );
+
+    registerInstinctRoute(
+      '/upload/start',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              path: z.string().trim().min(1).max(500),
+              totalSize: z.coerce.number().int().min(0),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide path and non-negative integer totalSize.',
+            };
+          }
+          const maxTotalBytes = 100 * 1024 * 1024;
+          if (parsed.data.totalSize > maxTotalBytes) {
+            return {
+              ok: false,
+              error: 'file_too_large',
+              message: 'Upload totalSize exceeds 100 MB limit.',
+            };
+          }
+          const homeDir = dependencies.localFilesHome ?? homedir();
+          const target = await resolveSafeLocalPath(homeDir, parsed.data.path);
+          const sessionId = randomUUID();
+          const dirPath = join(uploadsDir, sessionId);
+          await mkdir(dirPath, { recursive: true, mode: 0o700 });
+          uploadSessions.set(sessionId, {
+            sessionId,
+            path: target.normalized,
+            absolutePath: target.absolute,
+            dirPath,
+            totalSize: parsed.data.totalSize,
+            receivedChunks: new Map(),
+            createdAtMs: nowFn(),
+          });
+          return {
+            ok: true,
+            sessionId,
+            path: target.normalized,
+            totalSize: parsed.data.totalSize,
+            maxChunkBytes: 2 * 1024 * 1024,
+          };
+        } catch (error) {
+          return toStructuredError(error, 'Could not start upload session.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/upload/chunk',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              sessionId: z.uuid(),
+              index: z.coerce.number().int().min(0).max(10_000),
+              b64: z.string().min(1),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide sessionId (UUID), integer index >= 0, and b64 payload.',
+            };
+          }
+          const session = uploadSessions.get(parsed.data.sessionId);
+          if (!session) {
+            return { ok: false, error: 'not_found', message: 'Upload session not found.' };
+          }
+          const bytes = decodeBase64Payload(parsed.data.b64);
+          const maxChunkBytes = 2 * 1024 * 1024;
+          if (bytes.length > maxChunkBytes) {
+            return {
+              ok: false,
+              error: 'file_too_large',
+              message: 'Chunk exceeds 2 MB limit.',
+            };
+          }
+          const chunkPath = join(
+            session.dirPath,
+            `chunk-${String(parsed.data.index).padStart(6, '0')}.bin`,
+          );
+          await writeFile(chunkPath, bytes, { mode: 0o600 });
+          session.receivedChunks.set(parsed.data.index, bytes.length);
+          return {
+            ok: true,
+            sessionId: session.sessionId,
+            index: parsed.data.index,
+            bytes: bytes.length,
+            receivedChunks: session.receivedChunks.size,
+          };
+        } catch (error) {
+          return toStructuredError(error, 'Could not write upload chunk.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true, bodyLimit: 4 * 1024 * 1024 },
+    );
+
+    registerInstinctRoute(
+      '/upload/finish',
+      async (request) => {
+        try {
+          const parsed = z.object({ sessionId: z.uuid() }).safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide sessionId (UUID).',
+            };
+          }
+          const session = uploadSessions.get(parsed.data.sessionId);
+          if (!session) {
+            return { ok: false, error: 'not_found', message: 'Upload session not found.' };
+          }
+          const indices = [...session.receivedChunks.keys()].sort((a, b) => a - b);
+          if (session.totalSize > 0 && indices.length === 0) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'No chunks uploaded for this session.',
+            };
+          }
+          for (let i = 0; i < indices.length; i++) {
+            if (indices[i] !== i) {
+              return {
+                ok: false,
+                error: 'invalid_request',
+                message: `Missing chunk at index ${i}.`,
+              };
+            }
+          }
+          const buffers: Buffer[] = [];
+          let assembledBytes = 0;
+          for (const idx of indices) {
+            const chunkPath = join(session.dirPath, `chunk-${String(idx).padStart(6, '0')}.bin`);
+            const buf = await readFile(chunkPath);
+            buffers.push(buf);
+            assembledBytes += buf.length;
+          }
+          if (assembledBytes !== session.totalSize) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: `Assembled size (${assembledBytes} bytes) does not match expected totalSize (${session.totalSize} bytes).`,
+            };
+          }
+          const assembled = Buffer.concat(buffers, assembledBytes);
+          const finalizeWrite = async () => {
+            await mkdir(dirname(session.absolutePath), { recursive: true });
+            const tempTarget = `${session.absolutePath}.nod-upload-${randomUUID()}`;
+            await writeFile(tempTarget, assembled);
+            await movePath(tempTarget, session.absolutePath);
+            uploadSessions.delete(session.sessionId);
+            await rm(session.dirPath, { recursive: true, force: true }).catch(() => {});
+            return {
+              ok: true,
+              sessionId: session.sessionId,
+              path: session.path,
+              bytes: assembledBytes,
+              chunks: indices.length,
+            };
+          };
+          if (requireControlApprovals) {
+            const exists = await stat(session.absolutePath)
+              .then(() => true)
+              .catch(() => false);
+            if (exists) {
+              const approval = await createControlApproval({
+                action: 'file_overwrite',
+                title: `Sobrescribir ${session.path}`,
+                detail: `Se solicitó sobrescribir ${session.path} (${assembledBytes} bytes) vía subida por chunks.`,
+                args: { path: session.path, bytes: assembledBytes },
+                execute: finalizeWrite,
+              });
+              return {
+                ok: false,
+                error: 'approval_required',
+                message: `Approval required to overwrite existing file ${session.path}.`,
+                approvalId: approval.id,
+                approval: {
+                  id: approval.id,
+                  action: approval.action,
+                  title: approval.title,
+                  detail: approval.detail,
+                  args: approval.args,
+                  status: approval.status,
+                  createdAt: approval.createdAt,
+                },
+              };
+            }
+          }
+          return await finalizeWrite();
+        } catch (error) {
+          return toStructuredError(error, 'Could not finish upload.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/exec',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              cmd: z.string().min(1).max(20_000),
+              async: boolInput.optional(),
+              waitMs: z.coerce.number().int().min(500).max(60_000).optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success)
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message:
+                'Provide cmd with mkdir, mv, cp, rm, or ls inside Desktop, Documents, Downloads, or Pictures.',
+            };
+          const q = parsed.data;
+          const homeDir = dependencies.localFilesHome ?? homedir();
+          const trimmedCmd = q.cmd.trim();
+          if (requireControlApprovals && /^rm\b/.test(trimmedCmd)) {
+            const approval = await createControlApproval({
+              action: 'file_delete',
+              title: `Ejecutar ${trimmedCmd}`,
+              detail: `Se solicitó ejecutar comando de borrado: ${trimmedCmd}`,
+              args: { cmd: trimmedCmd },
+              execute: async () => {
+                const res = await runRestrictedMacExec(homeDir, q.cmd);
+                return { ok: true, ...res };
+              },
+            });
+            return {
+              ok: false,
+              error: 'approval_required',
+              message: `Approval required before running "${trimmedCmd}".`,
+              approvalId: approval.id,
+              approval: {
+                id: approval.id,
+                action: approval.action,
+                title: approval.title,
+                detail: approval.detail,
+                args: approval.args,
+                status: approval.status,
+                createdAt: approval.createdAt,
+              },
+            };
+          }
+          return runWithJob(
+            '/exec',
+            async () => {
+              const result = await runRestrictedMacExec(homeDir, q.cmd);
+              return { ok: true, ...result };
+            },
+            { forceAsync: q.async, waitMs: q.waitMs ?? 15_000 },
+          );
+        } catch (error) {
+          return toStructuredError(error, 'Restricted file command failed.');
+        }
+      },
+      { requireConnected: true, mutating: true },
+    );
+
+    registerInstinctGet('/capture/:id', async (request, reply) => {
+      try {
+        const rawId = String((request.params as { id?: string }).id ?? '').replace(/\.png$/i, '');
+        const parsed = z.uuid().safeParse(rawId);
+        if (!parsed.success)
+          return { ok: false, error: 'invalid_request', message: 'Invalid capture id.' };
+        const filePath = join(capturesDir, `${parsed.data}.png`);
+        const data = await readFile(filePath);
+        reply.header('content-type', 'image/png');
+        return reply.send(data);
+      } catch {
+        return { ok: false, error: 'not_found', message: 'Capture not found.' };
+      }
+    });
+
+    registerInstinctGet('/next', async (request, reply) => {
+      reply.type('application/json; charset=utf-8');
+      try {
+        const parsed = z
+          .object({
+            timeout: z.coerce.number().min(0.1).max(60).default(20),
+            after: z.uuid().optional(),
+            afterSeq: z.coerce.number().int().min(0).optional(),
+            agentId: z.string().max(100).optional(),
+            botId: z.uuid().optional(),
+          })
+          .safeParse(request.query);
+        if (!parsed.success)
+          return {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid /next query parameters.',
+          };
+        const q = parsed.data;
+        const effectiveTimeoutSec = Math.min(q.timeout, 25);
+        const { callerName } = resolveCallerName(request);
+        const targetAgentId = q.agentId ?? q.botId ?? defaultAgentId;
+        const readSnapshot = async () => {
+          const [result, ctrl] = await Promise.all([
+            handlers.getMessages({
+              limit: 100,
+              agentId: targetAgentId,
+            }),
+            readControllerState(),
+          ]);
+          return {
+            threadId: result.threadId,
+            users: result.messages.filter((item) => item.role === 'user'),
+            ctrl,
+            activeController: {
+              connected: ctrl.connected,
+              id: ctrl.activeId,
+              name: ctrl.activeName,
+            },
+          };
+        };
+        const initial = await readSnapshot();
+        const initialAccess = evaluateControllerAccess('instinct', callerName, initial.ctrl);
+        if (!initialAccess.allowed) {
+          return {
+            ok: true,
+            timeout: true,
+            activeController: initial.activeController,
+          };
+        }
+        touchControllerHeartbeat(initial.ctrl, callerName || 'Instinct');
+        const startEpoch = controllerEpoch;
+        const startControllerId = initial.ctrl.activeId ?? 'default';
+        const startControllerName = initial.ctrl.activeName ?? 'default';
+        let baselineId = q.after;
+        const afterSeq = q.afterSeq;
+        if (afterSeq !== undefined || baselineId) {
+          const claimed = claimNextUnclaimedUserMessage(
+            initial.users,
+            { baselineId, afterSeq },
+            startControllerId,
+            startControllerName,
+            startEpoch,
+          );
+          if (claimed) {
+            return {
+              ok: true,
+              source: 'nod_app',
+              agentId: claimed.agentId,
+              agentName: claimed.agentName,
+              lastSeq: claimed.seq,
+              replyRoute: `POST /reply {"agentId":"${claimed.agentId}","replyToMessageId":"${claimed.id}","text":"<REPLY>"}`,
+              timeout: false,
+              threadId: claimed.threadId,
+              message: claimed,
+            };
+          }
+        } else {
+          baselineId = initial.users[initial.users.length - 1]?.id;
+        }
+        const deadline = Date.now() + Math.round(effectiveTimeoutSec * 1000);
+        return await new Promise<Record<string, unknown>>((resolveNext) => {
+          let settled = false;
+          let checking = false;
+          const finish = (payload: Record<string, unknown>) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeoutTimer);
+            clearInterval(pollTimer);
+            events.off('event', onEvent);
+            controllerEvents.off('change', onControllerChange);
+            reply.raw.off('close', onClose);
+            resolveNext(payload);
+          };
+          const onControllerChange = (nextCtrl: ControllerState) => {
+            finish({
+              ok: true,
+              timeout: true,
+              activeController: {
+                connected: nextCtrl.connected,
+                id: nextCtrl.activeId,
+                name: nextCtrl.activeName,
+              },
+            });
+          };
+          const check = async () => {
+            if (settled || checking) return;
+            checking = true;
+            try {
+              const latest = await readSnapshot();
+              const access = evaluateControllerAccess('instinct', callerName, latest.ctrl);
+              if (controllerEpoch !== startEpoch || !access.allowed) {
+                finish({
+                  ok: true,
+                  timeout: true,
+                  activeController: latest.activeController,
+                });
+                return;
+              }
+              if (latest.users.length > 0) {
+                const candidate = claimNextUnclaimedUserMessage(
+                  latest.users,
+                  { baselineId, afterSeq },
+                  startControllerId,
+                  startControllerName,
+                  startEpoch,
+                );
+                if (candidate) {
+                  finish({
+                    ok: true,
+                    source: 'nod_app',
+                    agentId: candidate.agentId,
+                    agentName: candidate.agentName,
+                    lastSeq: candidate.seq,
+                    replyRoute: `POST /reply {"agentId":"${candidate.agentId}","replyToMessageId":"${candidate.id}","text":"<REPLY>"}`,
+                    timeout: false,
+                    threadId: candidate.threadId,
+                    message: candidate,
+                  });
+                  return;
+                }
+              }
+            } catch {
+            } finally {
+              checking = false;
+            }
+            if (Date.now() >= deadline) finish({ ok: true, timeout: true });
+          };
+          const onEvent = () => {
+            void check();
+          };
+          const onClose = () => {
+            finish({ ok: true, timeout: true });
+          };
+          const timeoutTimer = setTimeout(
+            () => finish({ ok: true, timeout: true }),
+            Math.max(50, deadline - Date.now()),
+          );
+          const pollTimer = setInterval(() => void check(), 350);
+          events.on('event', onEvent);
+          controllerEvents.on('change', onControllerChange);
+          reply.raw.once('close', onClose);
+        });
+      } catch (error) {
+        return toStructuredError(error, 'Long poll failed.');
+      }
+    });
+
+    registerInstinctGet('/job/:jobId', async (request) => {
+      const parsed = z.object({ jobId: z.uuid() }).safeParse(request.params);
+      if (!parsed.success)
+        return { ok: false, error: 'invalid_request', message: 'Invalid jobId.' };
+      const job = asyncJobs.get(parsed.data.jobId);
+      if (!job) return { ok: false, error: 'not_found', message: 'Job not found.' };
+      return {
+        ok: true,
+        jobId: job.id,
+        route: job.route,
+        status: job.status,
+        startedAt: job.startedAt,
+        ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+        ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+        ...(job.result ? { result: job.result } : {}),
+        ...(job.error ? { error: job.error } : {}),
+      };
+    });
+
+    registerInstinctGet(
+      '/log',
+      async (request, reply) => {
+        const parsed = z
+          .object({
+            limit: z.coerce.number().int().min(1).max(500).default(50),
+            download: boolInput.optional(),
+          })
+          .safeParse(request.query);
+        const limit = parsed.success ? parsed.data.limit : 50;
+        const entries = requestLog.slice(-limit).reverse();
+        if (parsed.success && parsed.data.download) {
+          reply.header('Content-Disposition', 'attachment; filename="nod-audit-log.json"');
+        }
+        return {
+          ok: true,
+          exportedAt: new Date(nowFn()).toISOString(),
+          count: entries.length,
+          entries,
+        };
+      },
+      { log: false },
+    );
+
+    app.get('/api/agent/status', async () => {
+      const status = await handlers.getStatus();
+      return {
+        ok: true,
+        ...status,
+        routes: {
+          status: '/api/agent/status?token=<TOKEN>',
+          computer:
+            '/api/agent/computer?token=<TOKEN>&op=apps|windows|open|snapshot|find|screenshot|press|focus|select|set_value|type|key',
+          browser:
+            '/api/agent/browser?token=<TOKEN>&action=open|snapshot|click|fill|type|press|scroll|screenshot',
+          exec: '/api/agent/exec?token=<TOKEN>&cmd=<COMMAND>',
+          send: '/api/agent/send?token=<TOKEN>&text=<INSTRUCTION>&wait=true',
+          result: '/api/agent/result?token=<TOKEN>&turnId=<OPTIONAL_TURN_ID>&limit=20',
+          approvals: '/api/agent/approvals?token=<TOKEN>',
+          approve: '/api/agent/approve?token=<TOKEN>&approvalId=<ID>&approved=true',
+          stop: '/api/agent/stop?token=<TOKEN>&all=true',
+        },
+      };
+    });
+    app.get('/api/agent/computer', async (request, reply) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          op: z.enum([
+            'permissions',
+            'apps',
+            'windows',
+            'open',
+            'activate',
+            'snapshot',
+            'find',
+            'screenshot',
+            'press',
+            'click',
+            'move',
+            'hover',
+            'scroll',
+            'focus',
+            'select',
+            'set_value',
+            'type',
+            'key',
+          ]),
+          app: z.string().max(255).optional(),
+          bundle: z.string().max(255).optional(),
+          pid: z.coerce.number().int().positive().optional(),
+          window: z.string().max(200).optional(),
+          ref: z.string().max(80).optional(),
+          role: z.string().max(40).optional(),
+          text: z.string().max(100_000).optional(),
+          option: z.string().max(200).optional(),
+          keys: z.string().max(40).optional(),
+          x: z.coerce.number().min(0).max(20_000).optional(),
+          y: z.coerce.number().min(0).max(20_000).optional(),
+          path: z.string().max(4000).optional(),
+          durationMs: z.coerce.number().int().min(0).max(15_000).optional(),
+          steps: z.coerce.number().int().min(1).max(200).optional(),
+          clicks: z.coerce.number().int().min(1).max(3).optional(),
+          button: z.enum(['left', 'right']).optional(),
+          direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+          amount: z.coerce.number().int().min(1).max(100).optional(),
+          menu: z
+            .enum(['true', 'false'])
+            .transform((value) => value === 'true')
+            .optional(),
+        })
+        .parse(request.query);
+      try {
+        const result = await handlers.computerAction({
+          op: q.op,
+          app: q.app,
+          bundle: q.bundle,
+          pid: q.pid,
+          window: q.window,
+          ref: q.ref,
+          role: q.role,
+          text: q.text,
+          option: q.option,
+          keys: q.keys,
+          x: q.x,
+          y: q.y,
+          path: q.path,
+          durationMs: q.durationMs,
+          steps: q.steps,
+          clicks: q.clicks,
+          button: q.button,
+          direction: q.direction,
+          amount: q.amount,
+          menu: q.menu,
+        });
+        return {
+          ok: true,
+          ...result.data,
+          ...(result.imageBase64 ? { mimeType: 'image/png', imageBase64: result.imageBase64 } : {}),
+        };
+      } catch (error) {
+        return reply.code(400).send({
+          ok: false,
+          error: error instanceof Error ? error.message : 'Computer action failed.',
+        });
+      }
+    });
+    app.get('/api/agent/browser', async (request, reply) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          action: z.enum([
+            'open',
+            'snapshot',
+            'click',
+            'fill',
+            'type',
+            'press',
+            'scroll',
+            'select',
+            'check',
+            'uncheck',
+            'hover',
+            'back',
+            'forward',
+            'reload',
+            'tab_list',
+            'tab_switch',
+            'evaluate',
+            'wait',
+            'screenshot',
+          ]),
+          url: z.string().max(4000).optional(),
+          selector: z.string().max(500).optional(),
+          ref: z.string().max(500).optional(),
+          text: z.string().max(50_000).optional(),
+          value: z.string().max(50_000).optional(),
+          key: z.string().max(100).optional(),
+          script: z.string().max(50_000).optional(),
+          tabId: z.string().max(100).optional(),
+          direction: z.enum(['up', 'down']).optional(),
+          amount: z.coerce.number().int().min(1).max(10_000).optional(),
+          waitMs: z.coerce.number().int().min(1).max(60_000).optional(),
+          x: z.coerce.number().min(0).max(1).optional(),
+          y: z.coerce.number().min(0).max(1).optional(),
+          offset: z.coerce.number().int().min(0).optional(),
+          load: z.enum(['load', 'domcontentloaded', 'networkidle']).optional(),
+        })
+        .parse(request.query);
+      try {
+        const result = await handlers.browserAction({
+          action: q.action,
+          url: q.url,
+          selector: q.selector,
+          ref: q.ref,
+          text: q.text,
+          value: q.value,
+          key: q.key,
+          script: q.script,
+          tabId: q.tabId,
+          direction: q.direction,
+          amount: q.amount,
+          waitMs: q.waitMs,
+          x: q.x,
+          y: q.y,
+          offset: q.offset,
+          load: q.load,
+        });
+        return {
+          ok: true,
+          ...result,
+          ...(result.imageBase64 ? { mimeType: 'image/png' } : {}),
+        };
+      } catch (error) {
+        return reply.code(400).send({
+          ok: false,
+          error: error instanceof Error ? error.message : 'Browser action failed.',
+        });
+      }
+    });
+    app.get('/api/agent/exec', async (request, reply) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          cmd: z.string().min(1).max(20_000),
+          timeoutMs: z.coerce.number().int().min(1000).max(180_000).default(30_000),
+        })
+        .parse(request.query);
+      try {
+        const result = await handlers.workspaceExec({
+          command: q.cmd,
+          timeoutMs: q.timeoutMs,
+        });
+        return { ok: true, ...result };
+      } catch (error) {
+        return reply.code(400).send({
+          ok: false,
+          error: error instanceof Error ? error.message : 'Workspace execution failed.',
+        });
+      }
+    });
+    app.get('/api/agent/send', async (request, reply) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          text: z.string().trim().min(1).max(16_000),
+          botId: z.uuid().optional(),
+          replyToMessageId: z.uuid().optional(),
+          wait: z
+            .enum(['true', 'false'])
+            .transform((value) => value === 'true')
+            .default(true),
+          timeoutMs: z.coerce.number().int().min(1000).max(240_000).default(60_000),
+        })
+        .parse(request.query);
+      try {
+        const result = await handlers.sendInstruction({
+          text: q.text,
+          botId: q.botId,
+          replyToMessageId: q.replyToMessageId,
+          wait: q.wait,
+          timeoutMs: q.timeoutMs,
+        });
+        return { ok: true, ...result };
+      } catch (error) {
+        return reply.code(400).send({
+          ok: false,
+          error: error instanceof Error ? error.message : 'Instruction failed.',
+        });
+      }
+    });
+    app.get('/api/agent/result', async (request, reply) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          turnId: z.uuid().optional(),
+          botId: z.uuid().optional(),
+          limit: z.coerce.number().int().min(1).max(100).default(20),
+        })
+        .parse(request.query);
+      if (q.turnId) {
+        const detail = await handlers.getTurn(q.turnId);
+        if (!detail) return reply.code(404).send({ ok: false, error: 'Turn not found.' });
+        return { ok: true, ...detail };
+      }
+      const messages = await handlers.getMessages({ limit: q.limit, botId: q.botId });
+      const pendingApprovals = await handlers.listPendingApprovals();
+      return { ok: true, ...messages, pendingApprovals };
+    });
+    app.get('/api/agent/approvals', async () => ({
+      ok: true,
+      pendingApprovals: await handlers.listPendingApprovals(),
+    }));
+    app.get('/api/agent/approve', async (request, reply) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          approvalId: z.uuid(),
+          approved: z.enum(['true', 'false']).transform((value) => value === 'true'),
+          comment: z.string().trim().min(1).max(2000).optional(),
+        })
+        .parse(request.query);
+      try {
+        const result = await handlers.respondApproval({
+          approvalId: q.approvalId,
+          approved: q.approved,
+          comment: q.comment,
+        });
+        return { ok: true, ...result };
+      } catch (error) {
+        return reply.code(400).send({
+          ok: false,
+          error: error instanceof Error ? error.message : 'Approval update failed.',
+        });
+      }
+    });
+    app.get('/api/agent/stop', async (request) => {
+      const q = z
+        .object({
+          token: z.string().optional(),
+          botId: z.uuid().optional(),
+          all: z
+            .enum(['true', 'false'])
+            .transform((value) => value === 'true')
+            .optional(),
+        })
+        .parse(request.query);
+      return handlers.stopExecution({ botId: q.botId, all: q.all });
+    });
+    const mcpControlTools = new Set([
+      'nod_computer',
+      'nod_browser',
+      'nod_open_native_browser',
+      'nod_workspace_exec',
+      'nod_local_file',
+      'nod_send_instruction',
+      'nod_post_reply',
+      'nod_respond_approval',
+      'nod_stop',
+    ]);
+    app.route({
+      method: ['POST', 'GET', 'DELETE'],
+      url: '/api/mcp',
+      handler: async (request, reply) => {
+        const started = Date.now();
+        const { callerName, authenticatedAgentId } = resolveCallerName(request);
+        let toolName = '';
+        let rpcArgs: Record<string, unknown> = {};
+        if (request.method === 'POST' && request.body && typeof request.body === 'object') {
+          const rpc = request.body as {
+            id?: unknown;
+            method?: unknown;
+            params?: {
+              name?: unknown;
+              arguments?: Record<string, unknown>;
+              clientInfo?: { name?: unknown };
+            };
+          };
+          const initClientName =
+            rpc.method === 'initialize' && typeof rpc.params?.clientInfo?.name === 'string'
+              ? rpc.params.clientInfo.name.trim().slice(0, 60)
+              : '';
+          if (callerName) void registerVerifiedAgent(callerName).catch(() => {});
+          else if (initClientName) void registerVerifiedAgent(initClientName).catch(() => {});
+          toolName = typeof rpc.params?.name === 'string' ? rpc.params.name : '';
+          rpcArgs =
+            rpc.params?.arguments && typeof rpc.params.arguments === 'object'
+              ? rpc.params.arguments
+              : {};
+          const ctrlBefore = await readControllerState();
+          const access = evaluateControllerAccess('mcp', callerName, ctrlBefore);
+          if (access.allowed) {
+            touchControllerHeartbeat(ctrlBefore, callerName || 'mcp');
+          }
+          if (rpc.method === 'tools/call' && mcpControlTools.has(toolName) && !access.allowed) {
+            const agentId =
+              typeof rpcArgs.agentId === 'string'
+                ? rpcArgs.agentId
+                : typeof rpcArgs.botId === 'string'
+                  ? rpcArgs.botId
+                  : undefined;
+            const replyToMessageId =
+              typeof rpcArgs.replyToMessageId === 'string' ? rpcArgs.replyToMessageId : undefined;
+            const errorPayload = {
+              ok: false,
+              error: 'controller_not_active',
+              message: access.reason ?? 'Agent is not active in Nod HUD.',
+              disconnected: access.disconnected,
+              activeController: {
+                connected: access.connected,
+                id: access.activeId,
+                name: access.activeName,
+              },
+            };
+            recordRequestLog({
+              method: request.method,
+              route: `/api/mcp:${toolName}`,
+              tool: toolName,
+              statusCode: 200,
+              ok: false,
+              result: 'rejected',
+              durationMs: Date.now() - started,
+              event: 'controller_rejected',
+              ...(agentId ? { agentId } : {}),
+              ...(replyToMessageId ? { replyToMessageId } : {}),
+              activeController: access.connected ? access.activeName : null,
+              caller: callerName || 'mcp',
+              summary: JSON.stringify({
+                ...errorPayload,
+                tool: toolName,
+                ...(agentId ? { agentId } : {}),
+                ...(replyToMessageId ? { replyToMessageId } : {}),
+                caller: callerName || 'mcp',
+              }),
+            });
+            return reply.code(200).send({
+              jsonrpc: '2.0',
+              id: rpc.id ?? null,
+              result: {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify(errorPayload),
+                  },
+                ],
+              },
+            });
+          }
+        }
+        const ctx: McpRequestContext = {
+          channel: 'mcp',
+          route: toolName ? `/api/mcp:${toolName}` : '/api/mcp',
+          method: request.method,
+          callerName,
+          authenticatedAgentId,
+        };
+        reply.hijack();
+        await requestContext.run(ctx, () =>
+          adapter.handleHttp(request.raw, reply.raw, request.body),
+        );
+        if (toolName && !ctx.replyDeduplicated) {
+          const ctrlAfter = await readControllerState(true).catch(() => undefined);
+          const agentId =
+            typeof rpcArgs.agentId === 'string'
+              ? rpcArgs.agentId
+              : typeof rpcArgs.botId === 'string'
+                ? rpcArgs.botId
+                : undefined;
+          const replyToMessageId =
+            typeof rpcArgs.replyToMessageId === 'string' ? rpcArgs.replyToMessageId : undefined;
+          recordRequestLog({
+            method: request.method,
+            route: `/api/mcp:${toolName}`,
+            tool: toolName,
+            statusCode: reply.raw.statusCode || 200,
+            ok: !ctx.approvalCreated,
+            result: ctx.approvalCreated ? 'approval_required' : 'ok',
+            durationMs: Date.now() - started,
+            ...(ctx.approvalCreated ? { event: 'approval_required' } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(replyToMessageId ? { replyToMessageId } : {}),
+            activeController: ctrlAfter?.connected ? ctrlAfter.activeName : null,
+            caller: callerName || 'mcp',
+            summary: JSON.stringify({
+              tool: toolName,
+              ...(agentId ? { agentId } : {}),
+              ...(replyToMessageId ? { replyToMessageId } : {}),
+              ...(ctx.approvalCreated ? { approvalId: ctx.approvalCreated.approvalId } : {}),
+            }),
+          });
+        }
+      },
+    });
+  }
+
+  return {
+    handlers,
+    forwardOwnerMessage,
+    registerRoutes,
+    getMessageStatus,
+    listControlApprovals,
+    resolveControlApproval,
+    close: async () => {
+      serverClosed = true;
+      if (heartbeatWatchdog) {
+        clearInterval(heartbeatWatchdog);
+        heartbeatWatchdog = undefined;
+      }
+      if (controllerRetryTimer) {
+        clearTimeout(controllerRetryTimer);
+        controllerRetryTimer = undefined;
+      }
+      controllerWatcher?.close();
+      controllerWatcher = undefined;
+      controllerEvents.removeAllListeners();
+      for (const session of uploadSessions.values()) {
+        await rm(session.dirPath, { recursive: true, force: true }).catch(() => {});
+      }
+      uploadSessions.clear();
+      await adapter.close();
+    },
+  };
+}
