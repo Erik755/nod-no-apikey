@@ -4,6 +4,8 @@ _(Suggested subreddits: r/LocalLLaMA, r/mcp, r/n8n, r/macapps)_
 
 Original `n8n-io/nod` is a great open-source personal agent runtime, but it requires a metered LLM API key — and screenshot/browser loops burn through API credits fast. Plus, living in Mexico, desktop clients like Muse Desktop aren't available yet.
 
+Why I built it: in some places in Mexico, Muse Desktop doesn't work / isn't available, so I needed another way to connect my subscription agent to my Mac. I also use Instinct because, in my experience, it's unlimited and free.
+
 So I built **`nod-no-apikey`** (Apache-2.0): https://github.com/Erik755/nod-no-apikey
 
 ### How it works

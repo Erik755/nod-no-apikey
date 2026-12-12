@@ -7,15 +7,15 @@
 
 🇺🇸 [Read in English (`README.md`)](./README.md)
 
-<!-- DEMO_PLACEHOLDER: Inserta aquí el GIF demo de 30 segundos -->
-
-> **Demo (GIF de 30 segundos):** _Espacio reservado para el GIF de 30 segundos mostrando el selector flotante (Muse / Instinct), un mensaje en Nod sin API key y una acción local con aprobación previa._
+![Demo de 30 segundos: Nod con el HUD flotante de Muse](docs/assets/nod-demo.gif)
 
 ---
 
 ## ¿Por qué existe este fork? (Comparativa de costos)
 
-Usar un agente de _computer use_ con capturas de pantalla, árboles de interfaz y ciclos de varios pasos consume tokens muy rápido con APIs de pago por uso. Si ya pagas una suscripción económica —o vives en un país como México donde Muse Desktop aún no está disponible— `nod-no-apikey` te permite conectar tu agente en la nube directamente a tu equipo local a través de Nod.
+El motivo: en algunos lugares de México Muse Desktop no funciona / no está disponible, así que necesité otra vía para conectar mi agente por suscripción a mi Mac. También uso Instinct porque, en mi experiencia, es ilimitado y gratis.
+
+Usar un agente de _computer use_ con capturas de pantalla, árboles de interfaz y ciclos de varios pasos consume tokens muy rápido con APIs de pago por uso. Si ya pagas una suscripción económica —o vives en un lugar de México donde Muse Desktop no funciona / no está disponible— `nod-no-apikey` te permite conectar tu agente en la nube directamente a tu equipo local a través de Nod.
 
 | Concepto                           | API Key por uso (Nod original)                                        | Suscripción externa (`nod-no-apikey`)                                  |
 | ---------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- |

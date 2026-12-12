@@ -30,7 +30,9 @@ Si lo pruebas o quieres sumar soporte completo de Windows, PRs súper bienvenido
 
 ## Versión LinkedIn
 
-**Muse Desktop todavía no está disponible en México — así que conecté Muse e Instinct a Nod sin pagar API key por uso.**
+**En algunos lugares de México Muse Desktop no funciona / no está disponible — así que conecté Muse e Instinct a Nod sin pagar API key por uso.**
+
+El motivo: en algunos lugares de México Muse Desktop no funciona / no está disponible, así que necesité otra vía para conectar mi agente por suscripción a mi Mac. También uso Instinct porque, en mi experiencia, es ilimitado y gratis.
 
 Cuando pruebas agentes con _computer use_ real (capturas de pantalla, navegador, archivos locales), una API key por token se dispara rapidísimo. Y si ya pagas una suscripción en la nube, tiene todo el sentido aprovecharla como cerebro de tu equipo local.
 

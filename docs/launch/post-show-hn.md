@@ -8,6 +8,8 @@ I forked `n8n-io/nod` (Apache-2.0) to decouple its local execution runtime (macO
 
 Why: running computer-use agents with repeated screenshots and accessibility snapshots gets expensive fast on metered APIs, and some subscription desktop agents (like Muse Desktop) aren't available in Mexico yet.
 
+Why I built it: in some places in Mexico, Muse Desktop doesn't work / isn't available, so I needed another way to connect my subscription agent to my Mac. I also use Instinct because, in my experience, it's unlimited and free.
+
 With `nod-no-apikey`, Nod runs locally on `127.0.0.1:4310` (meant to be reached over Tailscale/VPN) with `llmReady: false` and exposes:
 
 - **Streamable HTTP MCP (`/api/mcp`)** with 17 tools + a **JSON HTTP API (`/api/instinct/*`)** using `Authorization: Bearer` per-agent tokens (with zero-downtime rotation and path tokens disabled).

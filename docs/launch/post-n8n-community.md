@@ -6,6 +6,8 @@ I love what the n8n team built with **Nod** (`n8n-io/nod`), especially its local
 
 The one blocker I kept running into was cost and regional access: driving multi-step computer-use loops with screenshots and UI trees burns through pay-per-use API credits quickly — and in Mexico, native desktop clients like Muse Desktop aren't available yet.
 
+Why I built it: in some places in Mexico, Muse Desktop doesn't work / isn't available, so I needed another way to connect my subscription agent to my Mac. I also use Instinct because, in my experience, it's unlimited and free.
+
 So I built an unofficial Apache-2.0 fork: **`nod-no-apikey`**
 🔗 https://github.com/Erik755/nod-no-apikey
 

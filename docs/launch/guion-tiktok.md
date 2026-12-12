@@ -1,6 +1,8 @@
 # Guion TikTok / Reels / Shorts (45–60 segundos)
 
-**Ángulo:** "Muse Desktop no está disponible en México — así conecté Muse e Instinct a Nod sin API key"
+**Ángulo:** "En algunos lugares de México Muse Desktop no funciona — así conecté Muse e Instinct a Nod sin API key"
+
+El motivo: en algunos lugares de México Muse Desktop no funciona / no está disponible, así que necesité otra vía para conectar mi agente por suscripción a mi Mac. También uso Instinct porque, en mi experiencia, es ilimitado y gratis.
 
 ---
 
@@ -43,7 +45,7 @@
 
 ### Descripción sugerida para el video
 
-Muse Desktop todavía no está disponible en México, así que armé `nod-no-apikey`: un fork open-source (Apache-2.0) de `n8n-io/nod` para conectar Muse, Instinct o cualquier agente MCP por suscripción sin pagar API key por uso.
+En algunos lugares de México Muse Desktop no funciona / no está disponible, así que armé `nod-no-apikey`: un fork open-source (Apache-2.0) de `n8n-io/nod` para conectar Muse, Instinct o cualquier agente MCP por suscripción sin pagar API key por uso.
 
 Repo: https://github.com/Erik755/nod-no-apikey
 Autor: Erik (https://github.com/Erik755)

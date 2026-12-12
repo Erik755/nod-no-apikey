@@ -7,15 +7,15 @@
 
 🇪🇸 [Leer en español (`README.es.md`)](./README.es.md)
 
-<!-- DEMO_PLACEHOLDER: Insert 30-second demo GIF here -->
-
-> **Demo (30-second GIF):** _Reserved slot for a 30-second walkthrough showing the floating HUD switcher (Muse / Instinct), sending a chat message without an API key, and executing a local action with an approval prompt._
+![30-second demo: Nod with the floating Muse HUD](docs/assets/nod-demo.gif)
 
 ---
 
 ## Why this fork? (Cost Comparison)
 
-Running an autonomous computer-use agent with screenshots, UI snapshots, and multi-step loops consumes tokens rapidly on pay-per-use APIs. If you already pay for a flat-rate subscription agent — or live in a region like Mexico where desktop apps such as Muse Desktop are not available yet — `nod-no-apikey` lets you plug your cloud agent directly into your local machine through Nod.
+Why I built it: in some places in Mexico, Muse Desktop doesn't work / isn't available, so I needed another way to connect my subscription agent to my Mac. I also use Instinct because, in my experience, it's unlimited and free.
+
+Running an autonomous computer-use agent with screenshots, UI snapshots, and multi-step loops consumes tokens rapidly on pay-per-use APIs. If you already pay for a flat-rate subscription agent, `nod-no-apikey` lets you plug your cloud agent directly into your local machine through Nod.
 
 | Dimension                         | Pay-per-use API Key (upstream Nod)                            | External Subscription Agent (`nod-no-apikey`)                       |
 | --------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------- |
