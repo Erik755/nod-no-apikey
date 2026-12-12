@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { BrowserWindow, ipcMain, screen } from 'electron';
+import { BrowserWindow, ipcMain, screen, systemPreferences } from 'electron';
 
 const collapsedSize = { width: 224, height: 44 };
 const expandedSize = { width: 304, height: 376 };
@@ -79,6 +79,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
   let lastRaw = '';
   let ipcRegistered = false;
   let disposed = false;
+  let spaceSubId;
 
   async function readRelay() {
     try {
@@ -252,6 +253,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       Math.min(bounds.y, area.y + area.height - target.height - 8),
     );
     win.setBounds({ x: Math.round(nextX), y: Math.round(nextY), ...target }, false);
+    applyFloatingBehavior(win);
   }
 
   async function savePosition() {
@@ -463,16 +465,36 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
 
   function applyFloatingBehavior(target) {
     if (!target || target.isDestroyed()) return;
-    target.setAlwaysOnTop(true, 'screen-saver');
+    target.setFullScreenable(false);
+    target.setAlwaysOnTop(true, 'screen-saver', 1);
     target.setVisibleOnAllWorkspaces(true, {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     });
   }
 
+  function registerSpaceObserver() {
+    if (process.platform !== 'darwin' || spaceSubId !== undefined) return;
+    if (typeof systemPreferences?.subscribeWorkspaceNotification !== 'function') return;
+    try {
+      spaceSubId = systemPreferences.subscribeWorkspaceNotification(
+        'NSWorkspaceActiveSpaceDidChangeNotification',
+        () => {
+          if (disposed || !win || win.isDestroyed()) return;
+          applyFloatingBehavior(win);
+          if (win.isVisible()) {
+            win.showInactive();
+            win.moveTop();
+          }
+        },
+      );
+    } catch {}
+  }
+
   async function show({ expandOnStart = false } = {}) {
     if (disposed) return;
     registerIpc();
+    registerSpaceObserver();
     const state = await readControllerState();
     const shouldExpand = Boolean(expandOnStart && !state.connected);
     if (shouldExpand) startupPicker = true;
@@ -480,6 +502,8 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       if (shouldExpand) applyWindowSize(true);
       applyFloatingBehavior(win);
       win.showInactive();
+      applyFloatingBehavior(win);
+      win.moveTop();
       await pushState(shouldExpand ? { _forceExpand: true } : {});
       return;
     }
@@ -499,7 +523,6 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       acceptFirstMouse: true,
       ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
       alwaysOnTop: true,
-      visibleOnAllWorkspaces: true,
       webPreferences: {
         partition: 'nod-agent-hud',
         preload: join(desktopRoot, 'preload', 'agent-hud.cjs'),
@@ -510,6 +533,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       },
     });
     applyFloatingBehavior(win);
+    win.on('show', () => applyFloatingBehavior(win));
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (event) => event.preventDefault());
     win.on('moved', () => {
@@ -524,7 +548,10 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
     await win.loadFile(join(desktopRoot, 'main', 'agent-hud.html'));
     if (disposed || !win || win.isDestroyed()) return;
     if (shouldExpand) applyWindowSize(true);
+    applyFloatingBehavior(win);
     win.showInactive();
+    applyFloatingBehavior(win);
+    win.moveTop();
     await pushState(shouldExpand ? { _forceExpand: true } : {});
 
     clearInterval(pollTimer);
@@ -541,6 +568,15 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
   function destroy() {
     disposed = true;
     clearInterval(pollTimer);
+    if (
+      spaceSubId !== undefined &&
+      typeof systemPreferences?.unsubscribeWorkspaceNotification === 'function'
+    ) {
+      try {
+        systemPreferences.unsubscribeWorkspaceNotification(spaceSubId);
+      } catch {}
+      spaceSubId = undefined;
+    }
     if (win && !win.isDestroyed()) win.destroy();
     win = undefined;
   }

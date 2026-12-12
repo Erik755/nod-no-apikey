@@ -58,6 +58,7 @@ body {
 }
 :root[data-desktop='true'] {
   --desktop-titlebar-height: 48px;
+  --desktop-resize-edge: 6px;
   --page-top: 12px;
   --window-controls-width: calc(
     100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)
@@ -68,11 +69,30 @@ body {
 }
 .desktop-titlebar {
   position: fixed;
-  inset: 0 0 auto;
-  height: var(--desktop-titlebar-height);
+  inset: var(--desktop-resize-edge, 6px) var(--desktop-resize-edge, 6px) auto;
+  height: calc(var(--desktop-titlebar-height) - var(--desktop-resize-edge, 6px));
   z-index: 20;
   -webkit-app-region: drag;
   user-select: none;
+}
+.desktop-resize-edge {
+  position: fixed;
+  z-index: 9999;
+  -webkit-app-region: no-drag;
+}
+.desktop-resize-edge-top {
+  inset: 0 0 auto;
+  height: var(--desktop-resize-edge, 6px);
+}
+.desktop-resize-edge-left {
+  inset: 0 auto auto 0;
+  width: var(--desktop-resize-edge, 6px);
+  height: 96px;
+}
+.desktop-resize-edge-right {
+  inset: 0 0 auto auto;
+  width: var(--desktop-resize-edge, 6px);
+  height: 96px;
 }
 :root[data-desktop='true'] .app-shell {
   height: 100dvh;

@@ -977,7 +977,14 @@ export function App({ sessionState }: { sessionState: ReturnType<typeof useSessi
   }, [sessionReady]);
   return (
     <>
-      {desktopSettingsAvailable() && <div className="desktop-titlebar" aria-hidden="true" />}
+      {desktopSettingsAvailable() && (
+        <>
+          <div className="desktop-titlebar" aria-hidden="true" />
+          <div className="desktop-resize-edge desktop-resize-edge-top" aria-hidden="true" />
+          <div className="desktop-resize-edge desktop-resize-edge-left" aria-hidden="true" />
+          <div className="desktop-resize-edge desktop-resize-edge-right" aria-hidden="true" />
+        </>
+      )}
       {updating ? (
         <SetupProgress title="Updating Nod…" description="Nod reopens when it’s done." />
       ) : /^\/privacy\/?$/.test(path) ? (
