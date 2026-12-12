@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { watch as watchDir, type FSWatcher } from 'node:fs';
+import { readFileSync, watch as watchDir, type FSWatcher } from 'node:fs';
 import {
   appendFile,
   cp as copyPath,
@@ -354,24 +354,112 @@ const jxaTypeScript = [
 ].join('\n');
 
 const macKeyCodes: Record<string, number> = {
+  a: 0,
+  s: 1,
+  d: 2,
+  f: 3,
+  h: 4,
+  g: 5,
+  z: 6,
+  x: 7,
+  c: 8,
+  v: 9,
+  b: 11,
+  q: 12,
+  w: 13,
+  e: 14,
+  r: 15,
+  y: 16,
+  t: 17,
+  '1': 18,
+  '2': 19,
+  '3': 20,
+  '4': 21,
+  '6': 22,
+  '5': 23,
+  '=': 24,
+  '9': 25,
+  '7': 26,
+  '-': 27,
+  '8': 28,
+  '0': 29,
+  ']': 30,
+  o: 31,
+  u: 32,
+  '[': 33,
+  i: 34,
+  p: 35,
   enter: 36,
   return: 36,
+  l: 37,
+  j: 38,
+  "'": 39,
+  k: 40,
+  ';': 41,
+  '\\': 42,
+  ',': 43,
+  '/': 44,
+  n: 45,
+  m: 46,
+  '.': 47,
   tab: 48,
   space: 49,
+  '`': 50,
   delete: 51,
   backspace: 51,
   escape: 53,
   esc: 53,
+  f5: 96,
+  f6: 97,
+  f7: 98,
+  f3: 99,
+  f8: 100,
+  f9: 101,
+  f11: 103,
+  f10: 109,
+  f12: 111,
+  home: 115,
+  pageup: 116,
+  forwarddelete: 117,
+  f4: 118,
+  end: 119,
+  f2: 120,
+  pagedown: 121,
+  f1: 122,
   left: 123,
   right: 124,
   down: 125,
   up: 126,
-  home: 115,
-  end: 119,
-  pageup: 116,
-  pagedown: 121,
-  forwarddelete: 117,
 };
+
+const jxaKeyScript = [
+  'ObjC.import("CoreGraphics");',
+  'function run(argv) {',
+  '  const code = parseInt(argv[0], 10);',
+  '  const modList = (argv[1] || "").split(",").filter(Boolean);',
+  '  const appName = argv[2] || "";',
+  '  if (appName) {',
+  '    try { Application(appName).activate(); delay(0.12); } catch (e) {}',
+  '  }',
+  '  let flags = 0;',
+  '  for (const mod of modList) {',
+  '    if (mod === "cmd") flags |= $.kCGEventFlagMaskCommand;',
+  '    else if (mod === "ctrl") flags |= $.kCGEventFlagMaskControl;',
+  '    else if (mod === "alt") flags |= $.kCGEventFlagMaskAlternate;',
+  '    else if (mod === "shift") flags |= $.kCGEventFlagMaskShift;',
+  '  }',
+  '  const down = $.CGEventCreateKeyboardEvent(null, code, true);',
+  '  const up = $.CGEventCreateKeyboardEvent(null, code, false);',
+  '  if (flags) {',
+  '    $.CGEventSetFlags(down, flags);',
+  '    $.CGEventSetFlags(up, flags);',
+  '  }',
+  '  $.CGEventPost($.kCGHIDEventTap, down);',
+  '  delay(0.02);',
+  '  $.CGEventPost($.kCGHIDEventTap, up);',
+  '  return "ok";',
+  '}',
+].join('\n');
 
 // Windows desktop input via PowerShell and user32, values passed via environment.
 async function runWindowsPowerShell(script: string, env: Record<string, string>, timeout = 15_000) {
@@ -651,37 +739,23 @@ async function runMacKey(input: { keys: string; app?: string }) {
   const mainKey = parts[parts.length - 1]!;
   const mods: string[] = [];
   for (const mod of parts.slice(0, -1)) {
-    if (mod === 'cmd' || mod === 'command' || mod === 'meta') mods.push('command down');
-    else if (mod === 'ctrl' || mod === 'control') mods.push('control down');
-    else if (mod === 'alt' || mod === 'opt' || mod === 'option') mods.push('option down');
-    else if (mod === 'shift') mods.push('shift down');
+    if (mod === 'cmd' || mod === 'command' || mod === 'meta') mods.push('cmd');
+    else if (mod === 'ctrl' || mod === 'control') mods.push('ctrl');
+    else if (mod === 'alt' || mod === 'opt' || mod === 'option') mods.push('alt');
+    else if (mod === 'shift') mods.push('shift');
     else throw new Error(`Unsupported modifier: ${mod}`);
   }
-  const usingClause = mods.length ? ` using {${mods.join(', ')}}` : '';
   const code = macKeyCodes[mainKey];
-  const actionLine =
-    code !== undefined
-      ? `    key code ${code}${usingClause}`
-      : mainKey.length === 1
-        ? `    keystroke (item 1 of argv)${usingClause}`
-        : undefined;
-  if (!actionLine) throw new Error(`Unsupported key: ${mainKey}`);
-  const script = [
-    'on run argv',
-    '  set appName to item 2 of argv',
-    '  if appName is not "" then',
-    '    tell application appName to activate',
-    '    delay 0.15',
-    '  end if',
-    '  tell application "System Events"',
-    actionLine,
-    '  end tell',
-    'end run',
-  ].join('\n');
-  await execFileAsync('/usr/bin/osascript', ['-e', script, mainKey, input.app ?? ''], {
-    timeout: 10_000,
-    maxBuffer: 64 * 1024,
-  });
+  if (code === undefined) throw new Error(`Unsupported key: ${mainKey}`);
+  await execFileAsync(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', '-e', jxaKeyScript, String(code), mods.join(','), input.app ?? ''],
+    {
+      timeout: 10_000,
+      killSignal: 'SIGKILL',
+      maxBuffer: 64 * 1024,
+    },
+  );
 }
 
 async function sendDefaultRelay(input: {
@@ -1102,7 +1176,59 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   };
   const messageClaims = new Map<string, MessageClaim>();
   const messageStatuses = new Map<string, McpMessageStatusRecord>();
+  const seqRootDir = dependencies.dataRoot ?? defaultDataRoot;
+  const seqStateFile = join(seqRootDir, 'mcp-seq.json');
   const conversationSeq = new Map<string, { next: number; byId: Map<string, number> }>();
+  let seqPersistTimer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const rawSeq = readFileSync(seqStateFile, 'utf8');
+    const parsedSeq = JSON.parse(rawSeq) as Record<
+      string,
+      { next?: unknown; byId?: Record<string, unknown> }
+    >;
+    if (parsedSeq && typeof parsedSeq === 'object') {
+      for (const [agentKey, saved] of Object.entries(parsedSeq)) {
+        if (!saved || typeof saved !== 'object') continue;
+        const byId = new Map<string, number>();
+        let maxSeen = 0;
+        if (saved.byId && typeof saved.byId === 'object') {
+          for (const [id, num] of Object.entries(saved.byId)) {
+            if (typeof num === 'number' && Number.isInteger(num) && num >= 1) {
+              byId.set(id, num);
+              if (num > maxSeen) maxSeen = num;
+            }
+          }
+        }
+        const savedNext =
+          typeof saved.next === 'number' && Number.isInteger(saved.next) && saved.next >= 1
+            ? saved.next
+            : 1;
+        conversationSeq.set(agentKey, { next: Math.max(savedNext, maxSeen + 1), byId });
+      }
+    }
+  } catch {}
+
+  function scheduleSeqPersist() {
+    if (seqPersistTimer || serverClosed) return;
+    seqPersistTimer = setTimeout(() => {
+      seqPersistTimer = undefined;
+      const serialized: Record<string, { next: number; byId: Record<string, number> }> = {};
+      for (const [agentKey, bucket] of conversationSeq.entries()) {
+        const entries = [...bucket.byId.entries()].slice(-2000);
+        serialized[agentKey] = {
+          next: bucket.next,
+          byId: Object.fromEntries(entries),
+        };
+      }
+      void mkdir(seqRootDir, { recursive: true, mode: 0o700 })
+        .then(() =>
+          writeFile(seqStateFile, `${JSON.stringify(serialized, null, 2)}\n`, { mode: 0o600 }),
+        )
+        .catch(() => {});
+    }, 50);
+    seqPersistTimer.unref?.();
+  }
   const replyLocks = new Map<string, Promise<void>>();
   const controllerEvents = new EventEmitter();
   controllerEvents.setMaxListeners(100);
@@ -1158,6 +1284,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     const seq = bucket.next;
     bucket.next += 1;
     bucket.byId.set(msgId, seq);
+    if (bucket.byId.size > 2500) {
+      const oldestId = bucket.byId.keys().next().value;
+      if (oldestId) bucket.byId.delete(oldestId);
+    }
+    scheduleSeqPersist();
     return seq;
   }
 
@@ -2972,6 +3103,25 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         history,
       };
       await writeControllerState(timedOut, 'heartbeat_watchdog');
+      const relay = await readRelaySettings().catch(() => undefined);
+      if (relay?.enabled) {
+        const targets = resolveRelayTargets(relay);
+        if (targets.length) {
+          void dispatchRelayTargets({
+            targets,
+            subject: `[Nod] En pausa por inactividad: ${state.activeName ?? state.activeId}`,
+            text: [
+              'Origen: nod_app',
+              'Evento: pausa',
+              'Motivo: heartbeat_timeout',
+              `Agente: ${state.activeName ?? state.activeId}`,
+              `Hora: ${nowIso}`,
+              `Estado: en pausa tras ${Math.round(heartbeatTimeoutMs / 1000)}s sin heartbeat`,
+            ].join('\n'),
+            bypassCooldown: true,
+          }).catch(() => {});
+        }
+      }
       return timedOut;
     } finally {
       enforcingHeartbeat = false;
@@ -3616,85 +3766,78 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     text: string;
     bypassCooldown?: boolean;
   }) {
-    const results: Array<{
-      channel: McpRelayChannel;
-      recipient: string;
-      ok: boolean;
-      grouped?: boolean;
-      error?: string;
-    }> = [];
-    for (const target of input.targets) {
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const cooldownMs = target.channel === 'email' ? emailRelayCooldownMs : 0;
-      const lastSent = lastRelaySentByChannel[target.channel];
-      if (
-        !input.bypassCooldown &&
-        cooldownMs > 0 &&
-        lastSent > 0 &&
-        nowMs - lastSent < cooldownMs
-      ) {
-        recordRequestLog({
-          method: 'INTERNAL',
-          route: `/relay/${target.channel}`,
-          statusCode: 200,
-          ok: true,
-          durationMs: 0,
-          summary: JSON.stringify({ grouped: true, cooldownMs }),
-        });
-        results.push({ ...target, ok: true, grouped: true });
-        continue;
-      }
-      const started = Date.now();
-      try {
-        await sendRelay({
-          channel: target.channel,
-          recipient: target.recipient,
-          subject: input.subject,
-          text: input.text,
-        });
-        lastRelaySentByChannel[target.channel] = Date.now();
-        recordRequestLog({
-          method: 'INTERNAL',
-          route: `/relay/${target.channel}`,
-          statusCode: 200,
-          ok: true,
-          durationMs: Date.now() - started,
-          summary: JSON.stringify({
+    return await Promise.all(
+      input.targets.map(async (target) => {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const cooldownMs = target.channel === 'email' ? emailRelayCooldownMs : 0;
+        const lastSent = lastRelaySentByChannel[target.channel];
+        if (
+          !input.bypassCooldown &&
+          cooldownMs > 0 &&
+          lastSent > 0 &&
+          nowMs - lastSent < cooldownMs
+        ) {
+          recordRequestLog({
+            method: 'INTERNAL',
+            route: `/relay/${target.channel}`,
+            statusCode: 200,
             ok: true,
+            durationMs: 0,
+            summary: JSON.stringify({ grouped: true, cooldownMs }),
+          });
+          return { ...target, ok: true, grouped: true };
+        }
+        const started = Date.now();
+        try {
+          await sendRelay({
             channel: target.channel,
             recipient: target.recipient,
-          }),
-        });
-        await mkdir(rootDir, { recursive: true, mode: 0o700 });
-        await writeFile(
-          relayStatusFile,
-          `${JSON.stringify({ ok: true, at: nowIso, channel: target.channel, recipient: target.recipient }, null, 2)}\n`,
-          { mode: 0o600 },
-        ).catch(() => {});
-        results.push({ ...target, ok: true });
-      } catch (error) {
-        const rawMessage =
-          error instanceof Error ? error.message : 'Could not forward message to external agent.';
-        const safeMessage = redactTokenText(rawMessage);
-        recordRequestLog({
-          method: 'INTERNAL',
-          route: `/relay/${target.channel}`,
-          statusCode: 500,
-          ok: false,
-          durationMs: Date.now() - started,
-          summary: JSON.stringify({ ok: false, error: safeMessage }),
-        });
-        await mkdir(rootDir, { recursive: true, mode: 0o700 }).catch(() => {});
-        await writeFile(
-          relayStatusFile,
-          `${JSON.stringify({ ok: false, at: nowIso, channel: target.channel, recipient: target.recipient, error: safeMessage }, null, 2)}\n`,
-          { mode: 0o600 },
-        ).catch(() => {});
-        results.push({ ...target, ok: false, error: safeMessage });
-      }
-    }
-    return results;
+            subject: input.subject,
+            text: input.text,
+          });
+          lastRelaySentByChannel[target.channel] = Date.now();
+          recordRequestLog({
+            method: 'INTERNAL',
+            route: `/relay/${target.channel}`,
+            statusCode: 200,
+            ok: true,
+            durationMs: Date.now() - started,
+            summary: JSON.stringify({
+              ok: true,
+              channel: target.channel,
+              recipient: target.recipient,
+            }),
+          });
+          await mkdir(rootDir, { recursive: true, mode: 0o700 });
+          await writeFile(
+            relayStatusFile,
+            `${JSON.stringify({ ok: true, at: nowIso, channel: target.channel, recipient: target.recipient }, null, 2)}\n`,
+            { mode: 0o600 },
+          ).catch(() => {});
+          return { ...target, ok: true };
+        } catch (error) {
+          const rawMessage =
+            error instanceof Error ? error.message : 'Could not forward message to external agent.';
+          const safeMessage = redactTokenText(rawMessage);
+          recordRequestLog({
+            method: 'INTERNAL',
+            route: `/relay/${target.channel}`,
+            statusCode: 500,
+            ok: false,
+            durationMs: Date.now() - started,
+            summary: JSON.stringify({ ok: false, error: safeMessage }),
+          });
+          await mkdir(rootDir, { recursive: true, mode: 0o700 }).catch(() => {});
+          await writeFile(
+            relayStatusFile,
+            `${JSON.stringify({ ok: false, at: nowIso, channel: target.channel, recipient: target.recipient, error: safeMessage }, null, 2)}\n`,
+            { mode: 0o600 },
+          ).catch(() => {});
+          return { ...target, ok: false, error: safeMessage };
+        }
+      }),
+    );
   }
 
   async function forwardOwnerMessage(input: {
@@ -4209,6 +4352,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           ok: true,
           connected: state.connected,
           ...controllerPresence(state),
+          heartbeatAutoDisconnect,
+          heartbeatTimeoutMs,
           activeId: state.activeId,
           activeName: state.activeName,
           source: state.source,
@@ -5773,6 +5918,10 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     resolveControlApproval,
     close: async () => {
       serverClosed = true;
+      if (seqPersistTimer) {
+        clearTimeout(seqPersistTimer);
+        seqPersistTimer = undefined;
+      }
       if (heartbeatWatchdog) {
         clearInterval(heartbeatWatchdog);
         heartbeatWatchdog = undefined;

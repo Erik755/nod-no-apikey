@@ -17,62 +17,43 @@ Why I built it: in some places in Mexico, Muse Desktop doesn't work / isn't avai
 
 Running an autonomous computer-use agent with screenshots, UI snapshots, and multi-step loops consumes tokens rapidly on pay-per-use APIs. If you already pay for a flat-rate subscription agent, `nod-no-apikey` lets you plug your cloud agent directly into your local machine through Nod.
 
-| Dimension                         | Pay-per-use API Key (upstream Nod)                            | External Subscription Agent (`nod-no-apikey`)                       |
-| --------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------- |
-| **Billing model**                 | Metered per input/output token (vision + retries add up fast) | Flat monthly subscription you already pay                           |
-| **Typical heavy automation cost** | Variable and can scale quickly with screenshots & loops (illustrative)            | Predictable fixed subscription                                      |
-| **LLM API key inside Nod**        | Required                                                      | **Not required (`llmReady: false` works natively)**                 |
-| **Multi-agent switching**         | Single configured model                                       | **Live Floating HUD switcher** between Muse, Instinct, Claude, etc. |
-| **Regional availability**         | Depends on API billing                                        | Works anywhere your cloud agent supports MCP or HTTP                |
+| Dimension                         | Pay-per-use API Key (upstream Nod)                                     | External Subscription Agent (`nod-no-apikey`)                       |
+| --------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| **Billing model**                 | Metered per input/output token (vision + retries add up fast)          | Flat monthly subscription you already pay                           |
+| **Typical heavy automation cost** | Variable and can scale quickly with screenshots & loops (illustrative) | Predictable fixed subscription                                      |
+| **LLM API key inside Nod**        | Required                                                               | **Not required (`llmReady: false` works natively)**                 |
+| **Multi-agent switching**         | Single configured model                                                | **Live Floating HUD switcher** between Muse, Instinct, Claude, etc. |
+| **Regional availability**         | Depends on API billing                                                 | Works anywhere your cloud agent supports MCP or HTTP                |
 
 ---
 
-## Quick Start (3 Steps)
+## One-Command Install (macOS & Linux)
 
-### Step 1 — Clone & install
-
-Requires **Node.js 24+** and **pnpm 10+**.
+Everything in **one command** — automatically ensures Node.js 24+ and pnpm 10+, clones/updates the repo, installs workspace + Electron desktop dependencies, creates `.env` with a fresh 256-bit `NOD_MCP_TOKEN`, downloads PostgreSQL binaries, builds the web & desktop UI, and launches Nod Desktop (with the Floating HUD, Computer Use, Skills, and Mail/iMessage relay):
 
 ```bash
-git clone https://github.com/Erik755/nod-no-apikey.git
-cd nod-no-apikey
-pnpm install
-cp .env.example .env
+curl -fsSL https://raw.githubusercontent.com/Erik755/nod-no-apikey/main/scripts/install.sh | bash
 ```
 
-### Step 2 — Generate your own Bearer token
-
-Generate a strong 256-bit token and set `NOD_MCP_TOKEN` in `.env` (once running, you can also issue dedicated per-agent tokens via `POST /api/mcp/agent-tokens/rotate`):
+If you already cloned the repo locally, run the same full setup in one line from inside it:
 
 ```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+chmod +x scripts/install.sh && ./scripts/install.sh
 ```
 
-Paste the generated value into `.env`:
+> **Note:** On macOS, to preserve granted Accessibility / Screen Recording / Automation permissions across local `.app` rebuilds, create a self-signed Code Signing certificate named `Nod Local Dev` in Keychain Access (or pass `NOD_LOCAL_SIGN_IDENTITY="Your Cert"`). `build-app.mjs` detects it automatically instead of ad-hoc signing.
 
-```env
-NOD_MCP_TOKEN=replace-with-your-generated-token
-```
+### Connect your cloud agent (Muse, Instinct, Claude, etc.)
 
-> Never put tokens in URL paths (`/api/instinct/{token}/*` is rejected with `token_in_path_deprecated`). Always send tokens via the `Authorization: Bearer` header.
-
-### Step 3 — Start Nod and connect your agent
-
-```bash
-pnpm run dev
-```
-
-Open **Settings → MCP Agent** inside Nod to copy the ready-to-paste setup for your client, exposing port `4310` only over a private HTTPS tunnel (such as Tailscale or a private VPN):
-
-- **MCP clients (Muse, Claude, Codex, Cursor, etc.):**
-  - Endpoint: `https://your-private-tunnel-host/api/mcp`
-  - Transport: **Streamable HTTP**
-  - Header: `Authorization: Bearer YOUR_AGENT_TOKEN`
-  - Optional header: `X-Agent-Name: Muse`
-- **HTTP JSON clients:**
-  - Base URL: `https://your-private-tunnel-host/api/instinct`
-  - Header: `Authorization: Bearer YOUR_AGENT_TOKEN`
-  - Minimal public health check (`ok` + version only): `GET https://your-private-tunnel-host/health`
+1. Expose port `4310` over a **private fixed HTTPS URL** with Tailscale (one command):
+   ```bash
+   tailscale funnel --bg 4310
+   ```
+2. Open **Settings → MCP Agent** inside Nod to copy your ready-to-paste config and Bearer token:
+   - **MCP clients (Muse, Claude, Codex, Cursor, etc.):** `https://your-tailscale-host/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, optional `X-Agent-Name: Muse`).
+   - **HTTP JSON clients (Instinct, custom scripts):** `https://your-tailscale-host/api/instinct` (`Authorization: Bearer <token>`; minimal public health check at `GET /health`).
+   - **Never put tokens in URL paths** (`/api/instinct/{token}/*` is rejected with `token_in_path_deprecated`).
+3. Configure optional **Email (Mail.app)**, **iMessage**, or **Both** notifications independently in **Settings → MCP Agent** (with a one-click **Send test** button; iMessage sends immediately, while Email groups notices on a 5-minute window).
 
 ---
 
@@ -90,7 +71,7 @@ flowchart LR
   L --> A["Pending Approval Gate"]
 ```
 
-- **MCP Streamable HTTP + HTTP JSON API:** 17 MCP tools on `/api/mcp` and JSON endpoints on `/api/instinct/*` (`POST` with JSON body for mutations; legacy `GET` kept for compatibility with `Deprecation: true` header and flagged in `/log`).
+- **MCP Streamable HTTP + HTTP JSON API:** 19 MCP tools on `/api/mcp` (including built-in skills `nod_list_skills` / `nod_get_skill` with `macos-navigation` for MacBook desktop navigation) and JSON endpoints on `/api/instinct/*` (`POST` with JSON body for mutations; legacy `GET` kept for compatibility with `Deprecation: true` header and flagged in `/log`).
 - **Server-side exclusive `activeController` lock:** Only the single agent currently selected in Nod's Floating HUD (`connected: true`) can post replies or execute desktop, browser, or file operations. Calls from any inactive agent return `{ "ok": false, "error": "controller_not_active", "message": "..." }` with zero side effects.
 - **Anti-duplicate & real-time long-poll:**
   - `nod_post_reply` / `POST /reply` are idempotent by `(agentId, replyToMessageId)`: concurrent duplicates return `{ "ok": true, "deduplicated": true, "messageId": "..." }` without creating a second message.
@@ -105,7 +86,7 @@ flowchart LR
 
 | Capability                         | MCP Tool (`/api/mcp`)                        | HTTP Endpoint (`/api/instinct/*`, Bearer auth)          |
 | ---------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
-| Health (minimal: `ok` + version)                | —                                            | `GET /health`                                           |
+| Health (minimal: `ok` + version)   | —                                            | `GET /health`                                           |
 | Status & capabilities              | `nod_status`                                 | `GET /status`                                           |
 | Controller & history               | `nod_status`                                 | `GET /controller`                                       |
 | Heartbeat                          | `nod_heartbeat`                              | `POST /heartbeat`                                       |
@@ -114,6 +95,7 @@ flowchart LR
 | Long-poll (`afterSeq` / `after`)   | `nod_wait_message`                           | `GET /next?agentId=nod&afterSeq=0&timeout=20`           |
 | Idempotent reply                   | `nod_post_reply`                             | `POST /reply` (`{ agentId, replyToMessageId, text }`)   |
 | Desktop control                    | `nod_computer`                               | `POST /computer`                                        |
+| Built-in MacBook & Nod skills      | `nod_list_skills`, `nod_get_skill`           | `GET /skills`, `GET /skill?name=macos-navigation`       |
 | Chromium browser                   | `nod_browser`                                | `POST /browser`                                         |
 | Native browser (system audio)      | `nod_open_native_browser`                    | `POST /open-native-browser` (`{ url }`)                 |
 | Safe local files                   | `nod_local_file`                             | `POST /file`                                            |
@@ -153,6 +135,7 @@ All errors follow a consistent structured format:
     1. Mail/Messages relay notifications are macOS-only; on Windows the relay returns a clear error — use an email channel instead.
     2. Desktop Accessibility and Screen Recording permission prompts are macOS-specific.
     3. Interactive coordinate input and native-browser opening on Windows are implemented but not yet verified on a real Windows desktop (CI covers install, build, and the MCP test suite).
+
 ---
 
 ## Verification & Tests

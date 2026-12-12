@@ -264,9 +264,27 @@ if (signing) {
     }
   }
 } else {
+  let localSignIdentity = process.env.NOD_LOCAL_SIGN_IDENTITY?.trim() || '';
+  if (!localSignIdentity) {
+    try {
+      const identities = await run('/usr/bin/security', [
+        'find-identity',
+        '-v',
+        '-p',
+        'codesigning',
+      ]);
+      if (/"Nod Local Dev"/.test(identities)) localSignIdentity = 'Nod Local Dev';
+    } catch {}
+  }
+  const signTarget = localSignIdentity || '-';
+  if (localSignIdentity) {
+    console.log(
+      `Signing local build with stable Keychain identity "${localSignIdentity}" (preserves macOS TCC permissions across rebuilds).`,
+    );
+  }
   await run(
     '/usr/bin/codesign',
-    ['--force', '--deep', '--sign', '-', '--preserve-metadata=entitlements', application],
+    ['--force', '--deep', '--sign', signTarget, '--preserve-metadata=entitlements', application],
     { timeout: 10 * 60_000 },
   );
   await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', application]);

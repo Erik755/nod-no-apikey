@@ -17,62 +17,43 @@ El motivo: en algunos lugares de México Muse Desktop no funciona / no está dis
 
 Usar un agente de _computer use_ con capturas de pantalla, árboles de interfaz y ciclos de varios pasos consume tokens muy rápido con APIs de pago por uso. Si ya pagas una suscripción económica —o vives en un lugar de México donde Muse Desktop no funciona / no está disponible— `nod-no-apikey` te permite conectar tu agente en la nube directamente a tu equipo local a través de Nod.
 
-| Concepto                           | API Key por uso (Nod original)                                        | Suscripción externa (`nod-no-apikey`)                                  |
-| ---------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| **Modelo de cobro**                | Por token de entrada/salida (capturas y reintentos disparan el costo) | Suscripción mensual fija que ya pagas                                  |
-| **Costo en automatización diaria** | Variable e impredecible; escala rápido con capturas y ciclos (ejemplo ilustrativo)                         | Costo fijo predecible                                                  |
-| **API key dentro de Nod**          | Obligatoria                                                           | **No requerida (`llmReady: false` funciona nativamente)**              |
-| **Múltiples agentes**              | Un solo modelo configurado                                            | **Selector en vivo (HUD flotante)** entre Muse, Instinct, Claude, etc. |
-| **Disponibilidad regional**        | Sujeta a facturación de API                                           | Funciona desde cualquier país donde tengas acceso a tu agente          |
+| Concepto                           | API Key por uso (Nod original)                                                     | Suscripción externa (`nod-no-apikey`)                                  |
+| ---------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| **Modelo de cobro**                | Por token de entrada/salida (capturas y reintentos disparan el costo)              | Suscripción mensual fija que ya pagas                                  |
+| **Costo en automatización diaria** | Variable e impredecible; escala rápido con capturas y ciclos (ejemplo ilustrativo) | Costo fijo predecible                                                  |
+| **API key dentro de Nod**          | Obligatoria                                                                        | **No requerida (`llmReady: false` funciona nativamente)**              |
+| **Múltiples agentes**              | Un solo modelo configurado                                                         | **Selector en vivo (HUD flotante)** entre Muse, Instinct, Claude, etc. |
+| **Disponibilidad regional**        | Sujeta a facturación de API                                                        | Funciona desde cualquier país donde tengas acceso a tu agente          |
 
 ---
 
-## Instalación en 3 pasos
+## Instalación en 1 solo comando (macOS y Linux)
 
-### Paso 1 — Clonar e instalar
-
-Requiere **Node.js 24+** y **pnpm 10+**.
+Todo en **un solo comando** — verifica/instala Node.js 24+ y pnpm 10+, clona o actualiza el repo, instala las dependencias del workspace y de la app de escritorio Electron, crea `.env` con un `NOD_MCP_TOKEN` de 256 bits, descarga los binarios de PostgreSQL, compila la interfaz web y de escritorio y arranca la app de Nod (con HUD flotante, Computer Use, skills de MacBook y notificaciones por Mail/iMessage):
 
 ```bash
-git clone https://github.com/Erik755/nod-no-apikey.git
-cd nod-no-apikey
-pnpm install
-cp .env.example .env
+curl -fsSL https://raw.githubusercontent.com/Erik755/nod-no-apikey/main/scripts/install.sh | bash
 ```
 
-### Paso 2 — Generar tu propio token Bearer
-
-Genera un token aleatorio de 256 bits y colócalo en `.env` como `NOD_MCP_TOKEN` (una vez activo, también puedes emitir tokens dedicados por agente con `POST /api/mcp/agent-tokens/rotate`):
+Si ya clonaste el repositorio localmente, corre el mismo instalador completo desde la carpeta:
 
 ```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+chmod +x scripts/install.sh && ./scripts/install.sh
 ```
 
-Pega el valor generado en `.env`:
+> **Nota sobre permisos en macOS:** para que macOS conserve los permisos de Accesibilidad, Grabación de pantalla y Automatización entre recompilaciones locales de `Nod.app`, crea un certificado local autofirmado de _Code Signing_ llamado `Nod Local Dev` en Acceso a Llaveros (o define `NOD_LOCAL_SIGN_IDENTITY="Tu Certificado"`). `build-app.mjs` lo detecta automáticamente en lugar de usar firma ad-hoc.
 
-```env
-NOD_MCP_TOKEN=reemplaza-con-tu-token-generado
-```
+### Conecta tu agente en la nube (Muse, Instinct, Claude, etc.)
 
-> Nunca pongas tokens en la URL (`/api/instinct/{token}/*` se rechaza con `token_in_path_deprecated`). Envíalos siempre en el header `Authorization: Bearer`.
-
-### Paso 3 — Arrancar Nod y conectar tu agente
-
-```bash
-pnpm run dev
-```
-
-Abre **Settings → MCP Agent** dentro de Nod para copiar la configuración lista para pegar, exponiendo el puerto `4310` únicamente por un túnel HTTPS privado (como Tailscale o VPN):
-
-- **Clientes MCP (Muse, Claude, Codex, Cursor, etc.):**
-  - URL: `https://tu-tunel-privado/api/mcp`
-  - Transporte: **Streamable HTTP**
-  - Header: `Authorization: Bearer TU_TOKEN_DE_AGENTE`
-  - Header opcional: `X-Agent-Name: Muse`
-- **Clientes HTTP JSON:**
-  - URL base: `https://tu-tunel-privado/api/instinct`
-  - Header: `Authorization: Bearer TU_TOKEN_DE_AGENTE`
-  - Salud pública mínima (solo `ok` + versión): `GET https://tu-tunel-privado/health`
+1. Expón el puerto `4310` con una **URL HTTPS fija y privada** usando Tailscale (un solo comando):
+   ```bash
+   tailscale funnel --bg 4310
+   ```
+2. Abre **Settings → MCP Agent** dentro de Nod para copiar la configuración lista para pegar y tu token Bearer:
+   - **Clientes MCP (Muse, Claude, Codex, Cursor, etc.):** `https://tu-tunel-tailscale/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, opcional `X-Agent-Name: Muse`).
+   - **Clientes HTTP JSON (Instinct, scripts propios):** `https://tu-tunel-tailscale/api/instinct` (`Authorization: Bearer <token>`; salud pública mínima en `GET /health`).
+   - **Nunca pongas tokens en la URL** (`/api/instinct/{token}/*` se rechaza con `token_in_path_deprecated`).
+3. Configura de forma independiente **Email (Mail.app)**, **iMessage** o **Both (ambos)** en **Settings → MCP Agent** (con botón **Send test** de prueba inmediata; iMessage envía cada mensaje al instante y Email agrupa en ventana de 5 minutos).
 
 ---
 
@@ -90,7 +71,7 @@ flowchart LR
   L --> A["Aprobación Humana Pendiente"]
 ```
 
-- **MCP Streamable HTTP + API HTTP:** 17 herramientas MCP en `/api/mcp` y API JSON en `/api/instinct/*` (`POST` con JSON para mutaciones; `GET` se conserva por compatibilidad con header `Deprecation: true` y marcado `deprecated` en `/log`).
+- **MCP Streamable HTTP + API HTTP:** 19 herramientas MCP en `/api/mcp` (incluyendo skills integradas `nod_list_skills` / `nod_get_skill` con `macos-navigation` para navegar y hacer tareas de escritorio en MacBook) y API JSON en `/api/instinct/*` (`POST` con JSON para mutaciones; `GET` se conserva por compatibilidad con header `Deprecation: true` y marcado `deprecated` en `/log`).
 - **Control exclusivo por `activeController`:** solo el agente seleccionado en el HUD flotante (`connected: true`) puede responder o ejecutar acciones de escritorio, navegador o archivos. Cualquier otro agente recibe `{ "ok": false, "error": "controller_not_active", "message": "..." }` sin efectos secundarios.
 - **Anti-duplicados y long-poll confiable:**
   - Idempotencia por `(agentId, replyToMessageId)` en `nod_post_reply` y `/reply` (`deduplicated: true` si ya existe respuesta).
@@ -121,6 +102,7 @@ flowchart LR
     1. Los avisos por Mail/Messages son exclusivos de macOS; en Windows el relay devuelve un error claro — usa un canal de correo.
     2. Los permisos de Accesibilidad y Grabación de pantalla son específicos de macOS.
     3. La entrada por coordenadas y el navegador nativo en Windows están implementados pero no verificados en un escritorio Windows real (CI cubre instalación, build y la suite MCP).
+
 ---
 
 ## Verificación y pruebas
