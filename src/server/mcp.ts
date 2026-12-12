@@ -78,6 +78,7 @@ import { events, refresh } from './events.ts';
 import { activeThread, resetThread, stopSignal, stopThread, submitUserMessage } from './thread.ts';
 
 export type McpRelayChannel = 'email' | 'imessage';
+export type McpRelayMode = McpRelayChannel | 'both';
 
 export type McpErrorCode =
   | 'controller_not_active'
@@ -189,14 +190,41 @@ const iMessageScript = [
   '  set targetBuddy to item 1 of argv',
   '  set msgText to item 2 of argv',
   '  tell application "Messages"',
-  '    set targetAccount to missing value',
+  '    set sentMsg to false',
   '    try',
-  '      set targetAccount to 1st account whose service type = iMessage',
+  '      repeat with c in chats',
+  '        try',
+  '          set cid to id of c',
+  '          if cid ends with (";-;" & targetBuddy) then',
+  '            send msgText to c',
+  '            set sentMsg to true',
+  '            exit repeat',
+  '          end if',
+  '        end try',
+  '      end repeat',
   '    end try',
-  '    if targetAccount is missing value then',
-  '      set targetAccount to 1st account whose service type = SMS',
+  '    if not sentMsg then',
+  '      set imsgAcc to missing value',
+  '      set smsAcc to missing value',
+  '      set rcsAcc to missing value',
+  '      repeat with a in accounts',
+  '        try',
+  '          set srvType to service type of a',
+  '          if srvType is iMessage and imsgAcc is missing value then',
+  '            set imsgAcc to a',
+  '          else if srvType is SMS and smsAcc is missing value then',
+  '            set smsAcc to a',
+  '          else if srvType is RCS and rcsAcc is missing value then',
+  '            set rcsAcc to a',
+  '          end if',
+  '        end try',
+  '      end repeat',
+  '      set targetAccount to imsgAcc',
+  '      if targetAccount is missing value then set targetAccount to smsAcc',
+  '      if targetAccount is missing value then set targetAccount to rcsAcc',
+  '      if targetAccount is missing value then error "No iMessage, SMS, or RCS account available in Messages.app"',
+  '      send msgText to participant targetBuddy of targetAccount',
   '    end if',
-  '    send msgText to participant targetBuddy of targetAccount',
   '  end tell',
   'end run',
 ].join('\n');
@@ -674,7 +702,9 @@ async function sendDefaultRelay(input: {
     );
     return;
   }
-  await execFileAsync('/usr/bin/osascript', ['-e', iMessageScript, input.recipient, input.text], {
+  const targetHandle = normalizeImessageHandle(input.recipient);
+  if (!targetHandle) throw new Error('Provide a valid iMessage phone number or Apple ID.');
+  await execFileAsync('/usr/bin/osascript', ['-e', iMessageScript, targetHandle, input.text], {
     timeout: 15_000,
     maxBuffer: 256 * 1024,
   });
@@ -685,6 +715,13 @@ function normalizeRelayRecipient(value: string) {
     .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
     .slice(0, 160);
+}
+
+function normalizeImessageHandle(value: string) {
+  const clean = normalizeRelayRecipient(value);
+  if (!clean || clean.includes('@')) return clean;
+  const digits = clean.replace(/[\s().-]+/g, '');
+  return digits || clean;
 }
 
 const runtimeSkillsDir = fileURLToPath(new URL('../runtime/skills', import.meta.url));
@@ -738,6 +775,11 @@ async function readRuntimeSkill(name: string): Promise<McpSkillDetail> {
 
 function inferRelayChannel(channel: unknown, recipient: string): McpRelayChannel {
   if (channel === 'email' || channel === 'imessage') return channel;
+  return recipient.includes('@') ? 'email' : 'imessage';
+}
+
+function inferRelayMode(channel: unknown, recipient: string): McpRelayMode {
+  if (channel === 'email' || channel === 'imessage' || channel === 'both') return channel;
   return recipient.includes('@') ? 'email' : 'imessage';
 }
 
@@ -3002,7 +3044,14 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           activeName: name,
           source: 'external_mcp',
           updatedAt: now,
-          profiles: [{ id, name, channel: relay.channel, recipient: relay.recipient }],
+          profiles: [
+            {
+              id,
+              name,
+              channel: relay.channel === 'imessage' ? 'imessage' : 'email',
+              recipient: relay.recipient,
+            },
+          ],
           history: [],
         };
       } else if (config.llmReady) {
@@ -3393,7 +3442,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
 
   async function readRelaySettings(): Promise<{
     enabled: boolean;
-    channel: McpRelayChannel;
+    channel: McpRelayMode;
     recipient: string;
     emailRecipient: string;
     imessageRecipient: string;
@@ -3428,12 +3477,17 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             : '';
       const imessageRecipient =
         typeof parsed.imessageRecipient === 'string'
-          ? normalizeRelayRecipient(parsed.imessageRecipient)
+          ? normalizeImessageHandle(parsed.imessageRecipient)
           : !hasSplitFields && legacyRecipient && !legacyRecipient.includes('@')
-            ? legacyRecipient
+            ? normalizeImessageHandle(legacyRecipient)
             : '';
-      const channel = inferRelayChannel(parsed.channel, legacyRecipient || emailRecipient);
-      const recipient = channel === 'email' ? emailRecipient : imessageRecipient;
+      const channel = inferRelayMode(parsed.channel, legacyRecipient || emailRecipient);
+      const recipient =
+        channel === 'imessage'
+          ? imessageRecipient
+          : channel === 'email'
+            ? emailRecipient
+            : emailRecipient || imessageRecipient;
       return {
         enabled: parsed.enabled === true,
         channel,
@@ -3538,8 +3592,104 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     };
   }
 
-  let lastRelaySentAtMs = 0;
+  const lastRelaySentByChannel: Record<McpRelayChannel, number> = { email: 0, imessage: 0 };
   const relayCooldownMs = 5 * 60 * 1000;
+
+  function resolveRelayTargets(relay: {
+    channel: McpRelayMode;
+    emailRecipient: string;
+    imessageRecipient: string;
+  }): Array<{ channel: McpRelayChannel; recipient: string }> {
+    const targets: Array<{ channel: McpRelayChannel; recipient: string }> = [];
+    if ((relay.channel === 'email' || relay.channel === 'both') && relay.emailRecipient) {
+      targets.push({ channel: 'email', recipient: relay.emailRecipient });
+    }
+    if ((relay.channel === 'imessage' || relay.channel === 'both') && relay.imessageRecipient) {
+      targets.push({ channel: 'imessage', recipient: relay.imessageRecipient });
+    }
+    return targets;
+  }
+
+  async function dispatchRelayTargets(input: {
+    targets: Array<{ channel: McpRelayChannel; recipient: string }>;
+    subject: string;
+    text: string;
+    bypassCooldown?: boolean;
+  }) {
+    const results: Array<{
+      channel: McpRelayChannel;
+      recipient: string;
+      ok: boolean;
+      grouped?: boolean;
+      error?: string;
+    }> = [];
+    for (const target of input.targets) {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const lastSent = lastRelaySentByChannel[target.channel];
+      if (!input.bypassCooldown && lastSent > 0 && nowMs - lastSent < relayCooldownMs) {
+        recordRequestLog({
+          method: 'INTERNAL',
+          route: `/relay/${target.channel}`,
+          statusCode: 200,
+          ok: true,
+          durationMs: 0,
+          summary: JSON.stringify({ grouped: true, cooldownMs: relayCooldownMs }),
+        });
+        results.push({ ...target, ok: true, grouped: true });
+        continue;
+      }
+      const started = Date.now();
+      try {
+        await sendRelay({
+          channel: target.channel,
+          recipient: target.recipient,
+          subject: input.subject,
+          text: input.text,
+        });
+        lastRelaySentByChannel[target.channel] = Date.now();
+        recordRequestLog({
+          method: 'INTERNAL',
+          route: `/relay/${target.channel}`,
+          statusCode: 200,
+          ok: true,
+          durationMs: Date.now() - started,
+          summary: JSON.stringify({
+            ok: true,
+            channel: target.channel,
+            recipient: target.recipient,
+          }),
+        });
+        await mkdir(rootDir, { recursive: true, mode: 0o700 });
+        await writeFile(
+          relayStatusFile,
+          `${JSON.stringify({ ok: true, at: nowIso, channel: target.channel, recipient: target.recipient }, null, 2)}\n`,
+          { mode: 0o600 },
+        ).catch(() => {});
+        results.push({ ...target, ok: true });
+      } catch (error) {
+        const rawMessage =
+          error instanceof Error ? error.message : 'Could not forward message to external agent.';
+        const safeMessage = redactTokenText(rawMessage);
+        recordRequestLog({
+          method: 'INTERNAL',
+          route: `/relay/${target.channel}`,
+          statusCode: 500,
+          ok: false,
+          durationMs: Date.now() - started,
+          summary: JSON.stringify({ ok: false, error: safeMessage }),
+        });
+        await mkdir(rootDir, { recursive: true, mode: 0o700 }).catch(() => {});
+        await writeFile(
+          relayStatusFile,
+          `${JSON.stringify({ ok: false, at: nowIso, channel: target.channel, recipient: target.recipient, error: safeMessage }, null, 2)}\n`,
+          { mode: 0o600 },
+        ).catch(() => {});
+        results.push({ ...target, ok: false, error: safeMessage });
+      }
+    }
+    return results;
+  }
 
   async function forwardOwnerMessage(input: {
     threadId: string;
@@ -3549,22 +3699,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     attachments?: Array<{ name: string; mimeType: string }>;
   }) {
     const relay = await readRelaySettings();
-    if (!relay.enabled || !relay.recipient) return;
+    const targets = resolveRelayTargets(relay);
+    if (!relay.enabled || !targets.length) return;
     const text = input.text.trim();
     if (!text) return;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    if (lastRelaySentAtMs > 0 && nowMs - lastRelaySentAtMs < relayCooldownMs) {
-      recordRequestLog({
-        method: 'INTERNAL',
-        route: `/relay/${relay.channel}`,
-        statusCode: 200,
-        ok: true,
-        durationMs: 0,
-        summary: JSON.stringify({ grouped: true, cooldownMs: relayCooldownMs }),
-      });
-      return;
-    }
+    const nowIso = new Date().toISOString();
     const agent = await resolveAgentTarget(undefined, input.botId).catch(() => ({
       botId: input.botId ?? null,
       agentId: input.botId ?? defaultAgentId,
@@ -3582,49 +3721,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       'Mensaje:',
       text,
     ];
-    const subject = '[Nod] Nuevo mensaje';
-    const started = Date.now();
-    try {
-      await sendRelay({
-        channel: relay.channel,
-        recipient: relay.recipient,
-        subject,
-        text: lines.join('\n'),
-      });
-      lastRelaySentAtMs = Date.now();
-      recordRequestLog({
-        method: 'INTERNAL',
-        route: `/relay/${relay.channel}`,
-        statusCode: 200,
-        ok: true,
-        durationMs: Date.now() - started,
-        summary: JSON.stringify({ ok: true, channel: relay.channel, recipient: relay.recipient }),
-      });
-      await mkdir(rootDir, { recursive: true, mode: 0o700 });
-      await writeFile(
-        relayStatusFile,
-        `${JSON.stringify({ ok: true, at: nowIso, channel: relay.channel, recipient: relay.recipient }, null, 2)}\n`,
-        { mode: 0o600 },
-      ).catch(() => {});
-    } catch (error) {
-      const rawMessage =
-        error instanceof Error ? error.message : 'Could not forward message to external agent.';
-      const safeMessage = redactTokenText(rawMessage);
-      recordRequestLog({
-        method: 'INTERNAL',
-        route: `/relay/${relay.channel}`,
-        statusCode: 500,
-        ok: false,
-        durationMs: Date.now() - started,
-        summary: JSON.stringify({ ok: false, error: safeMessage }),
-      });
-      await mkdir(rootDir, { recursive: true, mode: 0o700 }).catch(() => {});
-      await writeFile(
-        relayStatusFile,
-        `${JSON.stringify({ ok: false, at: nowIso, channel: relay.channel, recipient: relay.recipient, error: safeMessage }, null, 2)}\n`,
-        { mode: 0o600 },
-      ).catch(() => {});
-    }
+    await dispatchRelayTargets({
+      targets,
+      subject: '[Nod] Nuevo mensaje',
+      text: lines.join('\n'),
+    });
   }
 
   function instinctTurnStatus(status: string, pendingApprovals: McpPendingApproval[]) {
@@ -3654,7 +3755,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           publicUrl: z.string().max(500).optional(),
           tunnelToken: z.string().max(4000).optional(),
           relayEnabled: z.boolean().optional(),
-          relayChannel: z.enum(['email', 'imessage']).optional(),
+          relayChannel: z.enum(['email', 'imessage', 'both']).optional(),
           relayRecipient: z.string().max(160).optional(),
           relayEmailRecipient: z.string().max(160).optional(),
           relayImessageRecipient: z.string().max(160).optional(),
@@ -3703,11 +3804,16 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               : current.emailRecipient;
         const nextImessageRecipient =
           body.relayImessageRecipient !== undefined
-            ? normalizeRelayRecipient(body.relayImessageRecipient)
+            ? normalizeImessageHandle(body.relayImessageRecipient)
             : legacyInput !== undefined && nextChannel === 'imessage'
-              ? legacyInput
+              ? normalizeImessageHandle(legacyInput)
               : current.imessageRecipient;
-        const nextRecipient = nextChannel === 'email' ? nextEmailRecipient : nextImessageRecipient;
+        const nextRecipient =
+          nextChannel === 'imessage'
+            ? nextImessageRecipient
+            : nextChannel === 'email'
+              ? nextEmailRecipient
+              : nextEmailRecipient || nextImessageRecipient;
         const next = {
           enabled: body.relayEnabled ?? current.enabled,
           channel: nextChannel,
@@ -3718,8 +3824,44 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         await writeFile(relayFile, `${JSON.stringify(next, null, 2)}\n`, {
           mode: 0o600,
         });
+        lastRelaySentByChannel.email = 0;
+        lastRelaySentByChannel.imessage = 0;
       }
       return buildInfo();
+    });
+    app.post('/api/mcp/relay-test', async (request) => {
+      const body = z
+        .object({
+          channel: z.enum(['email', 'imessage', 'both']).optional(),
+          text: z.string().trim().min(1).max(500).optional(),
+        })
+        .strict()
+        .parse(request.body ?? {});
+      const relay = await readRelaySettings();
+      const mode = body.channel ?? relay.channel;
+      const targets = resolveRelayTargets({ ...relay, channel: mode });
+      if (!targets.length) {
+        return {
+          ok: false,
+          error: 'invalid_request',
+          message: 'Configure an email address or iMessage recipient first.',
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const results = await dispatchRelayTargets({
+        targets,
+        subject: '[Nod] Prueba de notificación',
+        text:
+          body.text ??
+          `Origen: nod_app\nEvento: prueba\nHora: ${nowIso}\nMensaje: Prueba de notificación desde Nod.`,
+        bypassCooldown: true,
+      });
+      const allOk = results.every((item) => item.ok);
+      return {
+        ok: allOk,
+        results,
+        info: await buildInfo(),
+      };
     });
     app.post('/api/mcp/rotate-token', async () => {
       const fresh = randomBytes(32).toString('base64url');

@@ -26,14 +26,41 @@ const connectMessagesScript = [
   '  set targetBuddy to item 1 of argv',
   '  set msgText to item 2 of argv',
   '  tell application "Messages"',
-  '    set targetAccount to missing value',
+  '    set sentMsg to false',
   '    try',
-  '      set targetAccount to 1st account whose service type = iMessage',
+  '      repeat with c in chats',
+  '        try',
+  '          set cid to id of c',
+  '          if cid ends with (";-;" & targetBuddy) then',
+  '            send msgText to c',
+  '            set sentMsg to true',
+  '            exit repeat',
+  '          end if',
+  '        end try',
+  '      end repeat',
   '    end try',
-  '    if targetAccount is missing value then',
-  '      set targetAccount to 1st account whose service type = SMS',
+  '    if not sentMsg then',
+  '      set imsgAcc to missing value',
+  '      set smsAcc to missing value',
+  '      set rcsAcc to missing value',
+  '      repeat with a in accounts',
+  '        try',
+  '          set srvType to service type of a',
+  '          if srvType is iMessage and imsgAcc is missing value then',
+  '            set imsgAcc to a',
+  '          else if srvType is SMS and smsAcc is missing value then',
+  '            set smsAcc to a',
+  '          else if srvType is RCS and rcsAcc is missing value then',
+  '            set rcsAcc to a',
+  '          end if',
+  '        end try',
+  '      end repeat',
+  '      set targetAccount to imsgAcc',
+  '      if targetAccount is missing value then set targetAccount to smsAcc',
+  '      if targetAccount is missing value then set targetAccount to rcsAcc',
+  '      if targetAccount is missing value then error "No iMessage, SMS, or RCS account available"',
+  '      send msgText to participant targetBuddy of targetAccount',
   '    end if',
-  '    send msgText to participant targetBuddy of targetAccount',
   '  end tell',
   'end run',
 ].join('\n');
@@ -62,7 +89,7 @@ function inferNameFromRecipient(recipient) {
 }
 
 function inferChannel(recipient, explicit) {
-  if (explicit === 'email' || explicit === 'imessage') return explicit;
+  if (explicit === 'email' || explicit === 'imessage' || explicit === 'both') return explicit;
   return String(recipient || '').includes('@') ? 'email' : 'imessage';
 }
 
@@ -125,28 +152,43 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
     }
   }
 
+  function cleanImessageHandle(value) {
+    const clean = cleanRecipient(value);
+    if (!clean || clean.includes('@')) return clean;
+    const compact = clean.replace(/[\s().-]+/g, '');
+    return compact || clean;
+  }
+
   async function writeRelay(next) {
     const current = await readRelay();
-    const channel = inferChannel(
-      next?.recipient || current.recipient,
-      next?.channel ?? current.channel,
-    );
+    const keepUserChannel =
+      next?.preserveChannel &&
+      (current.channel === 'both' ||
+        (current.channel === 'imessage' && Boolean(current.imessageRecipient)));
+    const channel = keepUserChannel
+      ? current.channel
+      : inferChannel(next?.recipient || current.recipient, next?.channel ?? current.channel);
     const emailRecipient =
       next?.emailRecipient !== undefined
         ? cleanRecipient(next.emailRecipient)
-        : next?.recipient !== undefined && channel === 'email'
+        : next?.recipient !== undefined && (next?.channel ?? channel) === 'email'
           ? cleanRecipient(next.recipient)
           : current.emailRecipient;
     const imessageRecipient =
       next?.imessageRecipient !== undefined
-        ? cleanRecipient(next.imessageRecipient)
-        : next?.recipient !== undefined && channel === 'imessage'
-          ? cleanRecipient(next.recipient)
-          : current.imessageRecipient;
+        ? cleanImessageHandle(next.imessageRecipient)
+        : next?.recipient !== undefined && (next?.channel ?? channel) === 'imessage'
+          ? cleanImessageHandle(next.recipient)
+          : cleanImessageHandle(current.imessageRecipient);
     const payload = {
       enabled: next?.enabled !== undefined ? Boolean(next.enabled) : current.enabled,
       channel,
-      recipient: channel === 'email' ? emailRecipient : imessageRecipient,
+      recipient:
+        channel === 'imessage'
+          ? imessageRecipient
+          : channel === 'email'
+            ? emailRecipient
+            : emailRecipient || imessageRecipient,
       emailRecipient,
       imessageRecipient,
     };
@@ -229,10 +271,14 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       ...(base ? [`URL base: ${base}`] : []),
       'Estado: conectado y activo manejando el equipo (usar Authorization: Bearer)',
     ].join('\n');
+    const targetAddr =
+      profile.channel === 'email'
+        ? cleanRecipient(profile.recipient)
+        : cleanImessageHandle(profile.recipient);
     const args =
       profile.channel === 'email'
-        ? ['-e', connectMailScript, profile.recipient, `[Nod] Conectado: ${profile.name}`, body]
-        : ['-e', connectMessagesScript, profile.recipient, body];
+        ? ['-e', connectMailScript, targetAddr, `[Nod] Conectado: ${profile.name}`, body]
+        : ['-e', connectMessagesScript, targetAddr, body];
     return await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
         const safeError = error
@@ -278,10 +324,14 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       `Hora: ${nowIso}`,
       'Estado: en pausa (deja de vigilar Nod y sigue funcionando normal hasta nuevo aviso)',
     ].join('\n');
+    const targetAddr =
+      profile.channel === 'email'
+        ? cleanRecipient(profile.recipient)
+        : cleanImessageHandle(profile.recipient);
     const args =
       profile.channel === 'email'
-        ? ['-e', connectMailScript, profile.recipient, subject, body]
-        : ['-e', connectMessagesScript, profile.recipient, body];
+        ? ['-e', connectMailScript, targetAddr, subject, body]
+        : ['-e', connectMessagesScript, targetAddr, body];
     return await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 12_000, maxBuffer: 256 * 1024 }, (error) => {
         resolveDone(!error);
@@ -445,6 +495,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
         enabled: Boolean(profile.recipient),
         channel: profile.channel,
         recipient: profile.recipient,
+        preserveChannel: true,
       });
       if (prevProfile?.recipient) {
         void sendStandbyNotification(prevProfile, 'pausa').catch(() => {});
@@ -492,6 +543,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
         enabled: Boolean(profile.recipient),
         channel: profile.channel,
         recipient: profile.recipient,
+        preserveChannel: true,
       });
       if (prevProfile?.recipient) {
         void sendStandbyNotification(prevProfile, 'pausa').catch(() => {});

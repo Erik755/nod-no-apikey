@@ -1015,9 +1015,9 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
       relayImessageRecipient: string;
     };
     assert.equal(patchRelayBothJson.relayChannel, 'imessage');
-    assert.equal(patchRelayBothJson.relayRecipient, '+1 (555) 010-9999');
+    assert.equal(patchRelayBothJson.relayRecipient, '+15550109999');
     assert.equal(patchRelayBothJson.relayEmailRecipient, 'agent@example.com');
-    assert.equal(patchRelayBothJson.relayImessageRecipient, '+1 (555) 010-9999');
+    assert.equal(patchRelayBothJson.relayImessageRecipient, '+15550109999');
 
     const switchBackToEmail = await fetch(`http://127.0.0.1:${port}/api/mcp/info`, {
       method: 'PATCH',
@@ -1038,7 +1038,7 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     assert.equal(switchBackJson.relayChannel, 'email');
     assert.equal(switchBackJson.relayRecipient, 'agent@example.com');
     assert.equal(switchBackJson.relayEmailRecipient, 'agent@example.com');
-    assert.equal(switchBackJson.relayImessageRecipient, '+1 (555) 010-9999');
+    assert.equal(switchBackJson.relayImessageRecipient, '+15550109999');
     assert.equal(patchRelayJson.relayEnabled, true);
     assert.equal(patchRelayJson.relayChannel, 'email');
     assert.equal(patchRelayJson.relayRecipient, 'agent@example.com');

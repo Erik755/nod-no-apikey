@@ -1887,14 +1887,41 @@ const startupMessagesScript = [
   '  set targetBuddy to item 1 of argv',
   '  set msgText to item 2 of argv',
   '  tell application "Messages"',
-  '    set targetAccount to missing value',
+  '    set sentMsg to false',
   '    try',
-  '      set targetAccount to 1st account whose service type = iMessage',
+  '      repeat with c in chats',
+  '        try',
+  '          set cid to id of c',
+  '          if cid ends with (";-;" & targetBuddy) then',
+  '            send msgText to c',
+  '            set sentMsg to true',
+  '            exit repeat',
+  '          end if',
+  '        end try',
+  '      end repeat',
   '    end try',
-  '    if targetAccount is missing value then',
-  '      set targetAccount to 1st account whose service type = SMS',
+  '    if not sentMsg then',
+  '      set imsgAcc to missing value',
+  '      set smsAcc to missing value',
+  '      set rcsAcc to missing value',
+  '      repeat with a in accounts',
+  '        try',
+  '          set srvType to service type of a',
+  '          if srvType is iMessage and imsgAcc is missing value then',
+  '            set imsgAcc to a',
+  '          else if srvType is SMS and smsAcc is missing value then',
+  '            set smsAcc to a',
+  '          else if srvType is RCS and rcsAcc is missing value then',
+  '            set rcsAcc to a',
+  '          end if',
+  '        end try',
+  '      end repeat',
+  '      set targetAccount to imsgAcc',
+  '      if targetAccount is missing value then set targetAccount to smsAcc',
+  '      if targetAccount is missing value then set targetAccount to rcsAcc',
+  '      if targetAccount is missing value then error "No iMessage, SMS, or RCS account available"',
+  '      send msgText to participant targetBuddy of targetAccount',
   '    end if',
-  '    send msgText to participant targetBuddy of targetAccount',
   '  end tell',
   'end run',
 ].join('\n');
@@ -1912,19 +1939,29 @@ async function notifyStartupRelay(publicEndpoint) {
     typeof value === 'string'
       ? value.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim()
       : '';
+  const cleanHandle = (value) => {
+    const clean = cleanAddr(value);
+    if (!clean || clean.includes('@')) return clean;
+    return clean.replace(/[\s().-]+/g, '') || clean;
+  };
   const legacyRecipient = cleanAddr(relay?.recipient);
-  const channel =
-    relay?.channel === 'email' || relay?.channel === 'imessage'
+  const mode =
+    relay?.channel === 'email' || relay?.channel === 'imessage' || relay?.channel === 'both'
       ? relay.channel
       : legacyRecipient.includes('@')
         ? 'email'
         : 'imessage';
-  const recipient =
-    channel === 'email'
-      ? cleanAddr(relay?.emailRecipient) || (legacyRecipient.includes('@') ? legacyRecipient : '')
-      : cleanAddr(relay?.imessageRecipient) ||
-        (!legacyRecipient.includes('@') ? legacyRecipient : '');
-  if (relay?.enabled !== true || !recipient) return;
+  const emailAddr =
+    cleanAddr(relay?.emailRecipient) || (legacyRecipient.includes('@') ? legacyRecipient : '');
+  const imsgAddr =
+    cleanHandle(relay?.imessageRecipient) ||
+    (!legacyRecipient.includes('@') ? cleanHandle(legacyRecipient) : '');
+  const targets = [];
+  if ((mode === 'email' || mode === 'both') && emailAddr)
+    targets.push({ channel: 'email', recipient: emailAddr });
+  if ((mode === 'imessage' || mode === 'both') && imsgAddr)
+    targets.push({ channel: 'imessage', recipient: imsgAddr });
+  if (relay?.enabled !== true || !targets.length) return;
   const origin = publicEndpoint.replace(/\/api\/mcp\/?$/, '');
   const base = `${origin}/api/instinct`;
   const nowIso = new Date().toISOString();
@@ -1934,37 +1971,39 @@ async function notifyStartupRelay(publicEndpoint) {
   lastStartupNotifiedUrl = publicEndpoint;
   await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
   if (quitting) return;
-  const args =
-    channel === 'email'
-      ? ['-e', startupMailScript, recipient, '[Nod] Nod iniciado', body]
-      : ['-e', startupMessagesScript, recipient, body];
-  await new Promise((resolveDone) => {
-    execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
-      const safeError = error
-        ? String(error.message || 'Startup notification failed.').replace(
-            /\/api\/instinct\/[^\s]+/g,
-            '/api/instinct/[redacted]',
-          )
-        : undefined;
-      void writeFile(
-        join(profileRoot, 'mcp-relay-status.json'),
-        `${JSON.stringify(
-          {
-            ok: !error,
-            at: nowIso,
-            channel,
-            recipient,
-            startup: true,
-            ...(safeError ? { error: safeError } : {}),
-          },
-          null,
-          2,
-        )}\n`,
-        { mode: 0o600 },
-      ).catch(() => {});
-      resolveDone();
+  for (const target of targets) {
+    const args =
+      target.channel === 'email'
+        ? ['-e', startupMailScript, target.recipient, '[Nod] Nod iniciado', body]
+        : ['-e', startupMessagesScript, target.recipient, body];
+    await new Promise((resolveDone) => {
+      execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
+        const safeError = error
+          ? String(error.message || 'Startup notification failed.').replace(
+              /\/api\/instinct\/[^\s]+/g,
+              '/api/instinct/[redacted]',
+            )
+          : undefined;
+        void writeFile(
+          join(profileRoot, 'mcp-relay-status.json'),
+          `${JSON.stringify(
+            {
+              ok: !error,
+              at: nowIso,
+              channel: target.channel,
+              recipient: target.recipient,
+              startup: true,
+              ...(safeError ? { error: safeError } : {}),
+            },
+            null,
+            2,
+          )}\n`,
+          { mode: 0o600 },
+        ).catch(() => {});
+        resolveDone();
+      });
     });
-  });
+  }
 }
 
 async function readNamedTunnelConfig() {

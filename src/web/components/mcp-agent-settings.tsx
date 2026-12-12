@@ -4,7 +4,7 @@ import { Button, Field, Input, Notice, Switch } from './ui';
 import { api, errorMessage } from '../lib/api';
 import { usePageData } from '../hooks/use-page-data';
 
-type RelayChannel = 'email' | 'imessage';
+type RelayChannel = 'email' | 'imessage' | 'both';
 
 type McpInfo = {
   enabled: boolean;
@@ -146,6 +146,8 @@ export function McpAgentSettings() {
   const [relayImessageRecipient, setRelayImessageRecipient] = useState('');
   const [relayDirty, setRelayDirty] = useState(false);
   const [relayBusy, setRelayBusy] = useState(false);
+  const [relayTestBusy, setRelayTestBusy] = useState(false);
+  const [relayTestNotice, setRelayTestNotice] = useState('');
   const [rotating, setRotating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -283,6 +285,39 @@ export function McpAgentSettings() {
       setError(errorMessage(failure));
     } finally {
       setRelayBusy(false);
+    }
+  }
+
+  async function sendRelayTest() {
+    setRelayTestBusy(true);
+    setRelayTestNotice('');
+    setError('');
+    try {
+      if (relayDirty) await saveRelay();
+      const res = await api<{
+        ok: boolean;
+        message?: string;
+        results?: Array<{ channel: string; recipient: string; ok: boolean; error?: string }>;
+        info?: McpInfo;
+      }>('/api/mcp/relay-test', {
+        method: 'POST',
+        body: JSON.stringify({ channel: relayChannel }),
+      });
+      if (res.info) update(() => res.info!);
+      if (res.ok) {
+        const sent = (res.results ?? []).map((r) => `${r.channel} (${r.recipient})`).join(', ');
+        setRelayTestNotice(`Test notification sent via ${sent || relayChannel}.`);
+      } else {
+        const errs = (res.results ?? [])
+          .filter((r) => !r.ok)
+          .map((r) => `${r.channel}: ${r.error ?? 'failed'}`)
+          .join('; ');
+        setError(errs || res.message || 'Test notification failed.');
+      }
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setRelayTestBusy(false);
     }
   }
 
@@ -562,6 +597,18 @@ export function McpAgentSettings() {
             >
               iMessage
             </Button>
+            <Button
+              type="button"
+              variant={relayChannel === 'both' ? 'default' : 'secondary'}
+              size="sm"
+              disabled={relayBusy}
+              onClick={() => {
+                setRelayChannel('both');
+                void saveRelay(relayEnabled, 'both', relayEmailRecipient, relayImessageRecipient);
+              }}
+            >
+              Both
+            </Button>
           </div>
         </div>
         <Field
@@ -603,8 +650,18 @@ export function McpAgentSettings() {
             >
               {relayBusy ? 'Saving…' : 'Save'}
             </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={relayBusy || relayTestBusy}
+              onClick={() => void sendRelayTest()}
+            >
+              {relayTestBusy ? 'Sending…' : 'Send test'}
+            </Button>
           </div>
         </Field>
+        {relayTestNotice && <p className="field-hint">{relayTestNotice}</p>}
         {data.relayLastStatus && (
           <p className="field-hint">
             Last notification ({data.relayLastStatus.channel ?? relayChannel}):{' '}
