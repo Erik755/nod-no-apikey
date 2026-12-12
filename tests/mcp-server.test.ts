@@ -383,10 +383,12 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
       'nod_browser',
       'nod_computer',
       'nod_get_messages',
+      'nod_get_skill',
       'nod_get_turn',
       'nod_heartbeat',
       'nod_list_agents',
       'nod_list_approvals',
+      'nod_list_skills',
       'nod_list_tasks',
       'nod_local_file',
       'nod_open_native_browser',
@@ -398,6 +400,24 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
       'nod_wait_message',
       'nod_workspace_exec',
     ]);
+
+    const skillsToolCall = await client.callTool({ name: 'nod_list_skills', arguments: {} });
+    const skillsToolPayload = JSON.parse(
+      (skillsToolCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    ) as { ok: boolean; skills: Array<{ name: string; description: string }> };
+    assert.equal(skillsToolPayload.ok, true);
+    assert.ok(skillsToolPayload.skills.some((item) => item.name === 'macos-navigation'));
+
+    const macSkillToolCall = await client.callTool({
+      name: 'nod_get_skill',
+      arguments: { name: 'macos-navigation' },
+    });
+    const macSkillToolPayload = JSON.parse(
+      (macSkillToolCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    ) as { ok: boolean; name: string; content: string };
+    assert.equal(macSkillToolPayload.ok, true);
+    assert.equal(macSkillToolPayload.name, 'macos-navigation');
+    assert.ok(macSkillToolPayload.content.includes('MacBook'));
 
     const statusCall = await client.callTool({ name: 'nod_status', arguments: {} });
     const statusPayload = JSON.parse(
@@ -969,7 +989,56 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
       relayEnabled: boolean;
       relayChannel: string;
       relayRecipient: string;
+      relayEmailRecipient: string;
+      relayImessageRecipient: string;
     };
+    assert.equal(patchRelayJson.relayEmailRecipient, 'agent@example.com');
+    assert.equal(patchRelayJson.relayImessageRecipient, '');
+
+    const patchRelayBoth = await fetch(`http://127.0.0.1:${port}/api/mcp/info`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        origin: `http://127.0.0.1:${port}`,
+        cookie: `nod-access-${port}=${accessSecret}`,
+      },
+      body: JSON.stringify({
+        relayChannel: 'imessage',
+        relayImessageRecipient: '\u202a+1 (555) 010-9999\u202c',
+      }),
+    });
+    assert.equal(patchRelayBoth.status, 200);
+    const patchRelayBothJson = (await patchRelayBoth.json()) as {
+      relayChannel: string;
+      relayRecipient: string;
+      relayEmailRecipient: string;
+      relayImessageRecipient: string;
+    };
+    assert.equal(patchRelayBothJson.relayChannel, 'imessage');
+    assert.equal(patchRelayBothJson.relayRecipient, '+1 (555) 010-9999');
+    assert.equal(patchRelayBothJson.relayEmailRecipient, 'agent@example.com');
+    assert.equal(patchRelayBothJson.relayImessageRecipient, '+1 (555) 010-9999');
+
+    const switchBackToEmail = await fetch(`http://127.0.0.1:${port}/api/mcp/info`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        origin: `http://127.0.0.1:${port}`,
+        cookie: `nod-access-${port}=${accessSecret}`,
+      },
+      body: JSON.stringify({ relayChannel: 'email' }),
+    });
+    assert.equal(switchBackToEmail.status, 200);
+    const switchBackJson = (await switchBackToEmail.json()) as {
+      relayChannel: string;
+      relayRecipient: string;
+      relayEmailRecipient: string;
+      relayImessageRecipient: string;
+    };
+    assert.equal(switchBackJson.relayChannel, 'email');
+    assert.equal(switchBackJson.relayRecipient, 'agent@example.com');
+    assert.equal(switchBackJson.relayEmailRecipient, 'agent@example.com');
+    assert.equal(switchBackJson.relayImessageRecipient, '+1 (555) 010-9999');
     assert.equal(patchRelayJson.relayEnabled, true);
     assert.equal(patchRelayJson.relayChannel, 'email');
     assert.equal(patchRelayJson.relayRecipient, 'agent@example.com');
@@ -1873,6 +1942,30 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
           !entry.summary.includes(museTok),
       ),
     );
+
+    const skillsRes = await fetch(`${instinctBase}/skills`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    assert.equal(skillsRes.status, 200);
+    const skillsJson = (await skillsRes.json()) as {
+      ok: boolean;
+      skills: Array<{ name: string; description: string }>;
+    };
+    assert.equal(skillsJson.ok, true);
+    assert.ok(skillsJson.skills.some((item) => item.name === 'macos-navigation'));
+
+    const macSkillRes = await fetch(`${instinctBase}/skill?name=macos-navigation`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    assert.equal(macSkillRes.status, 200);
+    const macSkillJson = (await macSkillRes.json()) as {
+      ok: boolean;
+      name: string;
+      content: string;
+    };
+    assert.equal(macSkillJson.ok, true);
+    assert.equal(macSkillJson.name, 'macos-navigation');
+    assert.ok(macSkillJson.content.includes('MacBook'));
   } finally {
     await mcp.close();
     await serverApp.close();

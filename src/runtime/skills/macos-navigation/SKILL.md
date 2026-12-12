@@ -1,0 +1,76 @@
+---
+name: macos-navigation
+description: Navigate a MacBook and complete desktop tasks reliably on macOS - launch and focus apps by bundle ID, read Accessibility UI trees and screenshots, click, type, scroll, use macOS keyboard shortcuts, manage Finder and safe local files, handle multi-window/full-screen Spaces, and play audio via the native browser.
+---
+
+# MacBook Navigation & Desktop Tasks (macOS)
+
+Use this playbook whenever you need to navigate a MacBook, operate native macOS applications, manage local desktop files, or complete multi-step GUI workflows through Nod (`nod_computer`, `nod_browser`, `nod_open_native_browser`, `nod_local_file`, or their `/api/instinct/*` HTTP equivalents).
+
+## 1. Core Observe -> Target -> Act -> Verify Loop
+
+1. **Check permissions first** if any computer action fails: run `computer(op="permissions")`. macOS requires **Accessibility** (UI reading, clicks, typing, shortcuts) and **Screen Recording** (window screenshots). Never attempt to bypass macOS permission dialogs; inform the owner clearly so they can approve in _System Settings -> Privacy & Security_.
+2. **Discover apps & windows**: run `computer(op="apps")` to see installed/running apps and their bundle IDs, and `computer(op="windows", app="...")` when multiple windows exist.
+3. **Open or focus cleanly by bundle ID**: prefer `computer(op="open", bundle="...")` or `computer(op="activate", app="...")` instead of Spotlight clicking. Common MacBook bundle IDs:
+   - Finder: `com.apple.finder`
+   - Safari: `com.apple.Safari`
+   - Google Chrome: `com.google.Chrome`
+   - Notes: `com.apple.Notes`
+   - Mail: `com.apple.mail`
+   - Messages: `com.apple.MobileSMS`
+   - Calendar: `com.apple.iCal`
+   - Preview: `com.apple.Preview`
+   - TextEdit: `com.apple.TextEdit`
+   - System Settings: `com.apple.systempreferences`
+   - Terminal: `com.apple.Terminal`
+   - Music / Spotify: `com.apple.Music` / `com.spotify.client`
+4. **Inspect the UI tree before taking screenshots**: call `computer(op="snapshot", app="...")` first. It returns structured element references (`@e12`), roles, labels, and coordinates with much lower latency and higher precision than pixel guessing. Use `computer(op="screenshot", app="...")` when an app is canvas-based, Electron/WebView with a thin accessibility tree, or when visual confirmation is required.
+5. **Act with the safest precise primitive**:
+   - Prefer clicking by `ref` (`op="click", app="...", ref="@e12"`) over raw `(x, y)` coordinates whenever a snapshot provides a ref.
+   - Use `op="type"` for text input (full UTF-8 / Spanish accents supported) after verifying the target field has focus.
+   - Use `op="key"` for macOS shortcuts (always `cmd`, never `ctrl`, for standard Mac commands).
+   - Use `op="scroll"` (`direction="up"|"down"|"left"|"right"`, `amount=3..8`) to reach off-screen items.
+6. **Verify every state change**: after clicking a button, submitting a form, saving a file, or opening a view, take a fresh `snapshot` or `screenshot` to confirm the expected change happened before reporting success.
+
+## 2. Essential MacBook Keyboard Shortcuts (`op="key"`)
+
+- **App & window navigation**:
+  - `cmd+tab`: switch between open applications.
+  - `cmd+\`` (backtick): cycle between windows of the same app.
+  - `cmd+w`: close current tab or window; `cmd+m`: minimize window.
+  - `ctrl+cmd+f`: toggle native macOS Full-Screen Space.
+  - `esc`: dismiss dialogs, popovers, autocomplete menus, or search bars.
+- **Browser navigation (Safari / Chrome / Arc)**:
+  - `cmd+l`: focus address/URL bar directly (fastest way to navigate to any URL without hunting for the bar).
+  - `cmd+t`: new tab; `cmd+shift+t`: reopen closed tab; `cmd+r`: reload page.
+  - `cmd+f`: find text on page; `cmd+[` / `cmd+]`: back / forward.
+- **Text & document workflows**:
+  - `cmd+a`, `cmd+c`, `cmd+v`, `cmd+x`, `cmd+z`, `cmd+shift+z`: select all, copy, paste, cut, undo, redo.
+  - `cmd+s`: save document; `cmd+n`: new document/note/window.
+  - `return`: confirm default dialog button or submit; `tab` / `shift+tab`: move focus between form controls.
+- **Finder navigation**:
+  - `cmd+shift+g`: open _Go to Folder_ sheet (type exact path such as `~/Desktop` or `~/Documents` and press `return`).
+  - `cmd+shift+n`: create new folder; `cmd+f`: search in Finder; `space`: Quick Look preview.
+
+## 3. Desktop Files & Finder Tasks
+
+- **Prefer direct file APIs over Finder GUI** for speed and reliability: use `nod_local_file` (`/file` with `op=list|read|write|mkdir|delete`) or restricted `/exec` (`mkdir`, `mv`, `cp`, `rm`, `ls`) inside `Desktop`, `Documents`, `Downloads`, and `Pictures`.
+- Only open Finder (`com.apple.finder`) when the user specifically asks to visually show a folder/file on screen, drag-and-drop into another app, or inspect a file with Quick Look.
+- For large files (>1 MB), use chunked uploads (`/upload/start`, `/upload/chunk`, `/upload/finish`) instead of single query strings.
+
+## 4. Web Tasks & MacBook Speaker Audio
+
+- Use `nod_browser` (embedded Chromium) for fast automated web browsing, form filling, reading pages, and scraping.
+- Remember that `nod_browser` does **not** route audio to MacBook speakers (`browserAudioToSystemSpeakers: false`). Whenever the owner asks to play music, YouTube, podcasts, videos with sound, or open a site in their logged-in browser, use `nod_open_native_browser(url)` (or `POST /api/instinct/open-native-browser`).
+
+## 5. Multi-Window, Spaces & Full-Screen Tips
+
+- Avoid clicking near the top-left traffic lights (`x < 90, y < 40` of a window) unless you intentionally want to close, minimize, or full-screen that window.
+- If a window is partly off-screen or narrow, check its bounds before clicking raw coordinates; prefer `ref` clicks or keyboard shortcuts.
+- If the owner is inside a macOS Full-Screen Space, opening another app switches Spaces; bring the target app forward explicitly with `op="activate"` before sending keystrokes or clicks.
+
+## 6. Safety & Confirmation Rules
+
+- **Never** type into password fields, macOS Keychain prompts, or authentication sheets.
+- **Always** pause and let the owner approve destructive actions (deleting/overwriting existing files, sending external emails or messages, submitting purchases/payments, or changing system security settings).
+- If an action times out or UI state diverges from what you expected, re-read with `snapshot` before retrying so you never double-click a destructive or irreversible action.

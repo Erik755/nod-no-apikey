@@ -81,22 +81,76 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
   let disposed = false;
   let spaceSubId;
 
+  function cleanRecipient(value) {
+    return String(value || '')
+      .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+      .trim()
+      .slice(0, 160);
+  }
+
   async function readRelay() {
     try {
       const parsed = JSON.parse(await readFile(relayPath, 'utf8'));
-      const recipient = typeof parsed?.recipient === 'string' ? parsed.recipient.trim() : '';
+      const legacy = cleanRecipient(parsed?.recipient);
+      const hasSplit =
+        typeof parsed?.emailRecipient === 'string' || typeof parsed?.imessageRecipient === 'string';
+      const emailRecipient =
+        typeof parsed?.emailRecipient === 'string'
+          ? cleanRecipient(parsed.emailRecipient)
+          : !hasSplit && legacy.includes('@')
+            ? legacy
+            : '';
+      const imessageRecipient =
+        typeof parsed?.imessageRecipient === 'string'
+          ? cleanRecipient(parsed.imessageRecipient)
+          : !hasSplit && legacy && !legacy.includes('@')
+            ? legacy
+            : '';
+      const channel = inferChannel(legacy || emailRecipient, parsed?.channel);
       return {
         enabled: parsed?.enabled === true,
-        channel: inferChannel(recipient, parsed?.channel),
-        recipient,
+        channel,
+        recipient: channel === 'email' ? emailRecipient : imessageRecipient,
+        emailRecipient,
+        imessageRecipient,
       };
     } catch {
-      return { enabled: false, channel: 'email', recipient: '' };
+      return {
+        enabled: false,
+        channel: 'email',
+        recipient: '',
+        emailRecipient: '',
+        imessageRecipient: '',
+      };
     }
   }
 
   async function writeRelay(next) {
-    await writeFile(relayPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 }).catch(
+    const current = await readRelay();
+    const channel = inferChannel(
+      next?.recipient || current.recipient,
+      next?.channel ?? current.channel,
+    );
+    const emailRecipient =
+      next?.emailRecipient !== undefined
+        ? cleanRecipient(next.emailRecipient)
+        : next?.recipient !== undefined && channel === 'email'
+          ? cleanRecipient(next.recipient)
+          : current.emailRecipient;
+    const imessageRecipient =
+      next?.imessageRecipient !== undefined
+        ? cleanRecipient(next.imessageRecipient)
+        : next?.recipient !== undefined && channel === 'imessage'
+          ? cleanRecipient(next.recipient)
+          : current.imessageRecipient;
+    const payload = {
+      enabled: next?.enabled !== undefined ? Boolean(next.enabled) : current.enabled,
+      channel,
+      recipient: channel === 'email' ? emailRecipient : imessageRecipient,
+      emailRecipient,
+      imessageRecipient,
+    };
+    await writeFile(relayPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 }).catch(
       () => {},
     );
   }

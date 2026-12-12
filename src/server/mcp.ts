@@ -19,6 +19,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { z } from 'zod';
@@ -44,6 +45,8 @@ import type {
   McpPostReplyInput,
   McpPostReplyResult,
   McpServerHandlers,
+  McpSkillDetail,
+  McpSkillSummary,
   McpStatusResult,
   McpStopInput,
   McpTaskSummary,
@@ -342,7 +345,6 @@ const macKeyCodes: Record<string, number> = {
   forwarddelete: 117,
 };
 
-
 // Windows desktop input via PowerShell and user32, values passed via environment.
 async function runWindowsPowerShell(script: string, env: Record<string, string>, timeout = 15_000) {
   await execFileAsync(
@@ -373,7 +375,12 @@ for ($i = 0; $i -lt $clicks; $i++) {
 }
 `;
 
-async function runWindowsClick(input: { x: number; y: number; clicks?: number; button?: 'left' | 'right' }) {
+async function runWindowsClick(input: {
+  x: number;
+  y: number;
+  clicks?: number;
+  button?: 'left' | 'right';
+}) {
   await runWindowsPowerShell(windowsMouseScript, {
     NOD_X: String(Math.round(input.x)),
     NOD_Y: String(Math.round(input.y)),
@@ -393,12 +400,24 @@ async function runWindowsMove(points: Array<{ x: number; y: number }>) {
   return { x: last.x, y: last.y, points: points.length, durationMs: 0 };
 }
 
-async function runWindowsScroll(input: { direction: string; amount: number; x?: number; y?: number }) {
-  const delta = Math.round(input.amount) * 120 * (input.direction === 'down' || input.direction === 'right' ? -1 : 1);
+async function runWindowsScroll(input: {
+  direction: string;
+  amount: number;
+  x?: number;
+  y?: number;
+}) {
+  const delta =
+    Math.round(input.amount) *
+    120 *
+    (input.direction === 'down' || input.direction === 'right' ? -1 : 1);
   const flag = input.direction === 'left' || input.direction === 'right' ? '0x1000' : '0x0800';
   await runWindowsPowerShell(
     `Add-Type -Namespace NodWin -Name Wheel -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, System.IntPtr extra);'; if ($env:NOD_X) { [void][NodWin.Wheel]::SetCursorPos([int]$env:NOD_X, [int]$env:NOD_Y) }; [NodWin.Wheel]::mouse_event(${flag}, 0, 0, [int]$env:NOD_DELTA, [System.IntPtr]::Zero)`,
-    { NOD_X: input.x !== undefined ? String(Math.round(input.x)) : '', NOD_Y: input.y !== undefined ? String(Math.round(input.y)) : '', NOD_DELTA: String(delta) },
+    {
+      NOD_X: input.x !== undefined ? String(Math.round(input.x)) : '',
+      NOD_Y: input.y !== undefined ? String(Math.round(input.y)) : '',
+      NOD_DELTA: String(delta),
+    },
   );
 }
 
@@ -410,26 +429,46 @@ async function runWindowsType(text: string) {
 }
 
 const windowsKeyMap: Record<string, string> = {
-  enter: '{ENTER}', return: '{ENTER}', tab: '{TAB}', escape: '{ESC}', esc: '{ESC}',
-  space: ' ', delete: '{DEL}', backspace: '{BACKSPACE}', left: '{LEFT}', right: '{RIGHT}',
-  down: '{DOWN}', up: '{UP}', home: '{HOME}', end: '{END}', pageup: '{PGUP}', pagedown: '{PGDN}',
+  enter: '{ENTER}',
+  return: '{ENTER}',
+  tab: '{TAB}',
+  escape: '{ESC}',
+  esc: '{ESC}',
+  space: ' ',
+  delete: '{DEL}',
+  backspace: '{BACKSPACE}',
+  left: '{LEFT}',
+  right: '{RIGHT}',
+  down: '{DOWN}',
+  up: '{UP}',
+  home: '{HOME}',
+  end: '{END}',
+  pageup: '{PGUP}',
+  pagedown: '{PGDN}',
 };
 
 async function runWindowsKey(keys: string) {
-  const parts = keys.toLowerCase().split('+').map((part) => part.trim()).filter(Boolean);
+  const parts = keys
+    .toLowerCase()
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
   if (!parts.length) throw new Error('Provide keys like ctrl+s or enter.');
   const mainKey = parts[parts.length - 1]!;
   let prefix = '';
   for (const mod of parts.slice(0, -1)) {
-    if (mod === 'cmd' || mod === 'command' || mod === 'meta' || mod === 'ctrl' || mod === 'control') prefix += '^';
+    if (mod === 'cmd' || mod === 'command' || mod === 'meta' || mod === 'ctrl' || mod === 'control')
+      prefix += '^';
     else if (mod === 'alt' || mod === 'opt' || mod === 'option') prefix += '%';
     else if (mod === 'shift') prefix += '+';
     else throw new Error(`Unsupported modifier: ${mod}`);
   }
-  const mapped = windowsKeyMap[mainKey] ?? (mainKey.length === 1 ? mainKey.replace(/([+^%~(){}[\]])/g, '{$1}') : undefined);
+  const mapped =
+    windowsKeyMap[mainKey] ??
+    (mainKey.length === 1 ? mainKey.replace(/([+^%~(){}[\]])/g, '{$1}') : undefined);
   if (!mapped) throw new Error(`Unsupported key: ${mainKey}`);
   await runWindowsPowerShell(
-    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:NOD_KEYS)",
+    'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:NOD_KEYS)',
     { NOD_KEYS: prefix + mapped },
   );
 }
@@ -538,7 +577,8 @@ async function runMacScroll(input: {
   app?: string;
 }) {
   if (process.platform === 'win32') return runWindowsScroll(input);
-  if (process.platform !== 'darwin') throw new Error('Desktop scroll is only available on macOS and Windows.');
+  if (process.platform !== 'darwin')
+    throw new Error('Desktop scroll is only available on macOS and Windows.');
   await execFileAsync(
     '/usr/bin/osascript',
     [
@@ -558,7 +598,8 @@ async function runMacScroll(input: {
 
 async function runMacType(input: { text: string; app?: string }) {
   if (process.platform === 'win32') return runWindowsType(input.text);
-  if (process.platform !== 'darwin') throw new Error('Desktop typing is only available on macOS and Windows.');
+  if (process.platform !== 'darwin')
+    throw new Error('Desktop typing is only available on macOS and Windows.');
   await execFileAsync(
     '/usr/bin/osascript',
     ['-l', 'JavaScript', '-e', jxaTypeScript, input.text, input.app ?? ''],
@@ -640,7 +681,59 @@ async function sendDefaultRelay(input: {
 }
 
 function normalizeRelayRecipient(value: string) {
-  return value.trim().slice(0, 160);
+  return value
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+    .slice(0, 160);
+}
+
+const runtimeSkillsDir = fileURLToPath(new URL('../runtime/skills', import.meta.url));
+const validSkillNamePattern = /^[a-z0-9][a-z0-9-]{0,79}$/;
+
+function parseSkillFrontmatter(raw: string, fallbackName: string): McpSkillSummary {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  let name = fallbackName;
+  let description = '';
+  if (match) {
+    for (const line of match[1].split(/\r?\n/)) {
+      const nameMatch = line.match(/^name:\s*(.+)$/);
+      if (nameMatch) name = nameMatch[1].trim().replace(/^['"]|['"]$/g, '');
+      const descMatch = line.match(/^description:\s*(.+)$/);
+      if (descMatch) description = descMatch[1].trim().replace(/^['"]|['"]$/g, '');
+    }
+  }
+  return { name, description };
+}
+
+async function listRuntimeSkills(): Promise<McpSkillSummary[]> {
+  const entries = await readdir(runtimeSkillsDir, { withFileTypes: true }).catch(() => []);
+  const skills: McpSkillSummary[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const raw = await readFile(join(runtimeSkillsDir, entry.name, 'SKILL.md'), 'utf8').catch(
+      () => '',
+    );
+    if (!raw) continue;
+    skills.push(parseSkillFrontmatter(raw, entry.name));
+  }
+  return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function readRuntimeSkill(name: string): Promise<McpSkillDetail> {
+  const clean = name.trim().toLowerCase();
+  if (!validSkillNamePattern.test(clean)) {
+    throw new McpApiError('invalid_request', 'Provide a valid skill name.');
+  }
+  const raw = await readFile(join(runtimeSkillsDir, clean, 'SKILL.md'), 'utf8').catch(() => '');
+  if (!raw) {
+    throw new McpApiError('not_found', `Skill "${clean}" was not found.`);
+  }
+  const meta = parseSkillFrontmatter(raw, clean);
+  return {
+    name: meta.name,
+    description: meta.description,
+    content: raw.trim(),
+  };
 }
 
 function inferRelayChannel(channel: unknown, recipient: string): McpRelayChannel {
@@ -666,6 +759,8 @@ const exposedMcpTools = [
   'nod_respond_approval',
   'nod_stop',
   'nod_list_tasks',
+  'nod_list_skills',
+  'nod_get_skill',
 ] as const;
 
 const allowedLocalRoots = new Set([
@@ -2569,6 +2664,13 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         appended: Boolean(input.append),
       };
     },
+    async listSkills(): Promise<{ ok: true; skills: McpSkillSummary[] }> {
+      return { ok: true, skills: await listRuntimeSkills() };
+    },
+    async getSkill(input: { name: string }): Promise<{ ok: true } & McpSkillDetail> {
+      const skill = await readRuntimeSkill(input.name);
+      return { ok: true, ...skill };
+    },
   };
 
   const adapter = dependencies.createAdapter(handlers);
@@ -3293,24 +3395,60 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     enabled: boolean;
     channel: McpRelayChannel;
     recipient: string;
+    emailRecipient: string;
+    imessageRecipient: string;
   }> {
     const raw = await readFile(relayFile, 'utf8').catch(() => '');
-    if (!raw) return { enabled: false, channel: 'email', recipient: '' };
+    if (!raw) {
+      return {
+        enabled: false,
+        channel: 'email',
+        recipient: '',
+        emailRecipient: '',
+        imessageRecipient: '',
+      };
+    }
     try {
       const parsed = JSON.parse(raw) as {
         enabled?: unknown;
         channel?: unknown;
         recipient?: unknown;
+        emailRecipient?: unknown;
+        imessageRecipient?: unknown;
       };
-      const recipient =
+      const legacyRecipient =
         typeof parsed.recipient === 'string' ? normalizeRelayRecipient(parsed.recipient) : '';
+      const hasSplitFields =
+        typeof parsed.emailRecipient === 'string' || typeof parsed.imessageRecipient === 'string';
+      const emailRecipient =
+        typeof parsed.emailRecipient === 'string'
+          ? normalizeRelayRecipient(parsed.emailRecipient)
+          : !hasSplitFields && legacyRecipient.includes('@')
+            ? legacyRecipient
+            : '';
+      const imessageRecipient =
+        typeof parsed.imessageRecipient === 'string'
+          ? normalizeRelayRecipient(parsed.imessageRecipient)
+          : !hasSplitFields && legacyRecipient && !legacyRecipient.includes('@')
+            ? legacyRecipient
+            : '';
+      const channel = inferRelayChannel(parsed.channel, legacyRecipient || emailRecipient);
+      const recipient = channel === 'email' ? emailRecipient : imessageRecipient;
       return {
         enabled: parsed.enabled === true,
-        channel: inferRelayChannel(parsed.channel, recipient),
+        channel,
         recipient,
+        emailRecipient,
+        imessageRecipient,
       };
     } catch {
-      return { enabled: false, channel: 'email', recipient: '' };
+      return {
+        enabled: false,
+        channel: 'email',
+        recipient: '',
+        emailRecipient: '',
+        imessageRecipient: '',
+      };
     }
   }
 
@@ -3390,6 +3528,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       relayEnabled: relay.enabled,
       relayChannel: relay.channel,
       relayRecipient: relay.recipient,
+      relayEmailRecipient: relay.emailRecipient,
+      relayImessageRecipient: relay.imessageRecipient,
       ...(relayLastStatus ? { relayLastStatus } : {}),
       tokenConfigured: Boolean(cleanToken),
       tokenHint,
@@ -3516,6 +3656,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           relayEnabled: z.boolean().optional(),
           relayChannel: z.enum(['email', 'imessage']).optional(),
           relayRecipient: z.string().max(160).optional(),
+          relayEmailRecipient: z.string().max(160).optional(),
+          relayImessageRecipient: z.string().max(160).optional(),
         })
         .strict()
         .parse(request.body ?? {});
@@ -3543,18 +3685,35 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       if (
         body.relayEnabled !== undefined ||
         body.relayChannel !== undefined ||
-        body.relayRecipient !== undefined
+        body.relayRecipient !== undefined ||
+        body.relayEmailRecipient !== undefined ||
+        body.relayImessageRecipient !== undefined
       ) {
         const current = await readRelaySettings();
-        const nextRecipient =
+        const nextChannel = body.relayChannel ?? current.channel;
+        const legacyInput =
           body.relayRecipient !== undefined
             ? normalizeRelayRecipient(body.relayRecipient)
-            : current.recipient;
-        const nextChannel = body.relayChannel ?? inferRelayChannel(current.channel, nextRecipient);
+            : undefined;
+        const nextEmailRecipient =
+          body.relayEmailRecipient !== undefined
+            ? normalizeRelayRecipient(body.relayEmailRecipient)
+            : legacyInput !== undefined && nextChannel === 'email'
+              ? legacyInput
+              : current.emailRecipient;
+        const nextImessageRecipient =
+          body.relayImessageRecipient !== undefined
+            ? normalizeRelayRecipient(body.relayImessageRecipient)
+            : legacyInput !== undefined && nextChannel === 'imessage'
+              ? legacyInput
+              : current.imessageRecipient;
+        const nextRecipient = nextChannel === 'email' ? nextEmailRecipient : nextImessageRecipient;
         const next = {
           enabled: body.relayEnabled ?? current.enabled,
           channel: nextChannel,
           recipient: nextRecipient,
+          emailRecipient: nextEmailRecipient,
+          imessageRecipient: nextImessageRecipient,
         };
         await writeFile(relayFile, `${JSON.stringify(next, null, 2)}\n`, {
           mode: 0o600,
@@ -4282,6 +4441,32 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       },
       { mutating: true },
     );
+
+    registerInstinctRoute('/skills', async () => {
+      try {
+        return await handlers.listSkills();
+      } catch (error) {
+        return toStructuredError(error, 'Could not list skills.');
+      }
+    });
+
+    registerInstinctRoute('/skill', async (request) => {
+      try {
+        const parsed = z
+          .object({ name: z.string().trim().min(1).max(80) })
+          .safeParse(routeInput(request));
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Provide a skill name, e.g. ?name=macos-navigation.',
+          };
+        }
+        return await handlers.getSkill({ name: parsed.data.name });
+      } catch (error) {
+        return toStructuredError(error, 'Could not read skill.');
+      }
+    });
 
     registerInstinctRoute(
       '/open-native-browser',

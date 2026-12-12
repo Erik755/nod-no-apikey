@@ -19,6 +19,8 @@ type McpInfo = {
   relayEnabled: boolean;
   relayChannel: RelayChannel;
   relayRecipient: string;
+  relayEmailRecipient: string;
+  relayImessageRecipient: string;
   relayLastStatus?: {
     ok: boolean;
     at: string;
@@ -82,7 +84,8 @@ function buildAgentInstructions(endpoint: string, token: string, tools: string[]
     '3. Create, list, read, write, or delete Mac files safely (no shell) inside Desktop/Documents/Downloads/Pictures with `nod_local_file`. Deleting or overwriting existing files creates a pending approval in Nod.',
     '4. Control Mac apps directly with `nod_computer`: `permissions`, `apps`, `windows`, `open` (`app` or `bundle`), `activate`, `snapshot`, `screenshot`, `click` (`ref` or `x,y`), `move`, `hover`, `type` (full UTF-8), `key`, `scroll`, `open_native_browser`.',
     '5. Browse the web directly with `nod_browser` (`open`, `snapshot` with `offset`, `click`, `fill`, `type`, `scroll`, `wait`, `screenshot`). Nod browser audio does not play through Mac speakers (`browserAudioToSystemSpeakers: false`): use `nod_open_native_browser(url)` when audio/media should play natively.',
-    '6. Only use `nod_send_instruction` if Nod also has its own internal model configured (`llmReady: true`).',
+    '6. Read built-in MacBook navigation & desktop skills via `nod_list_skills` and `nod_get_skill(name="macos-navigation")` before complex macOS desktop workflows.',
+    '7. Only use `nod_send_instruction` if Nod also has its own internal model configured (`llmReady: true`).',
   ].join('\n');
 }
 
@@ -119,7 +122,9 @@ function buildHttpGetInstructions(endpoint: string, token: string) {
     `- Chunked upload finish: POST ${base}/upload/finish {"sessionId":"<UUID>"}`,
     `- Restricted /exec (mkdir, mv, cp, rm, ls inside Desktop/Documents/Downloads/Pictures): POST ${base}/exec {"cmd":"ls Desktop"}`,
     '',
-    'Direct Mac apps, browser & native audio playback:',
+    'Direct Mac apps, browser, skills & native audio playback:',
+    `- List Nod skills (includes macos-navigation): GET ${base}/skills`,
+    `- Read MacBook navigation skill: GET ${base}/skill?name=macos-navigation`,
     `- Computer control: POST ${base}/computer {"op":"apps"}`,
     `- Nod Chromium browser: POST ${base}/browser {"action":"open","url":"https://example.com"}`,
     `- Open URL in Mac native browser (system speakers audio): POST ${base}/open-native-browser {"url":"https://example.com"}`,
@@ -129,14 +134,16 @@ function buildHttpGetInstructions(endpoint: string, token: string) {
 export function McpAgentSettings() {
   const urlId = useId();
   const tunnelTokenId = useId();
-  const relayId = useId();
+  const relayEmailId = useId();
+  const relayImessageId = useId();
   const { data, error: loadError, update, refresh } = usePageData<McpInfo>(path);
   const [publicUrl, setPublicUrl] = useState('');
   const [tunnelToken, setTunnelToken] = useState('');
   const [dirty, setDirty] = useState(false);
   const [relayEnabled, setRelayEnabled] = useState(false);
   const [relayChannel, setRelayChannel] = useState<RelayChannel>('email');
-  const [relayRecipient, setRelayRecipient] = useState('');
+  const [relayEmailRecipient, setRelayEmailRecipient] = useState('');
+  const [relayImessageRecipient, setRelayImessageRecipient] = useState('');
   const [relayDirty, setRelayDirty] = useState(false);
   const [relayBusy, setRelayBusy] = useState(false);
   const [rotating, setRotating] = useState(false);
@@ -154,7 +161,8 @@ export function McpAgentSettings() {
     if (data && !relayDirty) {
       setRelayEnabled(data.relayEnabled);
       setRelayChannel(data.relayChannel);
-      setRelayRecipient(data.relayRecipient);
+      setRelayEmailRecipient(data.relayEmailRecipient ?? '');
+      setRelayImessageRecipient(data.relayImessageRecipient ?? '');
     }
   }, [data, relayDirty]);
 
@@ -250,7 +258,8 @@ export function McpAgentSettings() {
   async function saveRelay(
     nextEnabled = relayEnabled,
     nextChannel = relayChannel,
-    nextRecipient = relayRecipient,
+    nextEmailRecipient = relayEmailRecipient,
+    nextImessageRecipient = relayImessageRecipient,
   ) {
     setRelayBusy(true);
     setError('');
@@ -260,13 +269,15 @@ export function McpAgentSettings() {
         body: JSON.stringify({
           relayEnabled: nextEnabled,
           relayChannel: nextChannel,
-          relayRecipient: nextRecipient,
+          relayEmailRecipient: nextEmailRecipient,
+          relayImessageRecipient: nextImessageRecipient,
         }),
       });
       update(() => saved);
       setRelayEnabled(saved.relayEnabled);
       setRelayChannel(saved.relayChannel);
-      setRelayRecipient(saved.relayRecipient);
+      setRelayEmailRecipient(saved.relayEmailRecipient ?? '');
+      setRelayImessageRecipient(saved.relayImessageRecipient ?? '');
       setRelayDirty(false);
     } catch (failure) {
       setError(errorMessage(failure));
@@ -515,12 +526,12 @@ export function McpAgentSettings() {
             aria-label="Notify agent on new Nod chat message"
             onCheckedChange={(checked) => {
               setRelayEnabled(checked);
-              void saveRelay(checked, relayChannel, relayRecipient);
+              void saveRelay(checked, relayChannel, relayEmailRecipient, relayImessageRecipient);
             }}
           />
         </div>
         <div className="account-preference-row">
-          <span>Notification channel</span>
+          <span>Active notification channel</span>
           <div style={{ display: 'flex', gap: '8px' }}>
             <Button
               type="button"
@@ -529,7 +540,7 @@ export function McpAgentSettings() {
               disabled={relayBusy}
               onClick={() => {
                 setRelayChannel('email');
-                void saveRelay(relayEnabled, 'email', relayRecipient);
+                void saveRelay(relayEnabled, 'email', relayEmailRecipient, relayImessageRecipient);
               }}
             >
               Email (Mail.app)
@@ -541,7 +552,12 @@ export function McpAgentSettings() {
               disabled={relayBusy}
               onClick={() => {
                 setRelayChannel('imessage');
-                void saveRelay(relayEnabled, 'imessage', relayRecipient);
+                void saveRelay(
+                  relayEnabled,
+                  'imessage',
+                  relayEmailRecipient,
+                  relayImessageRecipient,
+                );
               }}
             >
               iMessage
@@ -549,21 +565,32 @@ export function McpAgentSettings() {
           </div>
         </div>
         <Field
-          label={
-            relayChannel === 'email'
-              ? 'Agent notification email address'
-              : 'Agent iMessage recipient (phone or Apple ID)'
-          }
-          hint="When enabled, new messages in Nod chat automatically notify your external agent with the message text and active base URL so it can reply directly inside Nod."
+          label="Email recipient (Mail.app)"
+          hint="Saved independently for Email notifications; switching to iMessage never overwrites this address."
+        >
+          <Input
+            id={relayEmailId}
+            type="email"
+            value={relayEmailRecipient}
+            placeholder="agent@mail.example.com"
+            onChange={(event) => {
+              setRelayEmailRecipient(event.target.value);
+              setRelayDirty(true);
+            }}
+          />
+        </Field>
+        <Field
+          label="iMessage recipient (phone or Apple ID)"
+          hint="Saved independently for iMessage notifications; switching to Email never overwrites this number."
         >
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             <Input
-              id={relayId}
+              id={relayImessageId}
               type="text"
-              value={relayRecipient}
-              placeholder={relayChannel === 'email' ? 'agent@mail.example.com' : '+15551234567'}
+              value={relayImessageRecipient}
+              placeholder="+15551234567"
               onChange={(event) => {
-                setRelayRecipient(event.target.value);
+                setRelayImessageRecipient(event.target.value);
                 setRelayDirty(true);
               }}
             />

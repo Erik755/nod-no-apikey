@@ -1908,21 +1908,25 @@ async function notifyStartupRelay(publicEndpoint) {
   } catch {
     return;
   }
-  const recipient = typeof relay?.recipient === 'string' ? relay.recipient.trim() : '';
-  if (relay?.enabled !== true || !recipient) return;
+  const cleanAddr = (value) =>
+    typeof value === 'string'
+      ? value.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim()
+      : '';
+  const legacyRecipient = cleanAddr(relay?.recipient);
   const channel =
-    relay.channel === 'email' || relay.channel === 'imessage'
+    relay?.channel === 'email' || relay?.channel === 'imessage'
       ? relay.channel
-      : recipient.includes('@')
+      : legacyRecipient.includes('@')
         ? 'email'
         : 'imessage';
-  const tokenPath = process.env.NOD_MCP_TOKEN_FILE?.trim() || join(profileRoot, 'mcp-token');
-  const token =
-    (await readFile(tokenPath, 'utf8').catch(() => '')).trim() ||
-    process.env.NOD_MCP_TOKEN?.trim() ||
-    '';
+  const recipient =
+    channel === 'email'
+      ? cleanAddr(relay?.emailRecipient) || (legacyRecipient.includes('@') ? legacyRecipient : '')
+      : cleanAddr(relay?.imessageRecipient) ||
+        (!legacyRecipient.includes('@') ? legacyRecipient : '');
+  if (relay?.enabled !== true || !recipient) return;
   const origin = publicEndpoint.replace(/\/api\/mcp\/?$/, '');
-  const base = token ? `${origin}/api/instinct/${token}` : origin;
+  const base = `${origin}/api/instinct`;
   const nowIso = new Date().toISOString();
   const body = ['Origen: nod_app', 'Evento: startup', `Hora: ${nowIso}`, `URL base: ${base}`].join(
     '\n',

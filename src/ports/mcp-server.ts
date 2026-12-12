@@ -325,6 +325,15 @@ export interface McpLocalFileResult {
   entries?: Array<{ name: string; kind: 'file' | 'dir'; size?: number }>;
 }
 
+export interface McpSkillSummary {
+  name: string;
+  description: string;
+}
+
+export interface McpSkillDetail extends McpSkillSummary {
+  content: string;
+}
+
 export interface McpServerHandlers {
   getStatus(): Promise<McpStatusResult>;
   sendInstruction(input: McpInstructionInput): Promise<McpInstructionResult>;
@@ -337,6 +346,8 @@ export interface McpServerHandlers {
   respondApproval(input: McpApprovalDecisionInput): Promise<McpApprovalDecisionResult>;
   stopExecution(input: McpStopInput): Promise<{ ok: boolean }>;
   listTasks(): Promise<McpTaskSummary[]>;
+  listSkills(): Promise<{ ok: true; skills: McpSkillSummary[] }>;
+  getSkill(input: { name: string }): Promise<{ ok: true } & McpSkillDetail>;
   computerAction(input: McpComputerInput): Promise<McpComputerResult>;
   browserAction(input: McpBrowserInput): Promise<McpBrowserResult>;
   openNativeBrowser(input: { url: string }): Promise<{ ok: true; url: string; opened: boolean }>;

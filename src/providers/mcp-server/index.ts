@@ -482,6 +482,44 @@ export function createNodMcpServer(handlers: McpServerHandlers) {
     },
   );
 
+  server.registerTool(
+    'nod_list_skills',
+    {
+      title: 'List Nod Skills',
+      description:
+        'Lists built-in Nod skills (including macos-navigation for MacBook desktop navigation and workflows) with their names and descriptions.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      try {
+        return jsonResult(await handlers.listSkills());
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'nod_get_skill',
+    {
+      title: 'Read Nod Skill',
+      description:
+        'Returns the full Markdown instructions for a Nod skill by name (e.g. "macos-navigation").',
+      inputSchema: {
+        name: z.string().trim().min(1).max(80),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ name }) => {
+      try {
+        return jsonResult(await handlers.getSkill({ name }));
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
   return server;
 }
 
