@@ -902,6 +902,12 @@ async function runningDesktop(
     createChatReadCursorStore,
     createComputerHelper: () => ({ request: async () => ({}), cancel: async () => {} }),
     createComputerOverlay: () => ({}),
+    createAgentHud: () => ({
+      show: async () => {},
+      destroy: () => {},
+      pushState: async () => {},
+      disconnectAll: async () => {},
+    }),
     createArtifactFiles: createFiles,
     saveArtifactDownload,
     createReadinessNotice,

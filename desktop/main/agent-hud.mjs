@@ -461,6 +461,15 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
     });
   }
 
+  function applyFloatingBehavior(target) {
+    if (!target || target.isDestroyed()) return;
+    target.setAlwaysOnTop(true, 'screen-saver');
+    target.setVisibleOnAllWorkspaces(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true,
+    });
+  }
+
   async function show({ expandOnStart = false } = {}) {
     if (disposed) return;
     registerIpc();
@@ -469,6 +478,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
     if (shouldExpand) startupPicker = true;
     if (win && !win.isDestroyed()) {
       if (shouldExpand) applyWindowSize(true);
+      applyFloatingBehavior(win);
       win.showInactive();
       await pushState(shouldExpand ? { _forceExpand: true } : {});
       return;
@@ -487,6 +497,9 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       fullscreenable: false,
       skipTaskbar: true,
       acceptFirstMouse: true,
+      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+      alwaysOnTop: true,
+      visibleOnAllWorkspaces: true,
       webPreferences: {
         partition: 'nod-agent-hud',
         preload: join(desktopRoot, 'preload', 'agent-hud.cjs'),
@@ -496,11 +509,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
         spellcheck: false,
       },
     });
-    win.setAlwaysOnTop(true, 'floating');
-    win.setVisibleOnAllWorkspaces(true, {
-      visibleOnFullScreen: true,
-      skipTransformProcessType: true,
-    });
+    applyFloatingBehavior(win);
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (event) => event.preventDefault());
     win.on('moved', () => {
