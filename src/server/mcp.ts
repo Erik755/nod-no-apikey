@@ -342,6 +342,98 @@ const macKeyCodes: Record<string, number> = {
   forwarddelete: 117,
 };
 
+
+// Windows desktop input via PowerShell and user32, values passed via environment.
+async function runWindowsPowerShell(script: string, env: Record<string, string>, timeout = 15_000) {
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    { timeout, maxBuffer: 64 * 1024, env: { ...process.env, ...env } },
+  );
+}
+
+const windowsMouseScript = `
+Add-Type -Namespace NodWin -Name Mouse -MemberDefinition @"
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, System.IntPtr extra);
+"@
+$x = [int]$env:NOD_X; $y = [int]$env:NOD_Y
+[void][NodWin.Mouse]::SetCursorPos($x, $y)
+Start-Sleep -Milliseconds 60
+$clicks = [int]$env:NOD_CLICKS
+for ($i = 0; $i -lt $clicks; $i++) {
+  if ($env:NOD_BUTTON -eq 'right') {
+    [NodWin.Mouse]::mouse_event(0x0008, 0, 0, 0, [System.IntPtr]::Zero)
+    [NodWin.Mouse]::mouse_event(0x0010, 0, 0, 0, [System.IntPtr]::Zero)
+  } else {
+    [NodWin.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.IntPtr]::Zero)
+    [NodWin.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.IntPtr]::Zero)
+  }
+  Start-Sleep -Milliseconds 80
+}
+`;
+
+async function runWindowsClick(input: { x: number; y: number; clicks?: number; button?: 'left' | 'right' }) {
+  await runWindowsPowerShell(windowsMouseScript, {
+    NOD_X: String(Math.round(input.x)),
+    NOD_Y: String(Math.round(input.y)),
+    NOD_CLICKS: String(input.clicks ?? 1),
+    NOD_BUTTON: input.button ?? 'left',
+  });
+}
+
+async function runWindowsMove(points: Array<{ x: number; y: number }>) {
+  for (const point of points) {
+    await runWindowsPowerShell(
+      'Add-Type -Namespace NodWin -Name Cursor -MemberDefinition \'[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);\' ; [void][NodWin.Cursor]::SetCursorPos([int]$env:NOD_X, [int]$env:NOD_Y)',
+      { NOD_X: String(Math.round(point.x)), NOD_Y: String(Math.round(point.y)) },
+    );
+  }
+  const last = points[points.length - 1]!;
+  return { x: last.x, y: last.y, points: points.length, durationMs: 0 };
+}
+
+async function runWindowsScroll(input: { direction: string; amount: number; x?: number; y?: number }) {
+  const delta = Math.round(input.amount) * 120 * (input.direction === 'down' || input.direction === 'right' ? -1 : 1);
+  const flag = input.direction === 'left' || input.direction === 'right' ? '0x1000' : '0x0800';
+  await runWindowsPowerShell(
+    `Add-Type -Namespace NodWin -Name Wheel -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, System.IntPtr extra);'; if ($env:NOD_X) { [void][NodWin.Wheel]::SetCursorPos([int]$env:NOD_X, [int]$env:NOD_Y) }; [NodWin.Wheel]::mouse_event(${flag}, 0, 0, [int]$env:NOD_DELTA, [System.IntPtr]::Zero)`,
+    { NOD_X: input.x !== undefined ? String(Math.round(input.x)) : '', NOD_Y: input.y !== undefined ? String(Math.round(input.y)) : '', NOD_DELTA: String(delta) },
+  );
+}
+
+async function runWindowsType(text: string) {
+  await runWindowsPowerShell(
+    "Set-Clipboard -Value $env:NOD_TEXT; Start-Sleep -Milliseconds 80; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')",
+    { NOD_TEXT: text },
+  );
+}
+
+const windowsKeyMap: Record<string, string> = {
+  enter: '{ENTER}', return: '{ENTER}', tab: '{TAB}', escape: '{ESC}', esc: '{ESC}',
+  space: ' ', delete: '{DEL}', backspace: '{BACKSPACE}', left: '{LEFT}', right: '{RIGHT}',
+  down: '{DOWN}', up: '{UP}', home: '{HOME}', end: '{END}', pageup: '{PGUP}', pagedown: '{PGDN}',
+};
+
+async function runWindowsKey(keys: string) {
+  const parts = keys.toLowerCase().split('+').map((part) => part.trim()).filter(Boolean);
+  if (!parts.length) throw new Error('Provide keys like ctrl+s or enter.');
+  const mainKey = parts[parts.length - 1]!;
+  let prefix = '';
+  for (const mod of parts.slice(0, -1)) {
+    if (mod === 'cmd' || mod === 'command' || mod === 'meta' || mod === 'ctrl' || mod === 'control') prefix += '^';
+    else if (mod === 'alt' || mod === 'opt' || mod === 'option') prefix += '%';
+    else if (mod === 'shift') prefix += '+';
+    else throw new Error(`Unsupported modifier: ${mod}`);
+  }
+  const mapped = windowsKeyMap[mainKey] ?? (mainKey.length === 1 ? mainKey.replace(/([+^%~(){}[\]])/g, '{$1}') : undefined);
+  if (!mapped) throw new Error(`Unsupported key: ${mainKey}`);
+  await runWindowsPowerShell(
+    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:NOD_KEYS)",
+    { NOD_KEYS: prefix + mapped },
+  );
+}
+
 async function runMacClick(input: {
   x: number;
   y: number;
@@ -349,8 +441,9 @@ async function runMacClick(input: {
   button?: 'left' | 'right';
   app?: string;
 }) {
+  if (process.platform === 'win32') return runWindowsClick(input);
   if (process.platform !== 'darwin')
-    throw new Error('Coordinate click is only available on macOS.');
+    throw new Error('Coordinate click is only available on macOS and Windows.');
   await execFileAsync(
     '/usr/bin/osascript',
     [
@@ -402,8 +495,9 @@ async function runMacMove(input: {
   steps?: number;
   app?: string;
 }) {
+  if (process.platform === 'win32') return runWindowsMove(input.points);
   if (process.platform !== 'darwin')
-    throw new Error('Pointer movement is only available on macOS.');
+    throw new Error('Pointer movement is only available on macOS and Windows.');
   const durationMs = Math.max(
     0,
     Math.min(15_000, input.durationMs ?? (input.points.length > 1 ? 1000 : 0)),
@@ -443,7 +537,8 @@ async function runMacScroll(input: {
   y?: number;
   app?: string;
 }) {
-  if (process.platform !== 'darwin') throw new Error('Desktop scroll is only available on macOS.');
+  if (process.platform === 'win32') return runWindowsScroll(input);
+  if (process.platform !== 'darwin') throw new Error('Desktop scroll is only available on macOS and Windows.');
   await execFileAsync(
     '/usr/bin/osascript',
     [
@@ -462,7 +557,8 @@ async function runMacScroll(input: {
 }
 
 async function runMacType(input: { text: string; app?: string }) {
-  if (process.platform !== 'darwin') throw new Error('Desktop typing is only available on macOS.');
+  if (process.platform === 'win32') return runWindowsType(input.text);
+  if (process.platform !== 'darwin') throw new Error('Desktop typing is only available on macOS and Windows.');
   await execFileAsync(
     '/usr/bin/osascript',
     ['-l', 'JavaScript', '-e', jxaTypeScript, input.text, input.app ?? ''],
@@ -474,8 +570,9 @@ async function runMacType(input: { text: string; app?: string }) {
 }
 
 async function runMacKey(input: { keys: string; app?: string }) {
+  if (process.platform === 'win32') return runWindowsKey(input.keys);
   if (process.platform !== 'darwin')
-    throw new Error('Desktop key combos are only available on macOS.');
+    throw new Error('Desktop key combos are only available on macOS and Windows.');
   const parts = input.keys
     .toLowerCase()
     .split('+')
@@ -525,7 +622,9 @@ async function sendDefaultRelay(input: {
   text: string;
 }) {
   if (process.platform !== 'darwin')
-    throw new Error('Mail and Messages forwarding is only available on macOS.');
+    throw new Error(
+      'Mail and Messages forwarding is only available on macOS; on Windows use an email channel instead.',
+    );
   if (input.channel === 'email') {
     await execFileAsync(
       '/usr/bin/osascript',
@@ -824,10 +923,14 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   const openNativeBrowserImpl =
     dependencies.openNativeBrowser ??
     (async (url: string) => {
+      if (process.platform === 'win32') {
+        await execFileAsync('cmd.exe', ['/c', 'start', '', url], { timeout: 10_000 });
+        return;
+      }
       if (process.platform !== 'darwin') {
         throw new McpApiError(
           'invalid_request',
-          'Opening native browser is only supported on macOS.',
+          'Opening native browser is only supported on macOS and Windows.',
         );
       }
       await execFileAsync('/usr/bin/open', [url], { timeout: 10_000 });
@@ -2032,9 +2135,17 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           }
           return { data: { op: 'activate', app: input.app ?? input.bundle } };
         }
+        if (process.platform === 'win32' && input.app) {
+          await execFileAsync('cmd.exe', ['/c', 'start', '', input.app], { timeout: 10_000 });
+          return { data: { op: 'activate', app: input.app } };
+        }
       }
       if (input.op === 'open' && input.app && !input.bundle && process.platform === 'darwin') {
         await execFileAsync('/usr/bin/open', ['-a', input.app], { timeout: 10_000 });
+        return { data: { op: 'open', app: input.app } };
+      }
+      if (input.op === 'open' && input.app && !input.bundle && process.platform === 'win32') {
+        await execFileAsync('cmd.exe', ['/c', 'start', '', input.app], { timeout: 10_000 });
         return { data: { op: 'open', app: input.app } };
       }
       if (input.op === 'click') {
@@ -3538,27 +3649,12 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
 
-    const buildHealthPayload = async () => {
-      const [status, ctrl] = await Promise.all([handlers.getStatus(), readControllerState()]);
-      return {
-        ok: true,
-        service: 'nod-mcp',
-        version: serverVersion,
-        uptimeSec: Math.max(0, Math.floor((nowFn() - startedAtMs) / 1000)),
-        capabilities: {
-          ...status.capabilities,
-          directMacFiles: true,
-        },
-        activeController: {
-          connected: ctrl.connected,
-          ...controllerPresence(ctrl),
-          id: ctrl.activeId,
-          name: ctrl.activeName,
-          source: ctrl.source,
-          updatedAt: ctrl.updatedAt,
-        },
-      };
-    };
+    // Health is intentionally minimal; details require authenticated status.
+    const buildHealthPayload = async () => ({
+      ok: true,
+      service: 'nod-mcp',
+      version: serverVersion,
+    });
 
     app.get('/health', async () => buildHealthPayload());
     app.get('/api/instinct/health', async () => buildHealthPayload());

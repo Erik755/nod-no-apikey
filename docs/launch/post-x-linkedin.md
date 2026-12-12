@@ -19,7 +19,7 @@ Repo 👉 https://github.com/Erik755/nod-no-apikey
 - Tokens individuales por agente con rotación sin cortes y `/log` auditable sin secretos
 
 **Post 3:**
-Soporte completo en macOS y parcial en Windows (el servidor, MCP, navegador Chromium, archivos y aprobaciones ya corren en Windows; falta el control nativo de clics/teclado).
+Soporte completo en macOS y parcial en Windows (servidor, MCP, navegador Chromium, archivos y aprobaciones corren en Windows; el control nativo de clics/teclado ya está implementado y pendiente de verificación en un escritorio Windows real).
 
 _Aviso: fork no oficial de `n8n-io/nod` (Apache-2.0). Sin afiliación con n8n, Meta ni Instinct._
 
@@ -40,7 +40,7 @@ Por eso armé **`nod-no-apikey`**, un fork open-source (Apache-2.0) de `n8n-io/n
 - **Control exclusivo con HUD flotante:** puedes tener varios agentes conectados y elegir con un clic cuál tiene el control; cualquier otro agente recibe `controller_not_active` sin efectos secundarios.
 - **Diseño robusto contra duplicados:** idempotencia por `replyToMessageId`, reclamo atómico de mensajes, secuencia monotónica `afterSeq`, hilos aislados por agente y corte inmediato de long-polls al cambiar de controlador.
 - **Seguridad práctica:** solo autenticación `Authorization: Bearer`, tokens por agente con rotación sin cortes, túnel privado (Tailscale/VPN), bitácora auditable sin tokens y aprobaciones visibles en la app antes de borrar o sobrescribir archivos, enviar correos o pagar.
-- **Plataformas:** soporte completo en macOS y compatibilidad parcial en Windows (servidor, MCP, navegador Chromium, archivos y subida por chunks funcionando; control de escritorio por coordenadas pendiente para Windows).
+- **Plataformas:** soporte completo en macOS y compatibilidad parcial en Windows (servidor, MCP, navegador Chromium, archivos y subida por chunks funcionando; control de escritorio por coordenadas implementado en Windows, pendiente de verificación en escritorio real).
 
 Código fuente, guía en 3 pasos y pruebas automatizadas aquí:
 🔗 https://github.com/Erik755/nod-no-apikey

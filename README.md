@@ -20,7 +20,7 @@ Running an autonomous computer-use agent with screenshots, UI snapshots, and mul
 | Dimension                         | Pay-per-use API Key (upstream Nod)                            | External Subscription Agent (`nod-no-apikey`)                       |
 | --------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------- |
 | **Billing model**                 | Metered per input/output token (vision + retries add up fast) | Flat monthly subscription you already pay                           |
-| **Typical heavy automation cost** | Variable (\$30–\$200+/mo with screenshots & loops)            | Predictable fixed subscription                                      |
+| **Typical heavy automation cost** | Variable and can scale quickly with screenshots & loops (illustrative)            | Predictable fixed subscription                                      |
 | **LLM API key inside Nod**        | Required                                                      | **Not required (`llmReady: false` works natively)**                 |
 | **Multi-agent switching**         | Single configured model                                       | **Live Floating HUD switcher** between Muse, Instinct, Claude, etc. |
 | **Regional availability**         | Depends on API billing                                        | Works anywhere your cloud agent supports MCP or HTTP                |
@@ -72,7 +72,7 @@ Open **Settings → MCP Agent** inside Nod to copy the ready-to-paste setup for 
 - **HTTP JSON clients:**
   - Base URL: `https://your-private-tunnel-host/api/instinct`
   - Header: `Authorization: Bearer YOUR_AGENT_TOKEN`
-  - Public health check (no sensitive data): `GET https://your-private-tunnel-host/health`
+  - Minimal public health check (`ok` + version only): `GET https://your-private-tunnel-host/health`
 
 ---
 
@@ -96,8 +96,8 @@ flowchart LR
   - `nod_post_reply` / `POST /reply` are idempotent by `(agentId, replyToMessageId)`: concurrent duplicates return `{ "ok": true, "deduplicated": true, "messageId": "..." }` without creating a second message.
   - `nod_wait_message` / `GET /next` perform **atomic server-side message claiming** with **monotonic `seq` / `afterSeq` cursors** and isolated `threadId` per `agentId`.
   - Switching or pausing the active controller immediately terminates open long-polls with the new `activeController` and invalidates prior claims.
-- **Presence & heartbeat:** Active controllers report activity via `nod_heartbeat` / `POST /heartbeat` (or any authenticated request). `/status`, `/health`, and `/controller` expose `alive` (`online` / `stale` / `offline`) and controller `history`. Set `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true` if you want automatic disconnection after 60 seconds of inactivity.
-- **Browser audio & native fallback:** `/status` and `/health` report `browserAudioToSystemSpeakers: false` for Nod's containerized Chromium browser and provide `open_native_browser(url)` to open URLs in the host's native browser with system speaker audio.
+- **Presence & heartbeat:** Active controllers report activity via `nod_heartbeat` / `POST /heartbeat` (or any authenticated request). `/status` and `/controller` (authenticated) expose `alive` (`online` / `stale` / `offline`) and controller `history`. Set `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true` if you want automatic disconnection after 60 seconds of inactivity.
+- **Browser audio & native fallback:** `/status` (authenticated) reports `browserAudioToSystemSpeakers: false` for Nod's containerized Chromium browser and provide `open_native_browser(url)` to open URLs in the host's native browser with system speaker audio.
 
 ---
 
@@ -105,7 +105,7 @@ flowchart LR
 
 | Capability                         | MCP Tool (`/api/mcp`)                        | HTTP Endpoint (`/api/instinct/*`, Bearer auth)          |
 | ---------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
-| Health (no secrets)                | —                                            | `GET /health`                                           |
+| Health (minimal: `ok` + version)                | —                                            | `GET /health`                                           |
 | Status & capabilities              | `nod_status`                                 | `GET /status`                                           |
 | Controller & history               | `nod_status`                                 | `GET /controller`                                       |
 | Heartbeat                          | `nod_heartbeat`                              | `POST /heartbeat`                                       |
@@ -148,12 +148,11 @@ All errors follow a consistent structured format:
 - **macOS — Full compatibility:** Desktop app, Floating Agent HUD, full Computer Use, native browser opening, Chromium browser, safe local files, chunked uploads, approvals, and optional Mail/Messages notifications.
 - **Windows — Partial compatibility:**
   - **Works on Windows:** Core server, MCP `/api/mcp`, HTTP `/api/instinct/*`, Bearer & per-agent token auth, exclusive `activeController` lock, isolated agent threads, `afterSeq` long-poll, Chromium browser (`agent-browser-win32-x64.exe`), safe local files, chunked uploads, approvals, `/health`, `/log`, and Windows Electron build scripts (`desktop:windows:build`).
+  - **Windows desktop input (implemented, pending real-Windows verification):** coordinate click/move/scroll, typing, and key combos run through PowerShell + `user32`/`SendKeys`; `open_native_browser` and app open/activate use `cmd /c start`. These paths are covered by the Windows CI job (`windows-2025`) for install/build/tests, but interactive desktop input has not yet been verified on a real Windows desktop, so treat it as partial until that check passes.
   - **Exact limitations on Windows today:**
-    1. Coordinate-based desktop control (`click` by `x,y`, `move`, `hover` by `x,y`, `scroll`, UTF-8 clipboard `type`, and `key` shortcuts in `src/server/mcp.ts`) currently relies on macOS `osascript` / JXA / CoreGraphics and is unavailable on Windows.
-    2. `open_native_browser(url)` currently calls macOS `/usr/bin/open` and returns an error on Windows.
-    3. Optional new-message and standby relay notifications via Apple `Mail.app` and `Messages.app` (`src/server/mcp.ts` and `desktop/main/agent-hud.mjs`) are macOS-only and disabled on Windows.
-    4. Desktop Accessibility and Screen Recording permission prompts are macOS-specific.
-
+    1. Mail/Messages relay notifications are macOS-only; on Windows the relay returns a clear error — use an email channel instead.
+    2. Desktop Accessibility and Screen Recording permission prompts are macOS-specific.
+    3. Interactive coordinate input and native-browser opening on Windows are implemented but not yet verified on a real Windows desktop (CI covers install, build, and the MCP test suite).
 ---
 
 ## Verification & Tests

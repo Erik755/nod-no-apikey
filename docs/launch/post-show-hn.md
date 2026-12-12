@@ -14,7 +14,7 @@ With `nod-no-apikey`, Nod runs locally on `127.0.0.1:4310` (meant to be reached 
 - **Exclusive server-side controller lock + floating HUD:** switch live between multiple agents (e.g. Muse and Instinct). Inactive agents get `controller_not_active` with zero side effects, and open long-polls terminate immediately when the controller changes.
 - **Idempotency & concurrency safety:** `(agentId, replyToMessageId)` reply deduplication, atomic server-side message claims, monotonic `afterSeq` cursors, and isolated threads per agent.
 - **Human-in-the-loop approvals:** file deletes/overwrites, `rm`, emails, and payments pause on a pending approval card in Nod until approved.
-- **macOS full support / Windows partial support** (MCP/HTTP server, Chromium browser, files, chunked uploads, and approvals work on Windows; coordinate-based desktop input, `open_native_browser`, and Apple Mail/Messages relay are macOS-only for now).
+- **macOS full support / Windows partial support** (MCP/HTTP server, Chromium browser, files, chunked uploads, and approvals work on Windows; coordinate-based desktop input and `open_native_browser` are implemented on Windows (PowerShell/user32, `cmd /c start`) pending real-desktop verification; Apple Mail/Messages relay remains macOS-only).
 
 _Note: Unofficial fork of `n8n-io/nod`, not affiliated with n8n, Meta, or Instinct._
 

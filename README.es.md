@@ -20,7 +20,7 @@ Usar un agente de _computer use_ con capturas de pantalla, árboles de interfaz 
 | Concepto                           | API Key por uso (Nod original)                                        | Suscripción externa (`nod-no-apikey`)                                  |
 | ---------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | **Modelo de cobro**                | Por token de entrada/salida (capturas y reintentos disparan el costo) | Suscripción mensual fija que ya pagas                                  |
-| **Costo en automatización diaria** | Variable e impredecible (\$30–\$200+ USD/mes)                         | Costo fijo predecible                                                  |
+| **Costo en automatización diaria** | Variable e impredecible; escala rápido con capturas y ciclos (ejemplo ilustrativo)                         | Costo fijo predecible                                                  |
 | **API key dentro de Nod**          | Obligatoria                                                           | **No requerida (`llmReady: false` funciona nativamente)**              |
 | **Múltiples agentes**              | Un solo modelo configurado                                            | **Selector en vivo (HUD flotante)** entre Muse, Instinct, Claude, etc. |
 | **Disponibilidad regional**        | Sujeta a facturación de API                                           | Funciona desde cualquier país donde tengas acceso a tu agente          |
@@ -72,7 +72,7 @@ Abre **Settings → MCP Agent** dentro de Nod para copiar la configuración list
 - **Clientes HTTP JSON:**
   - URL base: `https://tu-tunel-privado/api/instinct`
   - Header: `Authorization: Bearer TU_TOKEN_DE_AGENTE`
-  - Salud pública (sin datos sensibles): `GET https://tu-tunel-privado/health`
+  - Salud pública mínima (solo `ok` + versión): `GET https://tu-tunel-privado/health`
 
 ---
 
@@ -96,8 +96,8 @@ flowchart LR
   - Idempotencia por `(agentId, replyToMessageId)` en `nod_post_reply` y `/reply` (`deduplicated: true` si ya existe respuesta).
   - Reclamo atómico de mensajes y cursor monotónico `seq` / `afterSeq` en `nod_wait_message` y `/next`, con hilos (`threadId`) aislados por `agentId`.
   - Al cambiar o pausar el controlador, los long-polls del controlador anterior terminan de inmediato con el nuevo `activeController` e invalidan sus reclamos.
-- **Presencia y heartbeat:** los controladores reportan actividad vía `nod_heartbeat` / `POST /heartbeat` (o cualquier petición autenticada). `/status`, `/health` y `/controller` exponen `alive` (`online` / `stale` / `offline`) e historial (`history`). Si deseas desconexión automática a los 60 s sin actividad, activa `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true`.
-- **Navegador y audio:** `/status` y `/health` indican `browserAudioToSystemSpeakers: false` para el navegador Chromium en contenedor e incluyen `open_native_browser(url)` para abrir enlaces en el navegador nativo con audio por las bocinas del sistema.
+- **Presencia y heartbeat:** los controladores reportan actividad vía `nod_heartbeat` / `POST /heartbeat` (o cualquier petición autenticada). `/status` y `/controller` (autenticados) exponen `alive` (`online` / `stale` / `offline`) e historial (`history`). Si deseas desconexión automática a los 60 s sin actividad, activa `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true`.
+- **Navegador y audio:** `/status` (autenticado) indica `browserAudioToSystemSpeakers: false` para el navegador Chromium en contenedor e incluyen `open_native_browser(url)` para abrir enlaces en el navegador nativo con audio por las bocinas del sistema.
 
 ---
 
@@ -116,12 +116,11 @@ flowchart LR
 - **macOS — Compatibilidad completa:** app de escritorio, HUD flotante, Computer Use completo, navegador nativo, navegador Chromium, archivos seguros, subida por chunks, aprobaciones y avisos opcionales por Mail/Messages.
 - **Windows — Compatibilidad parcial:**
   - **Funciona en Windows:** servidor MCP (`/api/mcp`), API HTTP (`/api/instinct/*`), autenticación Bearer y tokens por agente, candado exclusivo `activeController`, hilos aislados, `afterSeq`, navegador Chromium (`agent-browser-win32-x64.exe`), archivos locales seguros, subida por chunks, aprobaciones, `/health`, `/log` y scripts de empaquetado Electron (`desktop:windows:build`).
+  - **Entrada de escritorio en Windows (implementada, pendiente de verificación en Windows real):** clic/movimiento/scroll por coordenadas, escritura y atajos corren vía PowerShell + `user32`/`SendKeys`; `open_native_browser` y abrir/activar apps usan `cmd /c start`. El job de CI en Windows (`windows-2025`) cubre instalación, build y pruebas, pero la entrada interactiva aún no se verifica en un escritorio Windows real: trátala como parcial hasta esa prueba.
   - **Limitaciones exactas en Windows hoy:**
-    1. El control de escritorio por coordenadas (`click` por `x,y`, `move`, `hover` por `x,y`, `scroll`, escritura UTF-8 por portapapeles `type` y atajos `key` en `src/server/mcp.ts`) usa `osascript` / JXA / CoreGraphics de macOS y no está disponible en Windows.
-    2. `open_native_browser(url)` invoca `/usr/bin/open` de macOS y devuelve error en Windows.
-    3. Los avisos opcionales por Apple `Mail.app` y `Messages.app` (`src/server/mcp.ts` y `desktop/main/agent-hud.mjs`) son exclusivos de macOS y quedan desactivados en Windows.
-    4. Los flujos de permisos de Accesibilidad y Grabación de pantalla en el onboarding son específicos de macOS.
-
+    1. Los avisos por Mail/Messages son exclusivos de macOS; en Windows el relay devuelve un error claro — usa un canal de correo.
+    2. Los permisos de Accesibilidad y Grabación de pantalla son específicos de macOS.
+    3. La entrada por coordenadas y el navegador nativo en Windows están implementados pero no verificados en un escritorio Windows real (CI cubre instalación, build y la suite MCP).
 ---
 
 ## Verificación y pruebas

@@ -37,7 +37,7 @@
 **Texto en pantalla:** `github.com/Erik755/nod-no-apikey (Apache-2.0)`
 **Voz:**
 
-> "Lo dejé open-source en mi GitHub —el link está en mi perfil—, es un fork no oficial de `n8n-io/nod` sin afiliación con n8n, Meta ni Instinct. Funciona completo en Mac y parcialmente en Windows. Comenta **NOD** si quieres ver cómo configurarlo en 3 pasos."
+> "Lo dejé open-source en mi GitHub —el link está en mi perfil—, es un fork no oficial de `n8n-io/nod` sin afiliación con n8n, Meta ni Instinct. Funciona completo en Mac y parcialmente en Windows, con el control nativo ya implementado y en verificación. Comenta **NOD** si quieres ver cómo configurarlo en 3 pasos."
 
 ---
 

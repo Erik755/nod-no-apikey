@@ -380,6 +380,10 @@ jobs:
             tests/integrations.test.ts
       - name: Check local file rules on Windows
         run: pnpm exec tsx --test --test-name-pattern="local file rules" tests/sandbox.test.ts
+      - name: Check MCP server (nod-no-apikey) on Windows
+        run: |
+          pnpm run typecheck
+          pnpm exec tsx --test tests/mcp-server.test.ts
       - name: Fetch the pinned PostgreSQL build for Windows
         run: node desktop/scripts/postgres-binaries.mjs
       - name: Check the host database on Windows

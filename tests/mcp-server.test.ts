@@ -1531,19 +1531,11 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
   try {
     const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(healthRes.status, 200);
-    const healthJson = (await healthRes.json()) as {
-      ok: boolean;
-      version: string;
-      uptimeSec: number;
-      capabilities: { browserAudioToSystemSpeakers: boolean; openNativeBrowser: boolean };
-      activeController: { connected: boolean; name: string | null };
-    };
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.version, '0.1.0');
-    assert.equal(typeof healthJson.uptimeSec, 'number');
-    assert.equal(healthJson.capabilities.browserAudioToSystemSpeakers, false);
-    assert.equal(healthJson.capabilities.openNativeBrowser, true);
-    assert.equal(healthJson.activeController.name, 'Instinct');
+    // Unauthenticated /health is minimal: no controller or capabilities.
+    assert.deepEqual(Object.keys(healthJson).sort(), ['ok', 'service', 'version']);
 
     const createInstinctTok = await fetch(`http://127.0.0.1:${port}/api/mcp/agent-tokens/rotate`, {
       method: 'POST',

@@ -16,7 +16,7 @@ Instead of calling an LLM API from inside Nod, Nod becomes a **local MCP + HTTP 
 - **Security first:** Bearer-only auth (no tokens in URLs), per-agent tokens with graceful rotation, auditable `/log` with automatic token redaction, and approval cards in the app before deleting/overwriting files, sending email, or payments.
 - **Bonus:** Detects that containerized Chromium has no system speaker audio (`browserAudioToSystemSpeakers: false`) and adds `open_native_browser(url)` when you want media/audio natively.
 
-**Platform note:** Full support on macOS; partial support on Windows (server, MCP/HTTP, Chromium browser, files, chunked uploads, and approvals work on Windows; coordinate desktop clicks/typing and `open_native_browser` are currently macOS-only).
+**Platform note:** Full support on macOS; partial support on Windows (server, MCP/HTTP, Chromium browser, files, chunked uploads, and approvals work on Windows; coordinate desktop clicks/typing and `open_native_browser` are implemented on Windows pending real-desktop verification; Mail/Messages relay is macOS-only).
 
 _Disclaimer: Unofficial fork of `n8n-io/nod`. Not affiliated with n8n, Meta, or Instinct. Each user connects their own account under each service's terms._
 
