@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_URL="${NOD_REPO_URL:-https://github.com/Erik755/nod-no-apikey.git}"
 INSTALL_DIR="${NOD_INSTALL_DIR:-$HOME/nod-no-apikey}"
-NODE_VERSION="24.14.0"
+NODE_VERSION="24.24.0"
 
 echo "==> Installing nod-no-apikey (no API key required)"
 
@@ -12,12 +12,12 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-export PATH="$HOME/.local/node/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 need_node=1
 if command -v node >/dev/null 2>&1; then
-  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-  if [ "$NODE_MAJOR" -ge 24 ]; then
+  NODE_OK="$(node -p 'const [maj, min] = process.versions.node.split(".").map(Number); (maj > 24 || (maj === 24 && min >= 21)) ? 1 : 0' 2>/dev/null || echo 0)"
+  if [ "$NODE_OK" = "1" ]; then
     need_node=0
   fi
 fi
@@ -25,9 +25,17 @@ fi
 if [ "$need_node" -eq 1 ]; then
   OS="$(uname -s)"
   ARCH="$(uname -m)"
-  if [ "$OS" = "Darwin" ]; then
-    NODE_ARCH="$( [ "$ARCH" = "arm64" ] && echo "arm64" || echo "x64" )"
-    NODE_DIST="node-v${NODE_VERSION}-darwin-${NODE_ARCH}"
+  if [ "$OS" = "Darwin" ] || [ "$OS" = "Linux" ]; then
+    NODE_OS="$( [ "$OS" = "Darwin" ] && echo "darwin" || echo "linux" )"
+    case "$ARCH" in
+      arm64|aarch64) NODE_ARCH="arm64" ;;
+      x86_64|amd64) NODE_ARCH="x64" ;;
+      *)
+        echo "Error: Unsupported CPU architecture: $ARCH. Install Node.js 24.21+ manually." >&2
+        exit 1
+        ;;
+    esac
+    NODE_DIST="node-v${NODE_VERSION}-${NODE_OS}-${NODE_ARCH}"
     echo "==> Downloading Node.js v${NODE_VERSION} into $HOME/.local/node ..."
     mkdir -p "$HOME/.local"
     TMP_TGZ="$(mktemp /tmp/nod-node.XXXXXX.tar.gz)"
@@ -38,7 +46,7 @@ if [ "$need_node" -eq 1 ]; then
     rm -f "$TMP_TGZ"
     export PATH="$HOME/.local/node/bin:$PATH"
   else
-    echo "Error: Node.js 24+ is required. Install Node 24+ and re-run this script." >&2
+    echo "Error: Node.js 24.21+ is required. Install Node 24.21+ and re-run this script." >&2
     exit 1
   fi
 fi
@@ -47,9 +55,9 @@ if ! command -v pnpm >/dev/null 2>&1; then
   echo "==> Installing pnpm 10..."
   if command -v corepack >/dev/null 2>&1; then
     corepack enable || true
-    corepack prepare pnpm@10 --activate || npm install -g pnpm@10
+    corepack prepare pnpm@10 --activate || npm install -g --prefix "$HOME/.local" pnpm@10
   else
-    npm install -g pnpm@10
+    npm install -g --prefix "$HOME/.local" pnpm@10
   fi
 fi
 
@@ -91,7 +99,8 @@ if ! grep -qE '^NOD_MCP_TOKEN=[A-Za-z0-9_-]{32,}' .env 2>/dev/null; then
 fi
 
 echo "==> Building web UI, desktop UI, and preparing PostgreSQL binaries..."
-pnpm run build
+pnpm exec vite build
+node desktop/scripts/build-ui.mjs
 node desktop/scripts/postgres-binaries.mjs
 
 echo ""
@@ -118,6 +127,6 @@ if [ "${NOD_SKIP_LAUNCH:-0}" != "1" ]; then
     open -a /Applications/Nod.app
   else
     echo "==> Launching Nod Desktop App..."
-    exec pnpm run desktop:dev
+    exec pnpm run desktop:dev </dev/null
   fi
 fi
