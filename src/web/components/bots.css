@@ -1114,6 +1114,8 @@ button.panel-row-head {
   .bot-foot {
     order: 2;
     flex: none;
+    flex-direction: row;
+    align-items: center;
     margin: 0;
   }
   .bot-foot-item {

@@ -445,15 +445,18 @@ select.input {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   flex: 1;
 }
 .workspace-body {
   display: flex;
+  min-width: 0;
   min-height: 0;
   flex: 1;
 }
 .main-workspace {
   min-width: 0;
+  min-height: 0;
   flex: 1;
   overflow: auto;
   scrollbar-gutter: stable;
