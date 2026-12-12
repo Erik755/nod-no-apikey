@@ -926,15 +926,28 @@ export function createComputerHelper({
         })),
       ),
     }),
-    windows: async (request) => ({
-      windows: (await run(['list-windows', '--app', appArg(request)]))
-        .filter((window) => window.pid === request.pid && window.accessible !== false)
-        .map((window) => ({
-          id: window.id,
-          title: window.title ?? '',
-          ...(window.visible === false ? { hidden: true } : {}),
-        })),
-    }),
+    windows: async (request) => {
+      const hasApp = Boolean(request.app || request.bundle);
+      const args = hasApp ? ['list-windows', '--app', appArg(request)] : ['list-windows'];
+      const targetPid =
+        request.pid !== undefined && request.pid !== null && request.pid !== ''
+          ? Number(request.pid)
+          : undefined;
+      return {
+        windows: (await run(args))
+          .filter(
+            (window) =>
+              (targetPid === undefined || window.pid === targetPid) && window.accessible !== false,
+          )
+          .map((window) => ({
+            id: window.id,
+            title: window.title ?? '',
+            ...(!hasApp && window.app_name ? { app: window.app_name } : {}),
+            ...(!hasApp && typeof window.pid === 'number' ? { pid: window.pid } : {}),
+            ...(window.visible === false ? { hidden: true } : {}),
+          })),
+      };
+    },
     locate: async (request) => {
       const { bundle, name, program } = await locate(request);
       return { bundle, name, program };
