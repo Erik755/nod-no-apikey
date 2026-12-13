@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BrowserWindow, ipcMain, screen, systemPreferences } from 'electron';
 
-const collapsedSize = { width: 256, height: 44 };
+const collapsedSize = { width: 278, height: 44 };
 const expandedSize = { width: 312, height: 410 };
 const chatSize = { width: 344, height: 452 };
 
@@ -106,7 +106,13 @@ function inferChannel(recipient, explicit) {
   return String(recipient || '').includes('@') ? 'email' : 'imessage';
 }
 
-export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, engineRequest }) {
+export function createAgentHud({
+  desktopRoot,
+  profileRoot,
+  getPublicEndpoint,
+  engineRequest,
+  onVisibilityChange,
+}) {
   const controllerPath = join(profileRoot, 'mcp-controller.json');
   const relayPath = join(profileRoot, 'mcp-relay.json');
   const relayStatusPath = join(profileRoot, 'mcp-relay-status.json');
@@ -115,6 +121,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, en
   let win;
   let expanded = false;
   let hudMode = 'collapsed';
+  let userHidden = false;
   let startupPicker = false;
   let pollTimer;
   let lastRaw = '';
@@ -500,6 +507,11 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, en
       return { expanded, mode: hudMode };
     });
 
+    ipcMain.handle('nod:hud:hide', () => {
+      hide({ byUser: true });
+      return { ok: true, hidden: true };
+    });
+
     ipcMain.handle('nod:hud:tunnel-health', async () => {
       if (typeof engineRequest !== 'function') return { ok: false, publicOk: false };
       try {
@@ -719,8 +731,39 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, en
     } catch {}
   }
 
-  async function show({ expandOnStart = false } = {}) {
+  function isVisible() {
+    return Boolean(win && !win.isDestroyed() && win.isVisible());
+  }
+
+  function isUserHidden() {
+    return userHidden;
+  }
+
+  function hide({ byUser = false } = {}) {
+    if (byUser) userHidden = true;
+    startupPicker = false;
+    hudMode = 'collapsed';
+    expanded = false;
+    if (win && !win.isDestroyed()) {
+      applyWindowSize(false, 'collapsed');
+      win.hide();
+    }
+    onVisibilityChange?.();
+  }
+
+  async function toggle() {
+    if (isVisible()) {
+      hide({ byUser: true });
+      return false;
+    }
+    await show({ force: true });
+    return true;
+  }
+
+  async function show({ expandOnStart = false, force = false } = {}) {
     if (disposed) return;
+    if (force) userHidden = false;
+    if (userHidden && !force) return;
     registerIpc();
     registerSpaceObserver();
     const state = await readControllerState();
@@ -733,6 +776,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, en
       applyFloatingBehavior(win);
       win.moveTop();
       await pushState(shouldExpand ? { _forceExpand: true } : {});
+      onVisibilityChange?.();
       return;
     }
     const bounds = await loadInitialBounds();
@@ -781,6 +825,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, en
     applyFloatingBehavior(win);
     win.moveTop();
     await pushState(shouldExpand ? { _forceExpand: true } : {});
+    onVisibilityChange?.();
 
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
@@ -817,5 +862,5 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, en
     win = undefined;
   }
 
-  return { show, destroy, pushState, disconnectAll };
+  return { show, hide, toggle, isVisible, isUserHidden, destroy, pushState, disconnectAll };
 }

@@ -418,6 +418,7 @@
         <button class="toggle-btn" id="toggleBtn" title="Cambiar agente o reconectar túnel">
           ▾
         </button>
+        <button class="toggle-btn" id="hideBtn" title="Ocultar ventana flotante">−</button>
       </div>
 
       <div class="panel panel-agents" id="panelAgents">
@@ -486,6 +487,7 @@
       const chatBtn = document.getElementById('chatBtn');
       const unreadBadge = document.getElementById('unreadBadge');
       const toggleBtn = document.getElementById('toggleBtn');
+      const hideBtn = document.getElementById('hideBtn');
       const statusText = document.getElementById('statusText');
       const disconnectBtn = document.getElementById('disconnectBtn');
       const tunnelDot = document.getElementById('tunnelDot');
@@ -720,6 +722,10 @@
 
       toggleBtn.addEventListener('click', () => {
         void setMode(mode === 'agents' ? 'collapsed' : 'agents');
+      });
+
+      hideBtn.addEventListener('click', () => {
+        void window.nodHud.hide();
       });
 
       reconnectBtn.addEventListener('click', async () => {

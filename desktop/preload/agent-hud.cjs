@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('nodHud', {
   removeProfile: (profileId) => ipcRenderer.invoke('nod:hud:remove-profile', profileId),
   setExpanded: (expanded) => ipcRenderer.invoke('nod:hud:set-expanded', Boolean(expanded)),
   setMode: (mode) => ipcRenderer.invoke('nod:hud:set-mode', mode),
+  hide: () => ipcRenderer.invoke('nod:hud:hide'),
   tunnelHealth: () => ipcRenderer.invoke('nod:hud:tunnel-health'),
   reconnectTunnel: () => ipcRenderer.invoke('nod:hud:reconnect-tunnel'),
   getMessages: () => ipcRenderer.invoke('nod:hud:get-messages'),

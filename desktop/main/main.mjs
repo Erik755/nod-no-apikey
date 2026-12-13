@@ -179,6 +179,7 @@ const agentHud = createAgentHud({
   desktopRoot,
   profileRoot,
   engineRequest,
+  onVisibilityChange: () => refreshTray(),
   getPublicEndpoint: async () => {
     try {
       const saved = JSON.parse(await readFile(join(profileRoot, 'mcp-public-url.json'), 'utf8'));
@@ -1587,6 +1588,9 @@ function showSettings(section = 'general', loading = false) {
 function showEngine({ focus = true } = {}) {
   if (quitting) return;
   void app.dock?.show();
+  if (engineBound && !agentHud.isUserHidden()) {
+    void agentHud.show().catch(() => {});
+  }
   if (startupFeedbackOpen && setupWindow && !setupWindow.isDestroyed()) {
     if (focus) {
       setupWindow.show();
@@ -2954,6 +2958,10 @@ function closeApp() {
 }
 
 function appClosed() {
+  if (!openWindow()) {
+    agentHud.hide();
+    refreshTray();
+  }
   if (quitting || !onboardingCompleted || openWindow()) return;
   app.dock?.hide();
   void showKeptOnNotice().catch(() => {});
@@ -3425,6 +3433,10 @@ function refreshTray() {
       : []),
     { type: 'separator' },
     { label: 'Open Nod', click: showEngine },
+    {
+      label: agentHud.isVisible() ? 'Hide Floating HUD' : 'Show Floating HUD',
+      click: () => void agentHud.toggle().catch(() => {}),
+    },
     { label: 'Settings…', click: () => showSettings() },
     { label: 'Report bug…', click: showFeedback },
     {
@@ -3889,6 +3901,7 @@ async function quit(
   { relaunch = false } = {},
 ) {
   quitting = true;
+  agentHud.hide();
   stayAwake(false);
   systemAwake?.close();
   startupFeedback.close();
@@ -4090,7 +4103,9 @@ async function startEngine({ database, signal }) {
         : agentHud.disconnectAll({ notify: false }).catch(() => {});
       void readyStep.finally(() => {
         void startMcpTunnel(port);
-        void agentHud.show({ expandOnStart: !permissionRelaunch }).catch(() => {});
+        if (openWindow() && !agentHud.isUserHidden()) {
+          void agentHud.show({ expandOnStart: !permissionRelaunch }).catch(() => {});
+        }
       });
     }
     if (engine === child && message?.type === 'nod-starting') {
@@ -4450,8 +4465,11 @@ else {
   app.on('activate', () => {
     if (app.isReady()) showEngine();
   });
-  app.on('window-all-closed', () => {});
+  app.on('window-all-closed', () => {
+    agentHud.hide();
+  });
   app.on('before-quit', (event) => {
+    agentHud.hide();
     if (installingUpdate) return;
     event.preventDefault();
     if (quitting) return;
@@ -4717,6 +4735,11 @@ else {
             label: 'Nod',
             submenu: [
               { role: 'about' },
+              {
+                label: 'Toggle Floating HUD',
+                accelerator: 'CmdOrCtrl+Shift+H',
+                click: () => void agentHud.toggle().catch(() => {}),
+              },
               { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => showSettings() },
               { label: 'Report bug…', click: showFeedback },
               {
