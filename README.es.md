@@ -3,7 +3,7 @@
 **El [n8n-io/nod](https://github.com/n8n-io/nod) original exige una API key de pago por uso. `nod-no-apikey` convierte a Nod en un motor de ejecución local que puedes controlar directamente con tus agentes de suscripción (como Muse o Instinct) vía MCP y HTTP — sin necesidad de API key dentro de Nod.**
 
 > [!NOTE]
-> Fork no oficial de [n8n-io/nod](https://github.com/n8n-io/nod). Sin afiliación con n8n, Meta ni Instinct. Cada usuario conecta su propia cuenta y es responsable de cumplir los términos de cada servicio.
+> Fork no oficial de comunidad de [n8n-io/nod](https://github.com/n8n-io/nod) (Apache-2.0). Sin afiliación, patrocinio ni respaldo de n8n, Meta, Instinct, Apple, Google, Anthropic, OpenAI ni Microsoft. **Nod +MCP no recoge ninguna información ni telemetría** (100% local). Las políticas de privacidad y términos de los agentes externos que conectes no son responsabilidad nuestra.
 
 🇺🇸 [Read in English (`README.md`)](./README.md)
 
@@ -103,6 +103,15 @@ flowchart LR
   - Al cambiar o pausar el controlador, los long-polls del controlador anterior terminan de inmediato con el nuevo `activeController` e invalidan sus reclamos.
 - **Presencia y heartbeat:** los controladores reportan actividad vía `nod_heartbeat` / `POST /heartbeat` (o cualquier petición autenticada). `/status` y `/controller` (autenticados) exponen `alive` (`online` / `stale` / `offline`) e historial (`history`). Si deseas desconexión automática a los 60 s sin actividad, activa `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true`.
 - **Navegador y audio:** `/status` (autenticado) indica `browserAudioToSystemSpeakers: false` para el navegador Chromium en contenedor e incluyen `open_native_browser(url)` para abrir enlaces en el navegador nativo con audio por las bocinas del sistema.
+
+---
+
+## Privacidad y datos (Cero telemetría)
+
+- **Nod +MCP NO recoge información del usuario:** Se eliminó y deshabilitó por completo toda telemetría de uso (PostHog), encuestas, envío de trazas de conversación, exportadores OTLP, webhooks de registro de correo y envíos externos de reportes de error. La app de escritorio aplica una política CSP estricta (`connect-src 'self'`) y desactiva por defecto el sondeo automático de actualizaciones.
+- **100% local en tu equipo:** Tus chats, base de datos local, skills, configuración de avisos y tokens (`mode 0600`) viven únicamente en tu computadora.
+- **Los agentes externos NO son responsabilidad nuestra:** Al conectar un agente de IA externo (**Muse**, **Instinct**, **Gemini**, **Claude**, etc.) o un servicio de túnel/mensajería (**Tailscale**, **iMessage/Mail**, **Gmail SMTP**), cada proveedor opera bajo **sus propias políticas de privacidad y términos de servicio**. `nod-no-apikey` y sus mantenedores no controlan ni asumen responsabilidad alguna sobre cómo esos agentes externos recopilan, procesan, almacenan o comparten la información que tú decidas enviarles.
+- Consulta [`PRIVACY.md`](./PRIVACY.md) para el detalle completo y cómo borrar todos tus datos locales.
 
 ---
 

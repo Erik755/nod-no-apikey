@@ -10,6 +10,7 @@ export async function copyEngineSource({ root, target, platform = 'darwin' }) {
     'dist/web',
     'LICENSE',
     'NOTICE',
+    'PRIVACY.md',
     'desktop/main/engine.mjs',
     'desktop/main/feedback.mjs',
     'desktop/main/system-certificates.mjs',

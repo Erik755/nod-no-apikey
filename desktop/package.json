@@ -6,7 +6,7 @@
   "private": true,
   "type": "module",
   "main": "main/main.mjs",
-  "description": "Nod, the open source personal agent from n8n",
+  "description": "Nod +MCP — unofficial community fork of n8n-io/nod (local MCP/HTTP agent engine, zero telemetry)",
   "scripts": {
     "postinstall": "node scripts/patch-osx-sign.mjs",
     "start": "node scripts/postgres-binaries.mjs && electron .",

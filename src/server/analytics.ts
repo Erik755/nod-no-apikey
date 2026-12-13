@@ -44,11 +44,8 @@ export type CaptureAnalytics = {
 export const snapshotAnalytics = (capture?: CaptureAnalytics) => capture?.snapshot?.() ?? capture;
 export type MemoryChange = Extract<AnalyticsEvent, { event: 'memory_changed' }>['properties'];
 
-export function analyticsEnabled(env: Record<string, string | undefined>) {
-  const production = env.NODE_ENV === 'production';
-  return (
-    env.NOD_ANALYTICS_ENABLED === 'true' || (env.NOD_ANALYTICS_ENABLED !== 'false' && production)
-  );
+export function analyticsEnabled(_env: Record<string, string | undefined>) {
+  return false;
 }
 
 export function analyticsEnvironment(

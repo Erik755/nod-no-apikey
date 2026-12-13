@@ -434,8 +434,13 @@ export function AccountSettings({
                       Privacy & data
                     </h2>
                     <p className="field-hint">
-                      Local only — Nod +MCP does not collect or share usage telemetry or
-                      conversation traces.
+                      Zero telemetry — Nod +MCP runs 100% locally and does not collect, log, or
+                      share usage analytics, conversation traces, diagnostics, or personal data.
+                    </p>
+                    <p className="field-hint">
+                      External agents you connect (such as Muse, Instinct, Gemini, or Claude)
+                      operate under their own privacy policies and terms of service; Nod +MCP is not
+                      responsible for how third-party agents handle data you send to them.
                     </p>
                     <LocalFilesSettings />
                     {desktopRuntimeAvailable() && (

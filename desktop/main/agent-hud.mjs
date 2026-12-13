@@ -299,8 +299,8 @@ export function createAgentHud({
         : cleanImessageHandle(profile.recipient);
     const args =
       profile.channel === 'email'
-        ? ['-e', connectMailScript, targetAddr, `[Nod] Conectado: ${profile.name}`, body]
-        : ['-e', connectMessagesScript, targetAddr, body];
+        ? ['-e', connectMailScript, '--', targetAddr, `[Nod] Conectado: ${profile.name}`, body]
+        : ['-e', connectMessagesScript, '--', targetAddr, body];
     await ensureMacAppRunningHidden(profile.channel === 'email' ? 'Mail' : 'Messages');
     return await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
@@ -353,8 +353,8 @@ export function createAgentHud({
         : cleanImessageHandle(profile.recipient);
     const args =
       profile.channel === 'email'
-        ? ['-e', connectMailScript, targetAddr, subject, body]
-        : ['-e', connectMessagesScript, targetAddr, body];
+        ? ['-e', connectMailScript, '--', targetAddr, subject, body]
+        : ['-e', connectMessagesScript, '--', targetAddr, body];
     await ensureMacAppRunningHidden(profile.channel === 'email' ? 'Mail' : 'Messages');
     return await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 12_000, maxBuffer: 256 * 1024 }, (error) => {
@@ -485,34 +485,50 @@ export function createAgentHud({
     return { state: next, notified };
   }
 
+  function assertHudSender(event) {
+    if (
+      !win ||
+      win.isDestroyed() ||
+      event.sender !== win.webContents ||
+      event.senderFrame !== win.webContents.mainFrame
+    ) {
+      throw new Error('Unauthorized HUD IPC sender.');
+    }
+  }
+
   function registerIpc() {
     if (ipcRegistered) return;
     ipcRegistered = true;
 
-    ipcMain.handle('nod:hud:get-state', async () => {
+    ipcMain.handle('nod:hud:get-state', async (event) => {
+      assertHudSender(event);
       const state = await readControllerState();
       return { ...state, ...(startupPicker && !state.connected ? { _forceExpand: true } : {}) };
     });
 
-    ipcMain.handle('nod:hud:set-expanded', (_event, next) => {
+    ipcMain.handle('nod:hud:set-expanded', (event, next) => {
+      assertHudSender(event);
       if (!next) startupPicker = false;
       applyWindowSize(Boolean(next), next ? 'agents' : 'collapsed');
       return { expanded, mode: hudMode };
     });
 
-    ipcMain.handle('nod:hud:set-mode', (_event, mode) => {
+    ipcMain.handle('nod:hud:set-mode', (event, mode) => {
+      assertHudSender(event);
       const clean = mode === 'chat' || mode === 'agents' ? mode : 'collapsed';
       if (clean === 'collapsed') startupPicker = false;
       applyWindowSize(clean !== 'collapsed', clean);
       return { expanded, mode: hudMode };
     });
 
-    ipcMain.handle('nod:hud:hide', () => {
+    ipcMain.handle('nod:hud:hide', (event) => {
+      assertHudSender(event);
       hide({ byUser: true });
       return { ok: true, hidden: true };
     });
 
-    ipcMain.handle('nod:hud:tunnel-health', async () => {
+    ipcMain.handle('nod:hud:tunnel-health', async (event) => {
+      assertHudSender(event);
       if (typeof engineRequest !== 'function') return { ok: false, publicOk: false };
       try {
         const res = await engineRequest('/api/mcp/tunnel-health', {
@@ -525,7 +541,8 @@ export function createAgentHud({
       }
     });
 
-    ipcMain.handle('nod:hud:reconnect-tunnel', async () => {
+    ipcMain.handle('nod:hud:reconnect-tunnel', async (event) => {
+      assertHudSender(event);
       if (typeof engineRequest !== 'function') return { ok: false };
       try {
         const res = await engineRequest('/api/mcp/reconnect-tunnel', {
@@ -540,12 +557,14 @@ export function createAgentHud({
       }
     });
 
-    ipcMain.handle('nod:hud:get-messages', async () => {
+    ipcMain.handle('nod:hud:get-messages', async (event) => {
+      assertHudSender(event);
       const messages = await fetchRecentMessages();
       return { ok: true, messages };
     });
 
-    ipcMain.handle('nod:hud:send-message', async (_event, text) => {
+    ipcMain.handle('nod:hud:send-message', async (event, text) => {
+      assertHudSender(event);
       const clean = String(text || '').trim();
       if (!clean || typeof engineRequest !== 'function') return { ok: false };
       try {
@@ -567,7 +586,8 @@ export function createAgentHud({
       }
     });
 
-    ipcMain.handle('nod:hud:typing', async (_event, typing) => {
+    ipcMain.handle('nod:hud:typing', async (event, typing) => {
+      assertHudSender(event);
       if (typeof engineRequest !== 'function') return { ok: false };
       try {
         await engineRequest('/api/mcp/typing', {
@@ -582,13 +602,15 @@ export function createAgentHud({
       }
     });
 
-    ipcMain.handle('nod:hud:disconnect', async () => {
+    ipcMain.handle('nod:hud:disconnect', async (event) => {
+      assertHudSender(event);
       startupPicker = false;
       const { state, notified } = await disconnectAll({ notify: true, reason: 'pausa' });
       return { ok: true, notified, state };
     });
 
-    ipcMain.handle('nod:hud:connect', async (_event, profileId) => {
+    ipcMain.handle('nod:hud:connect', async (event, profileId) => {
+      assertHudSender(event);
       const current = await readControllerState();
       const profile = current.profiles.find((item) => item.id === profileId);
       if (!profile) throw new Error('Perfil de agente no encontrado.');
@@ -638,7 +660,8 @@ export function createAgentHud({
       return { ok: true, notified, state: next };
     });
 
-    ipcMain.handle('nod:hud:add-connect', async (_event, input) => {
+    ipcMain.handle('nod:hud:add-connect', async (event, input) => {
+      assertHudSender(event);
       const name = String(input?.name || '')
         .trim()
         .slice(0, 60);
@@ -686,7 +709,8 @@ export function createAgentHud({
       return { ok: true, notified, state: next };
     });
 
-    ipcMain.handle('nod:hud:remove-profile', async (_event, profileId) => {
+    ipcMain.handle('nod:hud:remove-profile', async (event, profileId) => {
+      assertHudSender(event);
       const current = await readControllerState();
       const profiles = current.profiles.filter((item) => item.id !== profileId);
       const removedActive = current.activeId === profileId;

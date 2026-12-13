@@ -114,9 +114,9 @@ Only the server holds keys and decides what runs. The model, the workspace and a
 
 ## Report a vulnerability
 
-Report it privately through [GitHub private vulnerability reporting](https://github.com/n8n-io/nod/security/advisories/new), or through [n8n's Vulnerability Disclosure Program](https://n8n.io/report-a-vulnerability/). Don't open a public issue, and never include real passwords, keys or other people's data.
+Report it privately through [GitHub private vulnerability reporting](https://github.com/Erik755/nod-no-apikey/security/advisories/new). Don't open a public issue, and never include real passwords, keys or other people's data.
 
-The team aims to acknowledge your report within 3 business days and to share a first assessment within 10 business days. Confirmed issues get a GitHub security advisory. Read the full [security policy](https://github.com/n8n-io/nod/blob/main/SECURITY.md) for scope and research rules.
+Read the full [security policy](https://github.com/Erik755/nod-no-apikey/blob/main/SECURITY.md) and [privacy policy](https://github.com/Erik755/nod-no-apikey/blob/main/PRIVACY.md) for scope, zero-telemetry guarantees, and third-party agent disclaimers.
 
 ## Where this is enforced
 

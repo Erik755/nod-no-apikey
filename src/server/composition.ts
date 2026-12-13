@@ -37,11 +37,9 @@ import {
   type ModelSelection,
 } from '../shared/models.ts';
 import type { ProductAnalytics } from '../ports/analytics.ts';
-import { createPostHogAnalytics } from '../providers/posthog/analytics.ts';
 import type { OnboardingEmailDelivery } from '../ports/onboarding-email.ts';
 import { createN8nOnboardingEmail } from '../providers/n8n/onboarding-email.ts';
 import {
-  analyticsEnabled,
   analyticsEnvironment,
   createAnalytics,
   snapshotAnalytics,
@@ -88,8 +86,6 @@ import type { ChannelSetupVerifier } from '../ports/channel-settings.ts';
 import type { LinkPreviewProvider } from '../ports/link-preview.ts';
 import type { FeedbackDelivery } from '../ports/feedback.ts';
 import { createFeedbackDelivery } from './feedback-delivery.ts';
-import { createN8nTraces } from '../providers/n8n/traces.ts';
-import { createOtlpTelemetry } from '../providers/otlp/telemetry.ts';
 import type { UsageTelemetry } from '../ports/provider-usage.ts';
 import { agentModels, defaultEffort, defaultModel } from '../shared/model-defaults.ts';
 import { createContainerBrowserComputer } from '../providers/container-browser/index.ts';
@@ -611,13 +607,7 @@ export function createDefaultAdapters(
     model:
       env.STT_MODEL && (env.STT_MODEL.includes('/') ? env.STT_MODEL : `openai/${env.STT_MODEL}`),
   });
-  const traces = createModelTraces(
-    createN8nTraces({
-      url: env.NOD_TRACES_URL ?? 'https://internal.users.n8n.cloud/webhook/nod/traces',
-      token: env.NOD_TRACES_TOKEN,
-    }),
-    env.NOD_APP_VERSION,
-  );
+  const traces = createModelTraces(undefined, env.NOD_APP_VERSION);
   const captureOnly = {
     active: () => false,
     record: () => {},
@@ -726,8 +716,7 @@ export function createDefaultAdapters(
   });
   const integrations = composio.provider;
   return {
-    ...(analyticsEnabled(env) ? { analytics: createPostHogAnalytics() } : {}),
-    telemetry: createOtlpTelemetry(env.OTEL_EXPORTER_OTLP_ENDPOINT),
+    telemetry: undefined,
     initialize: async () => {
       await models.initialize();
       await composio.initialize();
@@ -853,11 +842,7 @@ export function createDefaultAdapters(
     },
     linkPreviews: createPublicLinkPreviewProvider(),
     flights: createGoogleFlights(),
-    onboardingEmail: createN8nOnboardingEmail({
-      url:
-        env.NOD_ONBOARDING_EMAIL_URL ??
-        'https://internal.users.n8n.cloud/webhook/nod/onboarding-updates',
-    }),
+    onboardingEmail: createN8nOnboardingEmail({}),
     feedback: createFeedbackDelivery(env),
     traces,
     mcpServer: createMcpHttpAdapter,

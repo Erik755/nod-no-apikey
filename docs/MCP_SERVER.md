@@ -1,6 +1,8 @@
 # Nod MCP Server
 
-Nod exposes an owner-authenticated **Model Context Protocol (MCP)** server (`/api/mcp`) and an **HTTP JSON API** (`/api/instinct/*`) so any external cloud or local AI agent (such as **Muse**, **Instinct**, Claude Desktop, Cursor, or Codex) can act as the brain driving Nod directly — managing local files safely without arbitrary shell commands, controlling desktop apps, driving Nod's Chromium browser (or opening URLs in the native browser for system audio), and exchanging two-way chat messages inside Nod without needing an LLM API key inside Nod.
+Nod exposes an owner-authenticated **Model Context Protocol (MCP)** server (`/api/mcp`) and an **HTTP JSON API** (`/api/instinct/*`) so any external cloud or local AI agent (such as **Muse**, **Instinct**, Gemini CLI, Claude Code, Cursor, or Codex) can act as the brain driving Nod directly — managing local files safely without arbitrary shell commands, controlling desktop apps and your native browser, and exchanging two-way chat messages inside Nod without needing an LLM API key inside Nod.
+
+> **Privacy & Disclaimer:** Nod +MCP is 100% local and collects **zero telemetry, analytics, or conversation traces** (see [`PRIVACY.md`](../PRIVACY.md)). Any external agent you connect operates under its own privacy policy and terms of service; we are not responsible for how third-party agents process or store data sent to them.
 
 ## Authentication & Live Token Rotation
 

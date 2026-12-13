@@ -98,11 +98,7 @@ const engineRoot = app.isPackaged
   : resolve(desktopRoot, '..');
 const notificationIcon = join(engineRoot, app.isPackaged ? 'dist/web' : 'public', 'nod-logo.png');
 const appPages = JSON.parse(readFileSync(join(engineRoot, 'src/shared/app-pages.json'), 'utf8'));
-const posthogConfig = JSON.parse(
-  readFileSync(join(engineRoot, 'src/shared/posthog-host.json'), 'utf8'),
-);
-const posthogHost = posthogConfig.host;
-const appContentPolicy = desktopContentPolicy(posthogHost);
+const appContentPolicy = desktopContentPolicy();
 let pendingAppPath = process.argv.map((value) => appOpenPath(value, appPages)).find(Boolean);
 let appLinksReady = false;
 app.on('open-url', (event, value) => {
@@ -1997,8 +1993,8 @@ async function notifyStartupRelay(publicEndpoint) {
     });
     const args =
       target.channel === 'email'
-        ? ['-e', startupMailScript, target.recipient, '[Nod] Nod iniciado', body]
-        : ['-e', startupMessagesScript, target.recipient, body];
+        ? ['-e', startupMailScript, '--', target.recipient, '[Nod] Nod iniciado', body]
+        : ['-e', startupMessagesScript, '--', target.recipient, body];
     await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
         const safeError = error
@@ -2195,6 +2191,15 @@ async function startMcpTunnel(port) {
     void notifyStartupRelay(named.publicUrl);
     return;
   }
+  if (!isNamed && process.env.NOD_MCP_TUNNEL !== 'true') {
+    await writeMcpTunnelState({
+      managed: false,
+      mode: 'local_only',
+      status: 'stopped',
+      publicUrl: '',
+    });
+    return;
+  }
   await writeMcpTunnelState({
     managed: true,
     mode: isNamed ? 'named' : 'quick',
@@ -2203,14 +2208,7 @@ async function startMcpTunnel(port) {
   });
   const args = isNamed
     ? ['tunnel', '--no-autoupdate', 'run', '--token', named.token]
-    : [
-        'tunnel',
-        '--no-autoupdate',
-        '--url',
-        `http://127.0.0.1:${port}`,
-        '--http-host-header',
-        `127.0.0.1:${port}`,
-      ];
+    : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`];
   const child = spawn(binary, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -2390,211 +2388,15 @@ function analyticsEnvironment(metadata) {
     : 'development';
 }
 
-async function captureNativeAnalytics({
-  event,
-  distinctId,
-  openedAt,
-  uuid,
-  properties,
-  verifyConsent,
-}) {
-  try {
-    const route = event === 'server_connection_verified' ? '/server' : '/onboarding';
-    const { nodBuild } = JSON.parse(await readFile(join(desktopRoot, 'package.json'), 'utf8'));
-    const saved = await settings.get();
-    if (saved.welcome?.usageData === false) deferAppOpening();
-    if (appOpeningDeferred) return false;
-    if (verifyConsent && !(await verifyConsent())) return false;
-    if (appOpeningDeferred) return false;
-    const response = await fetch(`${posthogConfig.host}/i/v0/e/`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(3_000),
-      body: JSON.stringify({
-        api_key: posthogConfig.key,
-        event,
-        distinct_id: distinctId,
-        uuid,
-        timestamp: new Date(openedAt).toISOString(),
-        properties: {
-          analytics_schema: posthogConfig.schemaVersion,
-          environment: analyticsEnvironment(nodBuild),
-          surface: 'desktop',
-          $lib: 'nod-desktop',
-          $device_type: 'Desktop',
-          $os:
-            process.platform === 'darwin'
-              ? 'Mac OS X'
-              : process.platform === 'win32'
-                ? 'Windows'
-                : process.platform === 'linux'
-                  ? 'Linux'
-                  : process.platform,
-          $os_version: process.getSystemVersion(),
-          app_version: app.getVersion(),
-          ...properties,
-          route,
-          $current_url: `https://app.example${route}`,
-          $pathname: route,
-          $host: 'app.example',
-          $process_person_profile: false,
-          $geoip_disable: true,
-        },
-      }),
-    });
-    if (response.status !== 200) {
-      void response.body?.cancel().catch(() => {});
-      return false;
-    }
-    const result = await response.json();
-    const limited = result?.quota_limited;
-    const accepted =
-      result?.status === 'Ok' &&
-      (limited == null ||
-        limited === '' ||
-        (Array.isArray(limited) && limited.length === 0) ||
-        (typeof limited === 'object' && Object.keys(limited).length === 0));
-    return accepted;
-  } catch {
-    return false;
-  }
+async function captureNativeAnalytics() {
+  return false;
 }
 
-function captureFreshAppOpen() {
-  if (
-    !freshLocalProfile ||
-    !app.isPackaged ||
-    testInstall ||
-    process.env.NOD_ANALYTICS_ENABLED === 'false' ||
-    process.env.NOD_ANALYTICS_ID ||
-    freshAppOpenCapture
-  )
-    return;
-  freshAppOpenCapture = (async () => {
-    const saved = await settings.get().catch(() => null);
-    if (
-      !saved ||
-      saved.serverUrl ||
-      saved.onboardingPreferenceStep === 'complete' ||
-      saved.welcome ||
-      remoteConnection ||
-      onboardingCompleted ||
-      welcomePassed ||
-      connectionSettingsOpen ||
-      onboardingSetupOpen
-    )
-      return false;
-    const analytics = await analyticsConfiguration().catch(() => null);
-    if (!analytics?.enabled || !analytics.distinctId) return false;
-    const openedAt = appOpeningAt ?? Date.now();
-    const uuid = randomUUID();
-    freshAppOpening = { distinctId: analytics.distinctId, openedAt, uuid };
-    const accepted = await captureNativeAnalytics({
-      event: 'app_opened',
-      distinctId: analytics.distinctId,
-      openedAt,
-      uuid,
-      properties: { entry: 'native_setup', server_connection_telemetry_available: true },
-    });
-    if (accepted) claimedAppOpens.add(analytics.distinctId);
-    return accepted;
-  })().catch(() => false);
-}
+function captureFreshAppOpen() {}
 
-function captureStartupPath(path) {
-  if (appOpeningDeferred || onboardingCompleted || welcomePassed || remoteConnection) return;
-  localSetupObservation = path === 'local' ? {} : undefined;
-  captureLocalSetup();
-  const openedAt = Date.now();
-  return Promise.resolve(freshAppOpenCapture)
-    .then(async () => {
-      if (appOpeningDeferred) return;
-      const saved = await settings.get();
-      if (
-        appOpeningDeferred ||
-        saved.welcome?.usageData === false ||
-        saved.welcome?.continued === true
-      )
-        return;
-      if (
-        saved.welcome?.usageData !== true &&
-        !(freshLocalProfile && freshAppOpening && !saved.welcome)
-      )
-        return;
-      const analytics = await analyticsConfiguration();
-      if (!analytics.enabled || !analytics.distinctId) return;
-      if (freshAppOpening && freshAppOpening.distinctId !== analytics.distinctId) return;
-      return captureNativeAnalytics({
-        event: 'startup_path_selected',
-        distinctId: analytics.distinctId,
-        openedAt,
-        uuid: randomUUID(),
-        properties: { path, local_setup_telemetry_available: true },
-      });
-    })
-    .catch(() => {});
-}
+function captureStartupPath() {}
 
-function captureLocalSetup() {
-  const observation = localSetupObservation;
-  if (
-    !observation ||
-    appOpeningDeferred ||
-    quitting ||
-    onboardingCompleted ||
-    welcomePassed ||
-    remoteConnection
-  )
-    return;
-  const phase = (value) =>
-    value === 'error'
-      ? 'failed'
-      : ['idle', 'preparing', 'starting', 'ready'].includes(value)
-        ? value
-        : 'unknown';
-  const failure =
-    (status.phase === 'error' && status.failure) ||
-    (status.runtime?.phase === 'error' && status.runtime.failure) ||
-    {};
-  const code = failure.code ?? failure.errno;
-  const properties = {
-    runtime_status: phase(status.runtime?.phase),
-    startup_status: phase(status.phase),
-    setup_available: status.engineReady === true,
-    platform: ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : 'other',
-    ...(code && { failure_code: code }),
-    ...(failure.step && { failure_step: failure.step }),
-    ...(failure.class && { failure_class: failure.class }),
-    ...(failure.exitCode !== undefined && { failure_exit_code: failure.exitCode }),
-    ...(failure.httpStatus && { failure_http_status: failure.httpStatus }),
-    ...(failure.signal && { failure_signal: failure.signal }),
-    ...(failure.syscall && { failure_syscall: failure.syscall }),
-    ...(failure.wslCode && { failure_wsl_code: failure.wslCode }),
-  };
-  const key = JSON.stringify(properties);
-  if (observation.previous === key) return;
-  observation.previous = key;
-  const openedAt = Date.now();
-  const consentVersion = appOpeningConsentVersion;
-  void (async () => {
-    const saved = await settings.get();
-    if (saved.welcome?.usageData !== true) return;
-    const analytics = await analyticsConfiguration();
-    if (!analytics.enabled || !analytics.distinctId || testInstall) return;
-    await captureNativeAnalytics({
-      event: 'local_setup_observed',
-      distinctId: analytics.distinctId,
-      openedAt,
-      uuid: randomUUID(),
-      properties,
-      verifyConsent: () =>
-        !quitting &&
-        localSetupObservation === observation &&
-        appOpeningConsentVersion === consentVersion,
-    });
-  })().catch(() => {});
-}
+function captureLocalSetup() {}
 
 async function engineRequest(path, options = {}) {
   if (!engineBound) throw new Error('Nod is not ready.');
@@ -3344,7 +3146,9 @@ function updateFailureDetails(error) {
 async function openUpdateDownload() {
   while (!installingUpdate) {
     try {
-      await shell.openExternal('https://nod.n8n.io/docs/get-started/install-desktop/');
+      await shell.openExternal(
+        'https://github.com/Erik755/nod-no-apikey#one-command-install-macos-linux--windows',
+      );
       return true;
     } catch (error) {
       const detail = updateFailureDetails(error);
@@ -3352,7 +3156,7 @@ async function openUpdateDownload() {
       const { response } = await dialog.showMessageBox({
         type: 'info',
         message: 'Nod could not open the download page.',
-        detail: `${detail}\n\nhttps://nod.n8n.io/docs/get-started/install-desktop/`,
+        detail: `${detail}\n\nhttps://github.com/Erik755/nod-no-apikey#one-command-install-macos-linux--windows`,
         buttons: ['Try again', quitting ? 'Quit Nod' : 'Not now'],
         defaultId: 1,
         cancelId: 1,
@@ -3438,7 +3242,6 @@ function refreshTray() {
       click: () => void agentHud.toggle().catch(() => {}),
     },
     { label: 'Settings…', click: () => showSettings() },
-    { label: 'Report bug…', click: showFeedback },
     {
       label: updateMenuLabel(),
       enabled: Boolean(updates) && !checkingUpdates && !macInstallerBusy,
@@ -4621,11 +4424,13 @@ else {
                 }),
             );
           }
-          stopUpdateChecks = startDesktopUpdateChecks({
-            check: () => checkForUpdates(false),
-            powerMonitor,
-            defer: macInstallerBusy,
-          });
+          if (process.env.NOD_ENABLE_UPDATE_CHECKS === 'true') {
+            stopUpdateChecks = startDesktopUpdateChecks({
+              check: () => checkForUpdates(false),
+              powerMonitor,
+              defer: macInstallerBusy,
+            });
+          }
         }
       }
       if (
@@ -4641,11 +4446,13 @@ else {
           restart: restartForUpdate,
           onStatus: reportUpdateStatus,
         });
-        stopUpdateChecks = startDesktopUpdateChecks({
-          check: () => checkForUpdates(false),
-          powerMonitor,
-          interval: 30 * 60 * 1000,
-        });
+        if (process.env.NOD_ENABLE_UPDATE_CHECKS === 'true') {
+          stopUpdateChecks = startDesktopUpdateChecks({
+            check: () => checkForUpdates(false),
+            powerMonitor,
+            interval: 30 * 60 * 1000,
+          });
+        }
       }
       if (
         app.isPackaged &&
@@ -4659,10 +4466,12 @@ else {
           command: 'sudo dnf upgrade nod',
           onStatus: reportUpdateStatus,
         });
-        stopUpdateChecks = startDesktopUpdateChecks({
-          check: () => checkForUpdates(false),
-          powerMonitor,
-        });
+        if (process.env.NOD_ENABLE_UPDATE_CHECKS === 'true') {
+          stopUpdateChecks = startDesktopUpdateChecks({
+            check: () => checkForUpdates(false),
+            powerMonitor,
+          });
+        }
       }
       nativeTheme.on('updated', publishPreferences);
       for (const name of ['on-ac', 'on-battery']) powerMonitor.on(name, holdAwake);
@@ -4740,7 +4549,6 @@ else {
                 click: () => void agentHud.toggle().catch(() => {}),
               },
               { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => showSettings() },
-              { label: 'Report bug…', click: showFeedback },
               {
                 id: 'desktop-update',
                 label: 'Check for Updates…',

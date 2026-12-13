@@ -26,9 +26,9 @@ if ($needNode) {
 }
 
 if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
-  Write-Host "==> Enabling pnpm 10..."
+  Write-Host "==> Enabling pnpm 10.34.5..."
   corepack enable
-  corepack prepare pnpm@10 --activate
+  corepack prepare pnpm@10.34.5 --activate
 }
 
 if ((Test-Path ".\package.json") -and (Test-Path ".\desktop\package.json")) {
@@ -45,8 +45,8 @@ if ((Test-Path ".\package.json") -and (Test-Path ".\desktop\package.json")) {
 Set-Location $InstallDir
 
 Write-Host "==> Installing workspace & desktop dependencies..."
-pnpm install
-pnpm --dir desktop install
+pnpm install --frozen-lockfile
+pnpm --dir desktop install --frozen-lockfile
 
 if (-not (Test-Path ".env")) {
   Copy-Item ".env.example" ".env"
@@ -61,7 +61,8 @@ if ($envContent -notmatch "(?m)^NOD_MCP_TOKEN=[A-Za-z0-9_-]{32,}") {
     $envContent = $envContent.TrimEnd() + "`nNOD_MCP_TOKEN=$token`n"
   }
   Set-Content -Path ".env" -Value $envContent -Encoding UTF8
-  Write-Host "==> Generated a 256-bit NOD_MCP_TOKEN in .env"
+  icacls ".env" /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
+  Write-Host "==> Generated a 256-bit NOD_MCP_TOKEN in .env (owner-only permissions)"
 }
 
 Write-Host "==> Building web UI, desktop UI, and preparing PostgreSQL binaries..."

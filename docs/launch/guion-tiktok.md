@@ -8,10 +8,10 @@ El motivo: en algunos lugares de México Muse Desktop no funciona / no está dis
 
 ### [0:00 – 0:06] HOOK (a cámara + pantalla de fondo)
 
-**Texto en pantalla:** `Muse Desktop NO llega a México… así que lo conecté igual 🇲🇽`
+**Texto en pantalla:** `Conecta tus agentes MCP a tu Mac sin API key 🇲🇽`
 **Voz:**
 
-> "Muse Desktop todavía no está disponible en México… y si quieres usar Nod de n8n en tu Mac, normalmente te pide una API key que quema dólares rapidísimo con cada captura de pantalla."
+> "Si usas un agente por suscripción —como Muse web o Instinct— y quieres conectarlo a tu Mac sin pagar una API key por uso que escala rápido con capturas de pantalla..."
 
 ### [0:06 – 0:15] LA SOLUCIÓN (mostrar Nod abierto sin API key + HUD flotante)
 
@@ -50,6 +50,6 @@ En algunos lugares de México Muse Desktop no funciona / no está disponible, as
 Repo: https://github.com/Erik755/nod-no-apikey
 Autor: Erik (https://github.com/Erik755)
 
-_Fork no oficial de `n8n-io/nod`. Sin afiliación con n8n, Meta ni Instinct. Cada usuario conecta su propia cuenta bajo los términos de cada servicio._
+_Fork no oficial de `n8n-io/nod` (Apache-2.0). Sin afiliación con n8n, Meta, Instinct, Apple, Google, Anthropic, OpenAI ni Microsoft. Nod +MCP es 100% local con cero telemetría; cada usuario conecta su propia cuenta y las políticas de privacidad y términos de cada agente externo no son responsabilidad nuestra._
 
 #ai #mcp #n8n #automatizacion #mexico #opensource #macos #agentesia

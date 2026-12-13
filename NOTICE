@@ -12,3 +12,9 @@ verified source archives under engine/licenses/speech.
 Agent Plugins 1.0.0 JSON Schemas
 Source: https://github.com/agentplugins/agent-plugins-spec
 Schemas in src/server/agent-plugins/ are distributed under Apache-2.0.
+
+Modifications in nod-no-apikey (Nod +MCP):
+This repository is an unofficial community fork maintained by Erik (https://github.com/Erik755/nod-no-apikey),
+modified from upstream n8n-io/nod to add external MCP/HTTP agent controllers, Floating HUD, native browser mode,
+and zero-telemetry defaults. Not affiliated with or endorsed by n8n GmbH, Meta, Instinct, Apple, Google, Anthropic,
+OpenAI, or Microsoft.

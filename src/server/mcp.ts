@@ -18,7 +18,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -90,6 +90,9 @@ export type McpErrorCode =
   | 'not_found'
   | 'unauthorized'
   | 'approval_required'
+  | 'owner_approval_required'
+  | 'blocked_app'
+  | 'too_many_uploads'
   | 'invalid_request'
   | 'internal_error';
 
@@ -607,6 +610,7 @@ async function runMacClick(input: {
       'JavaScript',
       '-e',
       jxaClickScript,
+      '--',
       String(input.x),
       String(input.y),
       String(input.clicks ?? 1),
@@ -675,6 +679,7 @@ async function runMacMove(input: {
       'JavaScript',
       '-e',
       jxaMoveScript,
+      '--',
       JSON.stringify(input.points),
       String(durationMs),
       String(steps),
@@ -703,6 +708,7 @@ async function runMacScroll(input: {
       'JavaScript',
       '-e',
       jxaScrollScript,
+      '--',
       input.direction,
       String(input.amount),
       input.x !== undefined ? String(input.x) : '',
@@ -719,7 +725,7 @@ async function runMacType(input: { text: string; app?: string }) {
     throw new Error('Desktop typing is only available on macOS and Windows.');
   await execFileAsync(
     '/usr/bin/osascript',
-    ['-l', 'JavaScript', '-e', jxaTypeScript, input.text, input.app ?? ''],
+    ['-l', 'JavaScript', '-e', jxaTypeScript, '--', input.text, input.app ?? ''],
     {
       timeout: 15_000,
       maxBuffer: 64 * 1024,
@@ -750,13 +756,26 @@ async function runMacKey(input: { keys: string; app?: string }) {
   if (code === undefined) throw new Error(`Unsupported key: ${mainKey}`);
   await execFileAsync(
     '/usr/bin/osascript',
-    ['-l', 'JavaScript', '-e', jxaKeyScript, String(code), mods.join(','), input.app ?? ''],
+    ['-l', 'JavaScript', '-e', jxaKeyScript, '--', String(code), mods.join(','), input.app ?? ''],
     {
       timeout: 10_000,
       killSignal: 'SIGKILL',
       maxBuffer: 64 * 1024,
     },
   );
+}
+
+function assertValidSmtpAddress(value: string, label: string): string {
+  const clean = value.trim();
+  if (
+    !clean ||
+    clean.length > 254 ||
+    /[\r\n<>()[\]\\,;:\s\u0000-\u001f\u007f]/.test(clean) ||
+    !z.email().safeParse(clean).success
+  ) {
+    throw new Error(`Invalid ${label} email address.`);
+  }
+  return clean;
 }
 
 async function sendSmtpTlsEmail(input: {
@@ -768,6 +787,8 @@ async function sendSmtpTlsEmail(input: {
   subject: string;
   text: string;
 }) {
+  const safeUser = assertValidSmtpAddress(input.user, 'SMTP sender');
+  const safeTo = assertValidSmtpAddress(input.to, 'recipient');
   const socket = tlsConnect({ host: input.host, port: input.port, servername: input.host });
   socket.setTimeout(15_000);
   let buffer = '';
@@ -819,14 +840,14 @@ async function sendSmtpTlsEmail(input: {
     await sendCmd('AUTH LOGIN', '334');
     await sendCmd(Buffer.from(input.user, 'utf8').toString('base64'), '334');
     await sendCmd(Buffer.from(input.pass, 'utf8').toString('base64'), '235');
-    await sendCmd(`MAIL FROM:<${input.user}>`, '250');
-    await sendCmd(`RCPT TO:<${input.to}>`, '250');
+    await sendCmd(`MAIL FROM:<${safeUser}>`, '250');
+    await sendCmd(`RCPT TO:<${safeTo}>`, '250');
     await sendCmd('DATA', '354');
     const safeSubject = input.subject.replace(/[\r\n]+/g, ' ').trim();
-    const safeBody = input.text.replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
+    const safeBody = input.text.replace(/\r\n|\r|\n/g, '\r\n').replace(/^\./gm, '..');
     const mime = [
-      `From: <${input.user}>`,
-      `To: <${input.to}>`,
+      `From: <${safeUser}>`,
+      `To: <${safeTo}>`,
       `Subject: =?UTF-8?B?${Buffer.from(safeSubject, 'utf8').toString('base64')}?=`,
       'MIME-Version: 1.0',
       'Content-Type: text/plain; charset=UTF-8',
@@ -881,7 +902,7 @@ async function sendDefaultRelay(input: {
     await ensureMacAppRunningHidden('Mail');
     await execFileAsync(
       '/usr/bin/osascript',
-      ['-e', mailAppScript, input.recipient, input.subject, input.text],
+      ['-e', mailAppScript, '--', input.recipient, input.subject, input.text],
       { timeout: 20_000, maxBuffer: 256 * 1024 },
     );
     return;
@@ -894,15 +915,19 @@ async function sendDefaultRelay(input: {
   const targetHandle = normalizeImessageHandle(input.recipient);
   if (!targetHandle) throw new Error('Provide a valid iMessage phone number or Apple ID.');
   await ensureMacAppRunningHidden('Messages');
-  await execFileAsync('/usr/bin/osascript', ['-e', iMessageScript, targetHandle, input.text], {
-    timeout: 15_000,
-    maxBuffer: 256 * 1024,
-  });
+  await execFileAsync(
+    '/usr/bin/osascript',
+    ['-e', iMessageScript, '--', targetHandle, input.text],
+    {
+      timeout: 15_000,
+      maxBuffer: 256 * 1024,
+    },
+  );
 }
 
 function normalizeRelayRecipient(value: string) {
   return value
-    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/[\r\n\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
     .slice(0, 160);
 }
@@ -1023,24 +1048,37 @@ async function resolveSafeLocalPath(
   }
   const baseRoot = await realpath(homeDir);
   const allowedBase = resolve(baseRoot, segments[0]!);
-  const target = resolve(baseRoot, ...segments);
-  const rel = relative(allowedBase, target);
-  if (rel.startsWith('..') || rel.includes(`..${sep}`))
+  const realAllowedBase = await realpath(allowedBase).catch(() => allowedBase);
+  const allowedRel = relative(baseRoot, realAllowedBase);
+  if (allowedRel.startsWith('..') || isAbsolute(allowedRel))
+    throw new Error('Allowed root escapes home directory.');
+  const target = resolve(realAllowedBase, ...segments.slice(1));
+  const rel = relative(realAllowedBase, target);
+  if (rel.startsWith('..') || rel.includes(`..${sep}`) || isAbsolute(rel))
     throw new Error('Path escapes allowed folder.');
   let ancestor = target;
-  while (true) {
+  while (ancestor !== baseRoot) {
     try {
       const realAncestor = await realpath(ancestor);
-      const ancestorRel = relative(baseRoot, realAncestor);
-      if (ancestorRel.startsWith('..'))
-        throw new Error('Symlinks outside your home directory are not allowed.');
+      const ancestorRel = relative(realAllowedBase, realAncestor);
+      if (ancestorRel.startsWith('..') || isAbsolute(ancestorRel))
+        throw new Error('Symlinks outside allowed folders are not allowed.');
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      if (ancestor === realAllowedBase) break;
       const parent = dirname(ancestor);
       if (parent === ancestor) break;
       ancestor = parent;
     }
+  }
+  const targetLstat = await lstat(target).catch(() => undefined);
+  if (targetLstat?.isSymbolicLink()) {
+    const realLeaf = await realpath(target).catch(() => undefined);
+    if (!realLeaf) throw new Error('Broken or disallowed symlink target.');
+    const leafRel = relative(realAllowedBase, realLeaf);
+    if (leafRel.startsWith('..') || isAbsolute(leafRel))
+      throw new Error('Symlinks outside allowed folders are not allowed.');
   }
   return { normalized: segments.join('/'), absolute: target, segments };
 }
@@ -1251,7 +1289,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     dependencies.openNativeBrowser ??
     (async (url: string) => {
       if (process.platform === 'win32') {
-        await execFileAsync('cmd.exe', ['/c', 'start', '', url], { timeout: 10_000 });
+        await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $env:NOD_TARGET'],
+          { timeout: 10_000, env: { ...process.env, NOD_TARGET: url } },
+        );
         return;
       }
       if (process.platform === 'linux') {
@@ -1264,7 +1306,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           'Opening native browser is only supported on macOS, Windows, and Linux.',
         );
       }
-      await execFileAsync('/usr/bin/open', [url], { timeout: 10_000 });
+      await execFileAsync('/usr/bin/open', ['--', url], { timeout: 10_000 });
     });
   let humanTypingUntilMs = 0;
   async function waitForHumanTypingToFinish() {
@@ -2438,7 +2480,13 @@ export function createMcpServer(dependencies: McpServerDependencies) {
 
     async respondApproval(input: McpApprovalDecisionInput): Promise<McpApprovalDecisionResult> {
       if (controlApprovals.has(input.approvalId)) {
-        const res = await resolveControlApproval(input.approvalId, input.approved, input.comment);
+        if (input.approved) {
+          throw new McpApiError(
+            'owner_approval_required',
+            'Control approvals must be confirmed by the human owner inside Nod UI.',
+          );
+        }
+        const res = await resolveControlApproval(input.approvalId, false, input.comment);
         return {
           approvalId: res.approvalId,
           approved: res.approved,
@@ -2545,6 +2593,47 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       ) {
         await waitForHumanTypingToFinish();
       }
+      const assertAllowedComputerTarget = (appName?: string, bundleId?: string) => {
+        const blockedPatterns: Array<[RegExp, string]> = [
+          [/^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/i, 'Nod itself'],
+          [
+            /^(com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp.*|com\.mitchellh\.ghostty|net\.kovidgoyal\.kitty|(io|org)\.alacritty|co\.zeit\.hyper|com\.github\.wez\.wezterm|org\.wezfurlong\.wezterm|terminal|iterm2?|warp|ghostty|kitty|alacritty|hyper|wezterm|wt|windowsterminal|cmd|powershell(_ise)?|pwsh|conhost|wsl|bash|zsh|sh)$/i,
+            'a terminal or shell',
+          ],
+          [
+            /^(com\.apple\.scripteditor2|com\.apple\.automator|com\.apple\.shortcuts|script editor|automator|shortcuts|wscript|cscript|mshta|rundll32|regsvr32)$/i,
+            'a script runner',
+          ],
+          [
+            /^(com\.apple\.systempreferences|com\.apple\.settings|com\.apple\.keychainaccess|com\.apple\.securityagent|com\.apple\.diskutility|com\.apple\.installer|system settings|system preferences|keychain access|securityagent|control|mmc|regedit|regedt32|taskmgr|gpedit|msconfig|secpol|certutil|msiexec)$/i,
+            'system settings or security',
+          ],
+          [
+            /(^com\.apple\.passwords$)|^passwords$|1password|onepassword|bitwarden|dashlane|lastpass|keepass|nordpass|enpass|proton\.?pass|keeper/i,
+            'a password manager',
+          ],
+          [/ledger\.?live|exodus|electrum|trezor|metamask|phantom|wallet/i, 'a crypto wallet'],
+        ];
+        for (const raw of [appName, bundleId]) {
+          if (!raw) continue;
+          const clean = raw.trim();
+          if (!clean || clean.startsWith('-') || /[/\\\r\n\u0000-\u001f\u007f]/.test(clean)) {
+            throw new McpApiError(
+              'invalid_request',
+              'App or bundle name contains disallowed characters.',
+            );
+          }
+          for (const [pattern, reason] of blockedPatterns) {
+            if (pattern.test(clean)) {
+              throw new McpApiError(
+                'blocked_app',
+                `Computer use is not allowed on "${clean}" (${reason}).`,
+              );
+            }
+          }
+        }
+      };
+      assertAllowedComputerTarget(input.app, input.bundle);
       if (input.op === 'activate') {
         if (!input.app && !input.bundle)
           throw new Error('Provide app name or bundle id for op=activate.');
@@ -2557,7 +2646,16 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           return { data: { op: 'activate', app: input.app ?? input.bundle } };
         }
         if (process.platform === 'win32' && input.app) {
-          await execFileAsync('cmd.exe', ['/c', 'start', '', input.app], { timeout: 10_000 });
+          await execFileAsync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              'Start-Process -FilePath $env:NOD_TARGET',
+            ],
+            { timeout: 10_000, env: { ...process.env, NOD_TARGET: input.app } },
+          );
           return { data: { op: 'activate', app: input.app } };
         }
       }
@@ -2566,7 +2664,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         return { data: { op: 'open', app: input.app } };
       }
       if (input.op === 'open' && input.app && !input.bundle && process.platform === 'win32') {
-        await execFileAsync('cmd.exe', ['/c', 'start', '', input.app], { timeout: 10_000 });
+        await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $env:NOD_TARGET'],
+          { timeout: 10_000, env: { ...process.env, NOD_TARGET: input.app } },
+        );
         return { data: { op: 'open', app: input.app } };
       }
       if (input.op === 'click') {
@@ -3000,25 +3102,30 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       if (!bytes) throw new McpApiError('invalid_request', 'Provide text or b64 content to write.');
       if (bytes.length > 5 * 1024 * 1024)
         throw new McpApiError('file_too_large', 'File write payload exceeds 5 MB limit.');
-      if (requireControlApprovals && !input.append) {
+      if (requireControlApprovals) {
         const alreadyExists = await stat(target.absolute)
           .then(() => true)
           .catch(() => false);
         if (alreadyExists) {
           const approval = await createControlApproval({
             action: 'file_overwrite',
-            title: `Sobrescribir ${target.normalized}`,
-            detail: `Se solicitó sobrescribir el archivo existente ${target.normalized} (${bytes.length} bytes).`,
-            args: { path: target.normalized, bytes: bytes.length },
+            title: `${input.append ? 'Modificar' : 'Sobrescribir'} ${target.normalized}`,
+            detail: `Se solicitó ${input.append ? 'agregar contenido al' : 'sobrescribir el'} archivo existente ${target.normalized} (${bytes.length} bytes).`,
+            args: { path: target.normalized, bytes: bytes.length, append: Boolean(input.append) },
             execute: async () => {
-              await mkdir(dirname(target.absolute), { recursive: true });
-              await writeFile(target.absolute, bytes);
-              const infoAfter = await stat(target.absolute);
+              const verified = await resolveSafeLocalPath(homeDir, input.path);
+              await mkdir(dirname(verified.absolute), { recursive: true });
+              if (input.append) {
+                await appendFile(verified.absolute, bytes);
+              } else {
+                await writeFile(verified.absolute, bytes);
+              }
+              const infoAfter = await stat(verified.absolute);
               return {
                 op: 'write',
-                path: target.normalized,
+                path: verified.normalized,
                 bytes: infoAfter.size,
-                appended: false,
+                appended: Boolean(input.append),
               };
             },
           });
@@ -3479,7 +3586,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         reason: 'Agent disconnected by owner in Nod HUD.',
       };
     }
-    if (ctrl.activeId === 'mcp-agent' || ctrl.source === 'nod_llm') {
+    if (ctrl.activeId === 'mcp-agent') {
       return {
         allowed: true,
         disconnected: false,
@@ -3594,11 +3701,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     if (!current.connected) {
       throw new McpApiError('controller_not_active', 'Agent disconnected by owner in Nod HUD.');
     }
-    const now = new Date(nowFn()).toISOString();
     const existing = current.profiles.find(
       (item) => item.name.toLowerCase() === clean.toLowerCase(),
     );
     const id = existing ? existing.id : controllerSlug(clean);
+    if (
+      current.activeId &&
+      current.activeId !== 'mcp-agent' &&
+      controllerSlug(current.activeId) !== id
+    ) {
+      throw new McpApiError(
+        'controller_not_active',
+        `Another agent (${current.activeName ?? current.activeId}) is currently active. Switch agents in Nod HUD.`,
+      );
+    }
+    const now = new Date(nowFn()).toISOString();
     const profiles = existing
       ? current.profiles
       : [...current.profiles, { id, name: clean, channel: 'email' as const, recipient: '' }];
@@ -3654,8 +3771,16 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       .replace(/\/api\/instinct\/[A-Za-z0-9_-]{16,}\//g, '/api/instinct/[redacted]/')
       .replace(/([?&]token=)[^&\s]+/gi, '$1[redacted]')
       .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[redacted]');
-    for (const secret of listAllKnownTokensSync(rootDir)) {
-      if (secret && safe.includes(secret)) {
+    const secrets = new Set<string>([
+      ...listAllKnownTokensSync(rootDir),
+      process.env.NOD_MCP_TOKEN ?? '',
+      process.env.NOD_SMTP_PASS ?? '',
+      process.env.NOD_MCP_TUNNEL_TOKEN ?? '',
+      process.env.NOD_DESKTOP_AUTH_TOKEN ?? '',
+      process.env.NOD_AUTH_TOKEN ?? '',
+    ]);
+    for (const secret of secrets) {
+      if (secret && secret.length >= 6 && safe.includes(secret)) {
         safe = safe.split(secret).join('[redacted]');
       }
     }
@@ -4259,7 +4384,30 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     app.get('/api/mcp/tunnel-health', async () => {
       const info = await buildInfo();
       const publicUrl = (info.publicUrl ?? '').trim().replace(/\/+$/, '');
-      if (!publicUrl || /^https?:\/\/(?:127\.0\.0\.1|localhost)\b/i.test(publicUrl)) {
+      const isPrivateOrLocalUrl = (raw: string) => {
+        try {
+          const parsed = new URL(raw);
+          if (parsed.protocol !== 'https:') return true;
+          const h = parsed.hostname.toLowerCase();
+          if (
+            h === 'localhost' ||
+            h === '::1' ||
+            h === '[::1]' ||
+            h === '0.0.0.0' ||
+            h.endsWith('.local') ||
+            /^127\./.test(h) ||
+            /^10\./.test(h) ||
+            /^169\.254\./.test(h) ||
+            /^192\.168\./.test(h) ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+          )
+            return true;
+          return false;
+        } catch {
+          return true;
+        }
+      };
+      if (!publicUrl || isPrivateOrLocalUrl(publicUrl)) {
         return {
           ok: true,
           localOk: true,
@@ -4272,6 +4420,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       const started = nowFn();
       try {
         const res = await fetch(`${publicUrl}/health`, {
+          redirect: 'error',
           signal: AbortSignal.timeout(4500),
         });
         const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
@@ -4752,29 +4901,33 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
 
-    registerInstinctGet('/messages', async (request) => {
-      try {
-        const parsed = z
-          .object({
-            limit: z.coerce.number().int().min(1).max(100).default(20),
-            agentId: z.string().max(100).optional(),
-            botId: z.uuid().optional(),
-          })
-          .safeParse(request.query);
-        if (!parsed.success)
-          return { ok: false, error: 'invalid_request', message: 'Invalid query parameters.' };
-        const result = await handlers.getMessages(parsed.data);
-        return {
-          ok: true,
-          source: 'nod_app',
-          replyRoute:
-            'POST /reply {"agentId":"<AGENT_ID>","text":"<REPLY>","replyToMessageId":"<ID>"}',
-          ...result,
-        };
-      } catch (error) {
-        return toStructuredError(error, 'Could not read messages.');
-      }
-    });
+    registerInstinctGet(
+      '/messages',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              limit: z.coerce.number().int().min(1).max(100).default(20),
+              agentId: z.string().max(100).optional(),
+              botId: z.uuid().optional(),
+            })
+            .safeParse(request.query);
+          if (!parsed.success)
+            return { ok: false, error: 'invalid_request', message: 'Invalid query parameters.' };
+          const result = await handlers.getMessages(parsed.data);
+          return {
+            ok: true,
+            source: 'nod_app',
+            replyRoute:
+              'POST /reply {"agentId":"<AGENT_ID>","text":"<REPLY>","replyToMessageId":"<ID>"}',
+            ...result,
+          };
+        } catch (error) {
+          return toStructuredError(error, 'Could not read messages.');
+        }
+      },
+      { requireConnected: true },
+    );
 
     registerInstinctRoute(
       '/message-status',
@@ -4858,7 +5011,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           return toStructuredError(error, 'Could not delete message.');
         }
       },
-      { mutating: true },
+      { requireConnected: true, mutating: true },
     );
 
     registerInstinctRoute(
@@ -4873,7 +5026,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           return toStructuredError(error, 'Could not reset conversation.');
         }
       },
-      { mutating: true },
+      { requireConnected: true, mutating: true },
     );
 
     registerInstinctGet('/approvals', async () => {
@@ -4982,7 +5135,15 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             approved = allowValues.has(rawDecision);
           }
           if (controlApprovals.has(approvalId)) {
-            const res = await resolveControlApproval(approvalId, approved, parsed.data.comment);
+            if (approved) {
+              return {
+                ok: false,
+                error: 'owner_approval_required',
+                message:
+                  'Control approvals must be confirmed by the human owner inside Nod UI (/api/mcp/control-approvals/:id).',
+              };
+            }
+            const res = await resolveControlApproval(approvalId, false, parsed.data.comment);
             return { ok: true, ...res };
           }
           const result = await handlers.respondApproval({
@@ -4995,7 +5156,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           return toStructuredError(error, 'Approval failed.');
         }
       },
-      { mutating: true },
+      { requireConnected: true, mutating: true },
     );
 
     registerInstinctRoute(
@@ -5020,7 +5181,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           return toStructuredError(error, 'Stop failed.');
         }
       },
-      { mutating: true },
+      { requireConnected: true, mutating: true },
     );
 
     registerInstinctRoute('/skills', async () => {
@@ -5296,6 +5457,20 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               message: 'Upload totalSize exceeds 100 MB limit.',
             };
           }
+          const cutoffMs = nowFn() - 30 * 60 * 1000;
+          for (const [oldId, oldSession] of uploadSessions.entries()) {
+            if (oldSession.createdAtMs < cutoffMs) {
+              uploadSessions.delete(oldId);
+              await rm(oldSession.dirPath, { recursive: true, force: true }).catch(() => {});
+            }
+          }
+          if (uploadSessions.size >= 10) {
+            return {
+              ok: false,
+              error: 'too_many_uploads',
+              message: 'Too many concurrent upload sessions. Finish or wait for existing uploads.',
+            };
+          }
           const homeDir = dependencies.localFilesHome ?? homedir();
           const target = await resolveSafeLocalPath(homeDir, parsed.data.path);
           const sessionId = randomUUID();
@@ -5353,6 +5528,17 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               ok: false,
               error: 'file_too_large',
               message: 'Chunk exceeds 2 MB limit.',
+            };
+          }
+          let existingOtherBytes = 0;
+          for (const [idx, len] of session.receivedChunks.entries()) {
+            if (idx !== parsed.data.index) existingOtherBytes += len;
+          }
+          if (existingOtherBytes + bytes.length > session.totalSize) {
+            return {
+              ok: false,
+              error: 'file_too_large',
+              message: 'Uploaded chunks exceed declared totalSize.',
             };
           }
           const chunkPath = join(
@@ -5424,17 +5610,19 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             };
           }
           const assembled = Buffer.concat(buffers, assembledBytes);
+          const homeDir = dependencies.localFilesHome ?? homedir();
           const finalizeWrite = async () => {
-            await mkdir(dirname(session.absolutePath), { recursive: true });
-            const tempTarget = `${session.absolutePath}.nod-upload-${randomUUID()}`;
+            const verified = await resolveSafeLocalPath(homeDir, session.path);
+            await mkdir(dirname(verified.absolute), { recursive: true });
+            const tempTarget = `${verified.absolute}.nod-upload-${randomUUID()}`;
             await writeFile(tempTarget, assembled);
-            await movePath(tempTarget, session.absolutePath);
+            await movePath(tempTarget, verified.absolute);
             uploadSessions.delete(session.sessionId);
             await rm(session.dirPath, { recursive: true, force: true }).catch(() => {});
             return {
               ok: true,
               sessionId: session.sessionId,
-              path: session.path,
+              path: verified.normalized,
               bytes: assembledBytes,
               chunks: indices.length,
             };
@@ -5497,7 +5685,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           const q = parsed.data;
           const homeDir = dependencies.localFilesHome ?? homedir();
           const trimmedCmd = q.cmd.trim();
-          if (requireControlApprovals && /^rm\b/.test(trimmedCmd)) {
+          const cmdTokens = tokenizeSafeCommand(trimmedCmd);
+          const cmdVerb = cmdTokens[0] ?? '';
+          if (requireControlApprovals && cmdVerb === 'rm') {
             const approval = await createControlApproval({
               action: 'file_delete',
               title: `Ejecutar ${trimmedCmd}`,
@@ -5524,6 +5714,60 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               },
             };
           }
+          if (requireControlApprovals && (cmdVerb === 'mv' || cmdVerb === 'cp')) {
+            const rawPaths: string[] = [];
+            for (const token of cmdTokens.slice(1)) {
+              if (!(token.startsWith('-') && token.length > 1 && rawPaths.length === 0)) {
+                rawPaths.push(token);
+              }
+            }
+            if (rawPaths.length === 2) {
+              const srcRes = await resolveSafeLocalPath(
+                homeDir,
+                stripHomePrefix(homeDir, rawPaths[0]!),
+                deleteAllowedLocalRoots,
+              );
+              const dstRes = await resolveSafeLocalPath(
+                homeDir,
+                stripHomePrefix(homeDir, rawPaths[1]!),
+                deleteAllowedLocalRoots,
+              );
+              const dstStat = await stat(dstRes.absolute).catch(() => undefined);
+              const finalDstPath = dstStat?.isDirectory()
+                ? join(dstRes.absolute, srcRes.segments[srcRes.segments.length - 1]!)
+                : dstRes.absolute;
+              const willOverwrite = await lstat(finalDstPath)
+                .then(() => true)
+                .catch(() => false);
+              if (willOverwrite) {
+                const approval = await createControlApproval({
+                  action: 'file_overwrite',
+                  title: `Sobrescribir destino con ${trimmedCmd}`,
+                  detail: `Se solicitó ejecutar ${trimmedCmd} sobre un destino existente.`,
+                  args: { cmd: trimmedCmd },
+                  execute: async () => {
+                    const res = await runRestrictedMacExec(homeDir, q.cmd);
+                    return { ok: true, ...res };
+                  },
+                });
+                return {
+                  ok: false,
+                  error: 'approval_required',
+                  message: `Approval required before overwriting destination with "${trimmedCmd}".`,
+                  approvalId: approval.id,
+                  approval: {
+                    id: approval.id,
+                    action: approval.action,
+                    title: approval.title,
+                    detail: approval.detail,
+                    args: approval.args,
+                    status: approval.status,
+                    createdAt: approval.createdAt,
+                  },
+                };
+              }
+            }
+          }
           return runWithJob(
             '/exec',
             async () => {
@@ -5539,20 +5783,24 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       { requireConnected: true, mutating: true },
     );
 
-    registerInstinctGet('/capture/:id', async (request, reply) => {
-      try {
-        const rawId = String((request.params as { id?: string }).id ?? '').replace(/\.png$/i, '');
-        const parsed = z.uuid().safeParse(rawId);
-        if (!parsed.success)
-          return { ok: false, error: 'invalid_request', message: 'Invalid capture id.' };
-        const filePath = join(capturesDir, `${parsed.data}.png`);
-        const data = await readFile(filePath);
-        reply.header('content-type', 'image/png');
-        return reply.send(data);
-      } catch {
-        return { ok: false, error: 'not_found', message: 'Capture not found.' };
-      }
-    });
+    registerInstinctGet(
+      '/capture/:id',
+      async (request, reply) => {
+        try {
+          const rawId = String((request.params as { id?: string }).id ?? '').replace(/\.png$/i, '');
+          const parsed = z.uuid().safeParse(rawId);
+          if (!parsed.success)
+            return { ok: false, error: 'invalid_request', message: 'Invalid capture id.' };
+          const filePath = join(capturesDir, `${parsed.data}.png`);
+          const data = await readFile(filePath);
+          reply.header('content-type', 'image/png');
+          return reply.send(data);
+        } catch {
+          return { ok: false, error: 'not_found', message: 'Capture not found.' };
+        }
+      },
+      { requireConnected: true },
+    );
 
     registerInstinctGet('/next', async (request, reply) => {
       reply.type('application/json; charset=utf-8');
@@ -5722,24 +5970,28 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
 
-    registerInstinctGet('/job/:jobId', async (request) => {
-      const parsed = z.object({ jobId: z.uuid() }).safeParse(request.params);
-      if (!parsed.success)
-        return { ok: false, error: 'invalid_request', message: 'Invalid jobId.' };
-      const job = asyncJobs.get(parsed.data.jobId);
-      if (!job) return { ok: false, error: 'not_found', message: 'Job not found.' };
-      return {
-        ok: true,
-        jobId: job.id,
-        route: job.route,
-        status: job.status,
-        startedAt: job.startedAt,
-        ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
-        ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
-        ...(job.result ? { result: job.result } : {}),
-        ...(job.error ? { error: job.error } : {}),
-      };
-    });
+    registerInstinctGet(
+      '/job/:jobId',
+      async (request) => {
+        const parsed = z.object({ jobId: z.uuid() }).safeParse(request.params);
+        if (!parsed.success)
+          return { ok: false, error: 'invalid_request', message: 'Invalid jobId.' };
+        const job = asyncJobs.get(parsed.data.jobId);
+        if (!job) return { ok: false, error: 'not_found', message: 'Job not found.' };
+        return {
+          ok: true,
+          jobId: job.id,
+          route: job.route,
+          status: job.status,
+          startedAt: job.startedAt,
+          ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+          ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+          ...(job.result ? { result: job.result } : {}),
+          ...(job.error ? { error: job.error } : {}),
+        };
+      },
+      { requireConnected: true },
+    );
 
     registerInstinctGet(
       '/log',
@@ -5762,8 +6014,22 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           entries,
         };
       },
-      { log: false },
+      { log: false, requireConnected: true },
     );
+
+    const enforceLegacyAgentAccess = async (request: FastifyRequest, reply: FastifyReply) => {
+      const { callerName } = resolveCallerName(request);
+      const accessCheck = await checkControllerAccess('instinct', callerName);
+      if (!accessCheck.allowed) {
+        reply.code(403).send({
+          ok: false,
+          error: 'controller_not_active',
+          message: accessCheck.reason ?? 'Another agent is currently controlling this machine.',
+        });
+        return false;
+      }
+      return true;
+    };
 
     app.get('/api/agent/status', async () => {
       const status = await handlers.getStatus();
@@ -5771,21 +6037,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         ok: true,
         ...status,
         routes: {
-          status: '/api/agent/status?token=<TOKEN>',
+          status: '/api/agent/status (Authorization: Bearer <TOKEN>)',
           computer:
-            '/api/agent/computer?token=<TOKEN>&op=apps|windows|open|snapshot|find|screenshot|press|focus|select|set_value|type|key',
+            '/api/agent/computer?op=apps|windows|open|snapshot|find|screenshot|click|type|key',
           browser:
-            '/api/agent/browser?token=<TOKEN>&action=open|snapshot|click|fill|type|press|scroll|screenshot',
-          exec: '/api/agent/exec?token=<TOKEN>&cmd=<COMMAND>',
-          send: '/api/agent/send?token=<TOKEN>&text=<INSTRUCTION>&wait=true',
-          result: '/api/agent/result?token=<TOKEN>&turnId=<OPTIONAL_TURN_ID>&limit=20',
-          approvals: '/api/agent/approvals?token=<TOKEN>',
-          approve: '/api/agent/approve?token=<TOKEN>&approvalId=<ID>&approved=true',
-          stop: '/api/agent/stop?token=<TOKEN>&all=true',
+            '/api/agent/browser?action=open|snapshot|click|fill|type|press|scroll|screenshot',
+          exec: '/api/agent/exec?cmd=<COMMAND>',
+          send: '/api/agent/send?text=<INSTRUCTION>&wait=true',
+          result: '/api/agent/result?turnId=<OPTIONAL_TURN_ID>&limit=20',
+          approvals: '/api/agent/approvals',
+          stop: '/api/agent/stop?all=true',
         },
       };
     });
     app.get('/api/agent/computer', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),
@@ -5869,6 +6135,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
     app.get('/api/agent/browser', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),
@@ -5942,6 +6209,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
     app.get('/api/agent/exec', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),
@@ -5963,6 +6231,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
     app.get('/api/agent/send', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),
@@ -5993,6 +6262,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
     app.get('/api/agent/result', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),
@@ -6015,6 +6285,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       pendingApprovals: await handlers.listPendingApprovals(),
     }));
     app.get('/api/agent/approve', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),
@@ -6037,7 +6308,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         });
       }
     });
-    app.get('/api/agent/stop', async (request) => {
+    app.get('/api/agent/stop', async (request, reply) => {
+      if (!(await enforceLegacyAgentAccess(request, reply))) return;
       const q = z
         .object({
           token: z.string().optional(),

@@ -530,17 +530,22 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     const getUnauth = await fetch(`${agentBase}/status`);
     assert.equal(getUnauth.status, 401);
 
-    const getImageCsrf = await fetch(`${agentBase}/status?token=${mcpSecret}`, {
-      headers: { 'sec-fetch-dest': 'image' },
+    const getQueryTokenRejected = await fetch(`${agentBase}/status?token=${mcpSecret}`);
+    assert.equal(getQueryTokenRejected.status, 401);
+
+    const getImageCsrf = await fetch(`${agentBase}/status`, {
+      headers: { Authorization: `Bearer ${mcpSecret}`, 'sec-fetch-dest': 'image' },
     });
     assert.equal(getImageCsrf.status, 403);
 
-    const getCrossSite = await fetch(`${agentBase}/status?token=${mcpSecret}`, {
-      headers: { 'sec-fetch-site': 'cross-site' },
+    const getCrossSite = await fetch(`${agentBase}/status`, {
+      headers: { Authorization: `Bearer ${mcpSecret}`, 'sec-fetch-site': 'cross-site' },
     });
     assert.equal(getCrossSite.status, 403);
 
-    const getStatus = await fetch(`${agentBase}/status?token=${mcpSecret}`);
+    const getStatus = await fetch(`${agentBase}/status`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
     assert.equal(getStatus.status, 200);
     const getStatusBody = (await getStatus.json()) as {
       ok: boolean;
@@ -551,30 +556,50 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     assert.equal(getStatusBody.capabilities.directComputerUse, true);
     assert.ok(getStatusBody.routes.computer);
 
-    const getApps = await fetch(`${agentBase}/computer?token=${mcpSecret}&op=apps`);
+    await writeFile(
+      join(fakeHome, 'mcp-controller.json'),
+      JSON.stringify({
+        connected: true,
+        activeId: 'instinct',
+        activeName: 'Instinct',
+        source: 'external_mcp',
+        updatedAt: new Date().toISOString(),
+        profiles: [{ id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' }],
+        history: [],
+      }),
+    );
+
+    const getApps = await fetch(`${agentBase}/computer?op=apps`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
     assert.equal(getApps.status, 200);
     const getAppsBody = (await getApps.json()) as { ok: boolean; apps: Array<{ name: string }> };
     assert.equal(getAppsBody.ok, true);
     assert.equal(getAppsBody.apps[0]?.name, 'Safari');
 
     const getBrowser = await fetch(
-      `${agentBase}/browser?token=${mcpSecret}&action=open&url=${encodeURIComponent('https://example.com')}`,
+      `${agentBase}/browser?action=open&url=${encodeURIComponent('https://example.com')}`,
+      {
+        headers: { Authorization: `Bearer ${mcpSecret}` },
+      },
     );
     assert.equal(getBrowser.status, 200);
     const getBrowserBody = (await getBrowser.json()) as { ok: boolean; url: string };
     assert.equal(getBrowserBody.ok, true);
     assert.equal(getBrowserBody.url, 'https://example.com');
 
-    const getExec = await fetch(
-      `${agentBase}/exec?token=${mcpSecret}&cmd=${encodeURIComponent('echo hi')}`,
-    );
+    const getExec = await fetch(`${agentBase}/exec?cmd=${encodeURIComponent('echo hi')}`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
     assert.equal(getExec.status, 200);
     const getExecBody = (await getExec.json()) as { ok: boolean; exitCode: number; output: string };
     assert.equal(getExecBody.ok, true);
     assert.equal(getExecBody.exitCode, 0);
     assert.equal(getExecBody.output, 'ran:echo hi\n');
 
-    const getResult = await fetch(`${agentBase}/result?token=${mcpSecret}&turnId=${turnId}`);
+    const getResult = await fetch(`${agentBase}/result?turnId=${turnId}`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
     assert.equal(getResult.status, 200);
     const getResultBody = (await getResult.json()) as { ok: boolean; turn: { status: string } };
     assert.equal(getResultBody.ok, true);
@@ -900,6 +925,25 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     assert.equal(badAgentRes.status, 200);
     assert.equal(((await badAgentRes.json()) as { ok: boolean }).ok, false);
 
+    const hijackRes = await fetchInstinct('/controller?op=identify&name=Muse');
+    assert.equal(hijackRes.status, 200);
+    const hijackJson = (await hijackRes.json()) as { ok: boolean; error?: string };
+    assert.equal(hijackJson.ok, false);
+    assert.equal(hijackJson.error, 'controller_not_active');
+
+    await writeFile(
+      join(fakeHome, 'mcp-controller.json'),
+      JSON.stringify({
+        connected: true,
+        activeId: 'mcp-agent',
+        activeName: 'Agente MCP',
+        source: 'external_mcp',
+        updatedAt: new Date().toISOString(),
+        profiles: [],
+        history: [],
+      }),
+    );
+
     const identifyRes = await fetchInstinct('/controller?op=identify&name=Muse');
     assert.equal(identifyRes.status, 200);
     const identifyJson = (await identifyRes.json()) as {
@@ -930,8 +974,25 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     assert.equal(blockedInstinctJson.ok, false);
     assert.equal(blockedInstinctJson.activeAgent, 'Muse');
 
-    const switchBackInstinct = await fetchInstinct('/controller?op=identify&name=Instinct');
-    assert.equal(switchBackInstinct.status, 200);
+    const hijackBackInstinct = await fetchInstinct('/controller?op=identify&name=Instinct');
+    assert.equal(hijackBackInstinct.status, 200);
+    assert.equal(((await hijackBackInstinct.json()) as { ok: boolean }).ok, false);
+
+    await writeFile(
+      join(fakeHome, 'mcp-controller.json'),
+      JSON.stringify({
+        connected: true,
+        activeId: 'instinct',
+        activeName: 'Instinct',
+        source: 'external_mcp',
+        updatedAt: new Date().toISOString(),
+        profiles: [
+          { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+          { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+        ],
+        history: [],
+      }),
+    );
     const allowedInstinctRes = await fetchInstinct('/computer?op=apps');
     assert.equal(((await allowedInstinctRes.json()) as { ok: boolean }).ok, true);
 
@@ -1463,7 +1524,26 @@ test('Nod server enforces reply idempotency, atomic message claims, exclusive co
     assert.equal(disconnectedReplyJson.ok, false);
     assert.equal(disconnectedReplyJson.error, 'controller_not_active');
 
-    const logRes = await fetch(`${instinctBase}/log?limit=100`, { headers: bearerHeaders });
+    const disconnectedLogRes = await fetch(`${instinctBase}/log?limit=100`, {
+      headers: bearerHeaders,
+    });
+    const disconnectedLogJson = (await disconnectedLogRes.json()) as {
+      ok: boolean;
+      error?: string;
+    };
+    assert.equal(disconnectedLogJson.ok, false);
+    assert.equal(disconnectedLogJson.error, 'controller_not_active');
+
+    await writeController({
+      connected: true,
+      activeId: 'muse',
+      activeName: 'Muse',
+      source: 'external_mcp',
+    });
+
+    const logRes = await fetch(`${instinctBase}/log?limit=100`, {
+      headers: { ...bearerHeaders, 'X-Agent-Name': 'Muse' },
+    });
     const logJson = (await logRes.json()) as {
       ok: boolean;
       entries: Array<{
@@ -1890,7 +1970,7 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
       ),
     );
 
-    const approveDeleteRes = await fetch(`${instinctBase}/approve`, {
+    const selfApproveBlockedRes = await fetch(`${instinctBase}/approve`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1898,6 +1978,40 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
       },
       body: JSON.stringify({ id: deleteNeedsApprovalJson.approvalId, decision: 'allow' }),
     });
+    const selfApproveBlockedJson = (await selfApproveBlockedRes.json()) as {
+      ok: boolean;
+      error?: string;
+    };
+    assert.equal(selfApproveBlockedJson.ok, false);
+    assert.equal(selfApproveBlockedJson.error, 'owner_approval_required');
+    assert.ok((await stat(join(fakeHome, 'Desktop/big-5mb.bin'))).isFile());
+
+    const blockedTerminalRes = await fetch(`${instinctBase}/computer`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ op: 'open', app: 'Terminal' }),
+    });
+    const blockedTerminalJson = (await blockedTerminalRes.json()) as {
+      ok: boolean;
+      error?: string;
+    };
+    assert.equal(blockedTerminalJson.ok, false);
+    assert.equal(blockedTerminalJson.error, 'blocked_app');
+
+    const approveDeleteRes = await fetch(
+      `http://127.0.0.1:${port}/api/mcp/control-approvals/${deleteNeedsApprovalJson.approvalId}`,
+      {
+        method: 'POST',
+        headers: {
+          ...ownerHeaders,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ approved: true }),
+      },
+    );
     const approveDeleteJson = (await approveDeleteRes.json()) as { ok: boolean; status: string };
     assert.equal(approveDeleteJson.ok, true);
     assert.equal(approveDeleteJson.status, 'executed');
@@ -1930,6 +2044,23 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
       afterTimeoutCtrlJson.history.some(
         (entry) => entry.event === 'heartbeat_timeout' && entry.origin === 'heartbeat_watchdog',
       ),
+    );
+
+    await writeFile(
+      join(fakeHome, 'mcp-controller.json'),
+      JSON.stringify({
+        connected: true,
+        activeId: 'instinct',
+        activeName: 'Instinct',
+        source: 'external_mcp',
+        updatedAt: new Date(virtualNowMs).toISOString(),
+        lastSeenAt: new Date(virtualNowMs).toISOString(),
+        profiles: [
+          { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+          { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+        ],
+        history: [],
+      }),
     );
 
     const auditLogRes = await fetch(`${instinctBase}/log?limit=200&download=true`, {

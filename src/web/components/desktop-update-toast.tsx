@@ -74,7 +74,7 @@ export function DesktopUpdateToast() {
           <p>
             Nod will update when you quit. You can also restart now.{' '}
             <a
-              href={`https://github.com/n8n-io/nod/releases/tag/nod-v${encodeURIComponent(version)}`}
+              href={`https://github.com/Erik755/nod-no-apikey/releases/tag/v${encodeURIComponent(version)}`}
               target="_blank"
               rel="noreferrer"
             >
@@ -110,7 +110,7 @@ export function DesktopUpdateToast() {
               size="sm"
               render={
                 <a
-                  href="https://nod.n8n.io/docs/get-started/install-desktop/"
+                  href="https://github.com/Erik755/nod-no-apikey#one-command-install-macos-linux--windows"
                   target="_blank"
                   rel="noreferrer"
                   onClick={(event) => {

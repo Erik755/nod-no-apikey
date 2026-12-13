@@ -39,11 +39,29 @@ if [ "$need_node" -eq 1 ]; then
     echo "==> Downloading Node.js v${NODE_VERSION} into $HOME/.local/node ..."
     mkdir -p "$HOME/.local"
     TMP_TGZ="$(mktemp /tmp/nod-node.XXXXXX.tar.gz)"
+    TMP_SHA="$(mktemp /tmp/nod-node-sha.XXXXXX.txt)"
     curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_DIST}.tar.gz" -o "$TMP_TGZ"
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o "$TMP_SHA"
+    EXPECTED_SHA="$(awk -v f="${NODE_DIST}.tar.gz" '$2 == f { print $1 }' "$TMP_SHA")"
+    if [ -z "$EXPECTED_SHA" ]; then
+      echo "Error: Could not find SHA-256 checksum for ${NODE_DIST}.tar.gz" >&2
+      rm -f "$TMP_TGZ" "$TMP_SHA"
+      exit 1
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(shasum -a 256 "$TMP_TGZ" | awk '{ print $1 }')"
+    else
+      ACTUAL_SHA="$(sha256sum "$TMP_TGZ" | awk '{ print $1 }')"
+    fi
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+      echo "Error: SHA-256 checksum mismatch for Node.js download." >&2
+      rm -f "$TMP_TGZ" "$TMP_SHA"
+      exit 1
+    fi
     rm -rf "$HOME/.local/node"
     tar -xzf "$TMP_TGZ" -C "$HOME/.local"
     mv "$HOME/.local/${NODE_DIST}" "$HOME/.local/node"
-    rm -f "$TMP_TGZ"
+    rm -f "$TMP_TGZ" "$TMP_SHA"
     export PATH="$HOME/.local/node/bin:$PATH"
   else
     echo "Error: Node.js 24.21+ is required. Install Node 24.21+ and re-run this script." >&2
@@ -55,9 +73,9 @@ if ! command -v pnpm >/dev/null 2>&1; then
   echo "==> Installing pnpm 10..."
   if command -v corepack >/dev/null 2>&1; then
     corepack enable || true
-    corepack prepare pnpm@10 --activate || npm install -g --prefix "$HOME/.local" pnpm@10
+    corepack prepare pnpm@10.34.5 --activate || npm install -g --prefix "$HOME/.local" pnpm@10.34.5
   else
-    npm install -g --prefix "$HOME/.local" pnpm@10
+    npm install -g --prefix "$HOME/.local" pnpm@10.34.5
   fi
 fi
 
@@ -75,8 +93,8 @@ fi
 cd "$INSTALL_DIR"
 
 echo "==> Installing workspace & desktop dependencies..."
-pnpm install
-pnpm --dir desktop install
+pnpm install --frozen-lockfile
+pnpm --dir desktop install --frozen-lockfile
 
 if [ ! -f ".env" ]; then
   cp .env.example .env
@@ -85,16 +103,17 @@ fi
 if ! grep -qE '^NOD_MCP_TOKEN=[A-Za-z0-9_-]{32,}' .env 2>/dev/null; then
   GENERATED_TOKEN="$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")"
   if grep -q '^NOD_MCP_TOKEN=' .env; then
-    node -e '
+    GENERATED_TOKEN="$GENERATED_TOKEN" node -e '
       const fs = require("fs");
-      const tok = process.argv[1];
+      const tok = process.env.GENERATED_TOKEN || "";
       const txt = fs.readFileSync(".env", "utf8").replace(/^NOD_MCP_TOKEN=.*$/m, "NOD_MCP_TOKEN=" + tok);
       fs.writeFileSync(".env", txt, { mode: 0o600 });
-    ' "$GENERATED_TOKEN"
+    '
   else
     printf '\nNOD_MCP_TOKEN=%s\n' "$GENERATED_TOKEN" >> .env
     chmod 600 .env
   fi
+  unset GENERATED_TOKEN
   echo "==> Generated a 256-bit NOD_MCP_TOKEN in .env"
 fi
 

@@ -270,12 +270,6 @@ export function registerLocalAccess(
     typeof request.headers.authorization === 'string'
       ? /^Bearer ([^\s]+)$/i.exec(request.headers.authorization)?.[1]
       : undefined;
-  const queryToken = (request: FastifyRequest) => {
-    const queryIndex = request.url.indexOf('?');
-    if (queryIndex < 0) return undefined;
-    const values = new URLSearchParams(request.url.slice(queryIndex + 1)).getAll('token');
-    return values.length === 1 ? values[0] : undefined;
-  };
   const isInstinctPath = (path: string) =>
     path === '/api/instinct' || path.startsWith('/api/instinct/');
   const isLegacyAgentPath = (path: string) =>
@@ -288,17 +282,11 @@ export function registerLocalAccess(
   const presented = (request: FastifyRequest, path: string, expectedMcp: Buffer | undefined) =>
     desktop
       ? path === '/api/mcp' || isAgentApiPath(path)
-        ? (bearerToken(request) ??
-          (isLegacyAgentPath(path) && request.method === 'GET' ? queryToken(request) : undefined) ??
-          request.headers['x-nod-desktop-token'])
+        ? (bearerToken(request) ?? request.headers['x-nod-desktop-token'])
         : request.headers['x-nod-desktop-token']
       : (access.bearer || path === '/api/mcp' || isAgentApiPath(path)) &&
-          (request.headers.authorization !== undefined ||
-            (isLegacyAgentPath(path) &&
-              request.method === 'GET' &&
-              queryToken(request) !== undefined))
-        ? (bearerToken(request) ??
-          (isLegacyAgentPath(path) && request.method === 'GET' ? queryToken(request) : undefined))
+          request.headers.authorization !== undefined
+        ? bearerToken(request)
         : expectedMcp !== undefined && request.headers.authorization !== undefined
           ? bearerToken(request)
           : request.headers.cookie
@@ -357,34 +345,6 @@ export function registerLocalAccess(
       return reply.code(200).send({
         ok: true,
         service: 'nod-mcp',
-        api: '/api/instinct/*',
-        auth: 'Authorization: Bearer <token>',
-        routes: [
-          '/health',
-          '/status',
-          '/controller',
-          '/heartbeat',
-          '/agents',
-          '/messages',
-          '/next',
-          '/reply',
-          '/delete-message',
-          '/clear',
-          '/file',
-          '/upload/start',
-          '/upload/chunk',
-          '/upload/finish',
-          '/exec',
-          '/computer',
-          '/browser',
-          '/open-native-browser',
-          '/capture/:id',
-          '/job/:jobId',
-          '/approvals',
-          '/approve',
-          '/stop',
-          '/log',
-        ],
       });
     }
     const allowedExtraPath = path === '/api/mcp' || path === '/health' || isAgentApiPath(path);

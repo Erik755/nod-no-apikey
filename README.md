@@ -3,7 +3,7 @@
 **Original [n8n-io/nod](https://github.com/n8n-io/nod) requires a pay-per-use LLM API key. `nod-no-apikey` turns Nod into a local execution engine that you can control directly with your existing subscription AI agents (such as Muse or Instinct) over MCP and HTTP — with zero API keys inside Nod.**
 
 > [!NOTE]
-> Unofficial fork of [n8n-io/nod](https://github.com/n8n-io/nod) (Apache-2.0). Not affiliated with n8n, Meta, or Instinct. Each user connects their own account and is responsible for complying with each service's terms.
+> Unofficial community fork of [n8n-io/nod](https://github.com/n8n-io/nod) (Apache-2.0). Not affiliated with, endorsed by, or sponsored by n8n, Meta, Instinct, Apple, Google, Anthropic, OpenAI, or Microsoft. **Nod +MCP collects zero telemetry or user data** (100% local). Any external agent you connect operates under its own privacy policy and terms of service — we are not responsible for how third-party agents handle your data.
 
 🇪🇸 [Leer en español (`README.es.md`)](./README.es.md)
 
@@ -136,6 +136,15 @@ All errors follow a consistent structured format:
   "message": "Another agent is currently controlling this Mac."
 }
 ```
+
+---
+
+## Privacy & Data (Zero Telemetry)
+
+- **Nod +MCP does NOT collect any user information:** All usage analytics (PostHog), surveys, conversation trace uploads, OTLP telemetry exporters, onboarding email webhooks, and external bug-report uploads have been removed/disabled. The desktop renderer enforces a strict Content Security Policy (`connect-src 'self'`), and background update polling is disabled by default.
+- **100% local storage:** Your chats, local PostgreSQL database, skills, relay configuration, and `mode 0600` tokens stay exclusively on your own machine.
+- **Third-party agent policies are NOT our responsibility:** When you connect an external AI agent (such as **Muse**, **Instinct**, **Gemini**, **Claude**, etc.) or a tunnel/messaging service (such as **Tailscale**, **iMessage/Mail**, or **Gmail SMTP**), that third-party service processes data under **its own privacy policy and terms of service**. `nod-no-apikey` and its maintainers do not control and are not responsible for how external agents collect, store, train on, or share data you send to them.
+- See [`PRIVACY.md`](./PRIVACY.md) for the complete privacy policy and local deletion instructions.
 
 ---
 

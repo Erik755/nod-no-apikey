@@ -69,9 +69,6 @@ const AccountSettings = lazy(() =>
   import('./components/account-settings').then((m) => ({ default: m.AccountSettings })),
 );
 const MeetNods = lazy(() => import('./components/meet-nods'));
-const SurveyCard = lazy(() =>
-  import('./components/survey-card').then((m) => ({ default: m.SurveyCard })),
-);
 import type { AccountControls, AccountTab } from './components/account-menu';
 import { usePageData } from './hooks/use-page-data';
 import { resolveBrowserRegion, setDateFormat } from './lib/date-format';
@@ -141,7 +138,7 @@ function Workspace({
   path: string;
   session: SessionResponse;
   account: AccountControls;
-  onFeedback(): void;
+  onFeedback?(): void;
   onDismissFeedbackDiscovery?(): void;
   initialFocusMessageId?: string;
   onFocusMessageHandled(): void;
@@ -756,11 +753,6 @@ function AuthenticatedApp({
         </Suspense>
       ) : (
         <>
-          {Boolean(session.analytics?.enabled && session.analytics?.surveys) && (
-            <Suspense fallback={null}>
-              <SurveyCard />
-            </Suspense>
-          )}
           <Workspace
             path={path}
             session={session}
@@ -816,12 +808,8 @@ function AuthenticatedApp({
                 />
               )
             }
-            onFeedback={openFeedback}
-            onDismissFeedbackDiscovery={
-              feedbackDiscovery && !feedbackOpen && !settingsOpen
-                ? dismissFeedbackDiscovery
-                : undefined
-            }
+            onFeedback={undefined}
+            onDismissFeedbackDiscovery={undefined}
           />
         </>
       )}

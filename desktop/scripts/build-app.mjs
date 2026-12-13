@@ -72,7 +72,7 @@ if (signed && process.env.NOD_RELEASE_PLAN) await checkRelease(root, version);
 else if (signed && version !== configuration.version)
   throw new Error('Prepare the desktop package version before its signed release.');
 configuration.version = version;
-const repository = process.env.GITHUB_REPOSITORY || 'n8n-io/nod';
+const repository = process.env.GITHUB_REPOSITORY || 'Erik755/nod-no-apikey';
 if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository))
   throw new Error('The desktop release repository is invalid.');
 const buildOptions = desktopBuildOptions();
@@ -184,7 +184,7 @@ const paths = await packager({
   executableName: 'nod',
   appBundleId: 'dev.nod.desktop',
   appVersion: version,
-  appCopyright: 'Copyright © 2026 n8n GmbH',
+  appCopyright: 'Copyright © 2026 n8n GmbH (upstream); modified by Erik (nod-no-apikey)',
   electronVersion,
   platform: 'darwin',
   arch: process.arch,

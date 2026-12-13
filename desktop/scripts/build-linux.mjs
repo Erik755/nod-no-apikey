@@ -94,7 +94,7 @@ const [packaged] = await packager({
   name: configuration.productName,
   executableName: 'nod',
   appVersion: version,
-  appCopyright: 'Copyright © 2026 n8n GmbH',
+  appCopyright: 'Copyright © 2026 n8n GmbH (upstream); modified by Erik (nod-no-apikey)',
   electronVersion,
   platform: 'linux',
   arch: process.arch,

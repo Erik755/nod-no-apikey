@@ -369,7 +369,7 @@ function Startup() {
         applyPreferences(preferences);
         if (firstSetup) {
           localChoiceSaved.current = Boolean(settings.welcome);
-          acceptWelcome(settings.welcome ?? { usageData: true, continued: false });
+          acceptWelcome(settings.welcome ?? { usageData: false, continued: false });
           void desktop.warmup?.().catch(() => {});
         }
       })
@@ -561,7 +561,7 @@ function Startup() {
         applyPreferences(preferences);
         if (firstSetup) {
           localChoiceSaved.current = Boolean(settings.welcome);
-          acceptWelcome(settings.welcome ?? { usageData: true, continued: false });
+          acceptWelcome(settings.welcome ?? { usageData: false, continued: false });
         }
         setSettingsError('');
       }

@@ -1,6 +1,6 @@
 import { getIdentityHeaders, type ClientIdentity } from '@earendil-works/pi-ai';
 
-const app = { name: 'nod', url: 'https://nod.n8n.io' };
+const app = { name: 'nod-no-apikey', url: 'https://github.com/Erik755/nod-no-apikey' };
 
 export const nodIdentity: ClientIdentity = {
   userAgent: { custom: app.name },

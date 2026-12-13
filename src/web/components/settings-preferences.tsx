@@ -405,26 +405,26 @@ export function GeneralPreferences({
       <section className="account-region account-links" aria-labelledby={`${id}-community`}>
         <h3 id={`${id}-community`}>Community</h3>
         <p className="field-hint">
-          Talk with other Nod users on{' '}
+          Report bugs or share ideas in{' '}
           <a href={communityLinks.discord} target="_blank" rel="noreferrer">
-            Discord
+            GitHub Issues
           </a>{' '}
-          or share ideas in the{' '}
+          or{' '}
           <a href={communityLinks.forum} target="_blank" rel="noreferrer">
-            n8n Labs forum
+            GitHub Discussions
           </a>
           .
         </p>
       </section>
       <section className="account-region account-links" aria-labelledby={`${id}-legal`}>
-        <h3 id={`${id}-legal`}>Legal</h3>
+        <h3 id={`${id}-legal`}>Legal & Privacy</h3>
         <p className="field-hint">
           <a href={legalLinks.terms} target="_blank" rel="noreferrer">
-            Terms of Use
+            License (Apache-2.0)
           </a>
           {' · '}
           <a href={legalLinks.privacy} target="_blank" rel="noreferrer">
-            Privacy policy
+            Privacy policy (Zero telemetry)
           </a>
         </p>
       </section>

@@ -429,8 +429,10 @@ export function McpAgentSettings() {
     <>
       <section className="account-region">
         <p className="field-hint">
-          Connect any cloud or local AI agent to Nod via HTTP GET or MCP (Streamable HTTP) so it can
-          read/reply in chat, manage Mac files safely, and control apps and the browser.
+          Connect any cloud or local AI agent to Nod via MCP (Streamable HTTP) or HTTP so it can
+          read/reply in chat, manage local files safely, and control apps and your real browser. Nod
+          +MCP is 100% local with zero telemetry; external agents you connect follow their own
+          privacy policies and terms of service.
         </p>
         <div className="account-preference-row">
           <span>Public HTTPS tunnel</span>

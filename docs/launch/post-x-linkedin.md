@@ -12,7 +12,7 @@ Repo 👉 https://github.com/Erik755/nod-no-apikey
 **Post 2:**
 ¿Qué incluye por debajo?
 
-- MCP Streamable HTTP (`/api/mcp`, 17 tools) + API HTTP con `POST` y solo `Authorization: Bearer` (nunca tokens en la URL)
+- MCP Streamable HTTP (`/api/mcp`, 19 tools) + API HTTP con `POST` y solo `Authorization: Bearer` (nunca tokens en la URL)
 - Ventana flotante (HUD) para cambiar entre Muse e Instinct en 1 clic con candado exclusivo en el servidor (`controller_not_active`)
 - Anti-duplicados (`replyToMessageId`) + reclamo atómico + cursor `afterSeq`
 - Aprobación humana en la app antes de borrar/sobrescribir archivos, enviar correos o pagar
@@ -21,7 +21,7 @@ Repo 👉 https://github.com/Erik755/nod-no-apikey
 **Post 3:**
 Soporte completo en macOS y parcial en Windows (servidor, MCP, navegador Chromium, archivos y aprobaciones corren en Windows; el control nativo de clics/teclado ya está implementado y pendiente de verificación en un escritorio Windows real).
 
-_Aviso: fork no oficial de `n8n-io/nod` (Apache-2.0). Sin afiliación con n8n, Meta ni Instinct._
+_Aviso: fork no oficial de `n8n-io/nod` (Apache-2.0). Sin afiliación con n8n, Meta, Instinct, Apple, Google, Anthropic, OpenAI ni Microsoft. Nod +MCP no recoge telemetría; cada usuario conecta su cuenta bajo los términos y políticas de privacidad de cada agente externo._
 
 Si lo pruebas o quieres sumar soporte completo de Windows, PRs súper bienvenidos 🙌
 — Erik (https://github.com/Erik755)
@@ -47,7 +47,7 @@ Por eso armé **`nod-no-apikey`**, un fork open-source (Apache-2.0) de `n8n-io/n
 Código fuente, guía en 3 pasos y pruebas automatizadas aquí:
 🔗 https://github.com/Erik755/nod-no-apikey
 
-_Nota: Fork no oficial de `n8n-io/nod`. Sin afiliación con n8n, Meta ni Instinct. Cada usuario conecta su propia cuenta y es responsable de cumplir los términos de cada servicio._
+_Nota: Fork no oficial de `n8n-io/nod` (Apache-2.0). Sin afiliación con n8n, Meta, Instinct, Apple, Google, Anthropic, OpenAI ni Microsoft. Nod +MCP es 100% local y no recoge datos ni telemetría; las políticas de privacidad y términos de los agentes externos que conectes no son responsabilidad nuestra._
 
 ¿Qué agente conectarías primero a tu computadora?
 

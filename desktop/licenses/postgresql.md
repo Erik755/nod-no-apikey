@@ -38,7 +38,7 @@ dynamically linked).
 The LGPL 2.1 text is at https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html. You may replace
 the libiconv and gettext libraries in the `lib` folder with your own builds. Their source is at
 https://ftp.gnu.org/gnu/libiconv/ and https://ftp.gnu.org/gnu/gettext/. To get the exact source of
-the versions Nod ships, open an issue at https://github.com/n8n-io/nod/issues for at least three
+the versions Nod ships, open an issue at https://github.com/Erik755/nod-no-apikey/issues for at least three
 years after Nod stops shipping them.
 
 The Windows app also places the Microsoft Visual C++ runtime libraries next to the PostgreSQL

@@ -73,18 +73,8 @@ window.addEventListener('error', (event) =>
 window.addEventListener('unhandledrejection', (event) =>
   recordFeedbackError('rejection', event.reason),
 );
-let analyticsClientPromise: Promise<typeof import('./lib/analytics-client')> | null = null;
 sessionStore.subscribe(() => {
-  const { session } = sessionStore.getSnapshot();
-  const next = session?.user ? session.analytics : undefined;
-  configureAnalytics(next);
-  if (next?.enabled) {
-    analyticsClientPromise ??= import('./lib/analytics-client');
-    void analyticsClientPromise.catch(() => {
-      analyticsClientPromise = null;
-      configureAnalytics(undefined);
-    });
-  }
+  configureAnalytics(undefined);
 });
 
 if (window.location.pathname === '/trust')

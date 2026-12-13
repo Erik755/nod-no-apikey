@@ -85,7 +85,8 @@ export function Welcome({
 export function WelcomeNote() {
   return (
     <p className="ob-welcome-note">
-      Nod +MCP — Unofficial community fork of n8n-io/nod (Apache-2.0) · Local only, zero telemetry
+      Nod +MCP — Unofficial community fork of n8n-io/nod (Apache-2.0) · 100% local, zero telemetry.
+      Connected external agents follow their own privacy policies and terms.
     </p>
   );
 }
