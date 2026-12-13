@@ -87,7 +87,7 @@ export function Onboarding({
 }) {
   useBrowserTimeZone();
   const desktop = desktopRuntimeAvailable();
-  const privacy = usageShared || (traces !== undefined && Boolean(onTraces));
+  const privacy = false;
   const models = usePageData<ModelsResponse>('/api/models');
   const [position, setPosition] = useState<{
     step: SetupStep;

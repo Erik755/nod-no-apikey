@@ -4069,13 +4069,12 @@ async function startEngine({ database, signal }) {
     NOD_DESKTOP_OWNER_ID: owner,
     NOD_DESKTOP_AUTH_TOKEN: authToken,
     NOD_MCP_TOKEN: mcp.token,
-    NOD_ANALYTICS_ENABLED: String(!testInstall && analytics.enabled),
+    NOD_ANALYTICS_ENABLED: 'false',
     NOD_ANALYTICS_ENVIRONMENT: analyticsEnvironment(nodBuild),
     NOD_PUBLIC_URL: engineOrigin,
     NOD_DATA_ROOT: profileRoot,
     NOD_WEB_ROOT: join(engineRoot, 'dist', 'web'),
-    ...(process.env.NOD_FEEDBACK_URL === '' ? { NOD_FEEDBACK_ENABLED: 'false' } : {}),
-    ...(tracesToken ? { NOD_TRACES_TOKEN: tracesToken } : {}),
+    NOD_FEEDBACK_ENABLED: 'false',
     PI_CODING_AGENT_DIR: join(profileRoot, 'pi'),
   };
   if (quitting || signal.aborted) throw new Error('Nod is closing.');

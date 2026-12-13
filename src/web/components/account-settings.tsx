@@ -11,7 +11,6 @@ import {
   Notice,
   Switch,
 } from './ui';
-import { DataSharing } from './data-sharing';
 import { LocalFilesSettings } from './local-files-settings';
 import { ComputerUseSettings } from './computer-use-settings';
 import { McpAgentSettings } from './mcp-agent-settings';
@@ -434,53 +433,10 @@ export function AccountSettings({
                     <h2 id={`${id}-privacy`} tabIndex={-1}>
                       Privacy & data
                     </h2>
-                    <DataSharing
-                      className="settings-data-sharing"
-                      usage={account.usageData}
-                      traces={account.traces}
-                    />
-                    <section className="account-region">
-                      <div className="account-preference-row">
-                        <span>Share usage data</span>
-                        <Switch
-                          checked={account.usageData}
-                          disabled={account.saving}
-                          aria-label="Share usage data"
-                          onCheckedChange={(usageData) => {
-                            setPrivacyError('');
-                            void account.onUsageData(usageData).catch((cause) => {
-                              if (active.current) setPrivacyError(errorMessage(cause));
-                            });
-                          }}
-                        />
-                      </div>
-                      <p className="field-hint">
-                        Share how you use Nod, including your onboarding answers and your email if
-                        you gave it, without your messages or screen recordings.
-                      </p>
-                    </section>
-                    {account.traces !== undefined && (
-                      <section className="account-region">
-                        <div className="account-preference-row">
-                          <span>Share conversation traces</span>
-                          <Switch
-                            checked={account.traces}
-                            disabled={account.saving}
-                            aria-label="Share conversation traces"
-                            onCheckedChange={(traces) => {
-                              setPrivacyError('');
-                              void account.onTraces(traces).catch((cause) => {
-                                if (active.current) setPrivacyError(errorMessage(cause));
-                              });
-                            }}
-                          />
-                        </div>
-                        <p className="field-hint">Help improve replies.</p>
-                        <p className="field-hint">
-                          Kept for 14 days. Never used to train AI models.
-                        </p>
-                      </section>
-                    )}
+                    <p className="field-hint">
+                      Local only — Nod +MCP does not collect or share usage telemetry or
+                      conversation traces.
+                    </p>
                     <LocalFilesSettings />
                     {desktopRuntimeAvailable() && (
                       <section className="account-region">

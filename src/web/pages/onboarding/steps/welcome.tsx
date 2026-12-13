@@ -1,11 +1,9 @@
 import { useEffect, type CSSProperties } from 'react';
 import { HandwrittenMcpBadge } from '../../../components/brand';
-import { DataSharing } from '../../../components/data-sharing';
 import { LockKeyhole, MousePointerClick, ShieldCheck, Sparkles } from '../../../components/icons';
 import { NodGlyph } from '../../../components/motion';
 import { Button } from '../../../components/ui';
 import { desktopRuntimeAvailable } from '../../../lib/desktop';
-import { legalLinks } from '../../../../shared/onboarding';
 import type { StepProps } from '..';
 
 function differentiators(local: boolean) {
@@ -35,8 +33,6 @@ function differentiators(local: boolean) {
 
 export function Welcome({
   onNext,
-  usageShared,
-  traces,
   actionLabel = 'Get started',
   local = desktopRuntimeAvailable() ||
     ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname),
@@ -79,13 +75,6 @@ export function Welcome({
             </li>
           ))}
         </ul>
-        {usageShared && (
-          <p className="ob-welcome-usage">
-            Please keep usage data on so the Nod team can see where I get stuck.
-            <br />
-            <DataSharing className="ob-link" usage traces={traces?.enabled} />
-          </p>
-        )}
         <Button onClick={onNext}>{actionLabel}</Button>
       </div>
       {note && <WelcomeNote />}
@@ -96,15 +85,7 @@ export function Welcome({
 export function WelcomeNote() {
   return (
     <p className="ob-welcome-note">
-      This is a preview version of Nod, developed by n8n
-      <br />
-      <a className="ob-link" href={legalLinks.terms} target="_blank" rel="noreferrer">
-        Terms of Use
-      </a>
-      {' · '}
-      <a className="ob-link" href={legalLinks.privacy} target="_blank" rel="noreferrer">
-        Privacy policy
-      </a>
+      Nod +MCP — Unofficial community fork of n8n-io/nod (Apache-2.0) · Local only, zero telemetry
     </p>
   );
 }
