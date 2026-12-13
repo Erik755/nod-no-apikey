@@ -385,11 +385,13 @@ export async function createApp(dependencies: AppDependencies = {}) {
   const app = Fastify({
     logger: false,
     bodyLimit: 256 * 1024,
-    requestTimeout: 300_000,
-    keepAliveTimeout: 120_000,
+    requestTimeout: 90_000,
+    keepAliveTimeout: 30_000,
+    connectionTimeout: 20_000,
     trustProxy: false,
     forceCloseConnections: true,
   });
+  app.server.headersTimeout = 15_000;
   const streams = new Set<ServerResponse>();
   const compressGzip = promisify(gzip);
   const compressBrotli = promisify(brotliCompress);

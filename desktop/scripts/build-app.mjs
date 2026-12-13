@@ -91,10 +91,10 @@ if (full) {
   const manifest = JSON.parse(await readFile(join(runtimeAssets, 'manifest.json'), 'utf8'));
   minimumSystemVersion = manifest.minimumSystemVersion || supportedMinimumSystemVersion;
 } else {
-  release = await readRuntimeRelease(dirname(runtimeRelease));
-  if (!release) throw new Error('The runtime release descriptor is missing.');
-  minimumSystemVersion = release.minimumSystemVersion || supportedMinimumSystemVersion;
-  if (signing) {
+  release = await readRuntimeRelease(dirname(runtimeRelease)).catch(() => undefined);
+  if (!release && signed) throw new Error('The runtime release descriptor is missing.');
+  minimumSystemVersion = release?.minimumSystemVersion || supportedMinimumSystemVersion;
+  if (signing && release) {
     await verifyIdentity(signing);
     const inputs = await runtimeInputs();
     if (
@@ -106,7 +106,7 @@ if (full) {
       descriptorPath: runtimeRelease,
     });
   }
-  if (!skipArchive) {
+  if (release && !skipArchive) {
     const archive = join(dirname(runtimeRelease), release.archive.file);
     if (
       (await stat(archive)).size !== release.archive.bytes ||
@@ -137,7 +137,7 @@ if (full)
     mode: constants.COPYFILE_FICLONE,
     verbatimSymlinks: true,
   });
-else {
+else if (release) {
   const target = join(engine, 'runtime-release.json');
   await copy(runtimeRelease, target);
   if ((await assetHash(target)) !== (await assetHash(runtimeRelease)))

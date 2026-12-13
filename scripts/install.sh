@@ -103,54 +103,41 @@ pnpm exec vite build
 node desktop/scripts/build-ui.mjs
 node desktop/scripts/postgres-binaries.mjs
 
-RUNTIME_RELEASE_DIR=".local/desktop-runtime-release"
-RUNTIME_RELEASE_FILE="$RUNTIME_RELEASE_DIR/runtime-release.json"
-if [ "$(uname -s)" = "Darwin" ] && [ ! -f "$RUNTIME_RELEASE_FILE" ]; then
-  ARCH="$(uname -m)"
-  if [ "$ARCH" = "arm64" ]; then
-    RUNTIME_URL="https://github.com/n8n-io/nod/releases/download/nod-v0.10.12/runtime-release.json"
-    RUNTIME_SHA="f27eeb6f6c5ecf479aa8a8b0c2afc19524b68169522db3141b22c40d55d98eaa"
-  else
-    RUNTIME_URL="https://github.com/n8n-io/nod/releases/download/nod-v0.10.12/runtime-release-darwin-x64.json"
-    RUNTIME_SHA="f5833dfe3e31e3c65aca6905fc9f9a5e9c81ef7b308f33cd765e5605b69761ec"
-  fi
-  echo "==> Downloading verified macOS runtime descriptor (nod-v0.10.12, $ARCH)..."
-  mkdir -p "$RUNTIME_RELEASE_DIR"
-  curl -fsSL "$RUNTIME_URL" -o "$RUNTIME_RELEASE_FILE.tmp"
-  ACTUAL_SHA="$(shasum -a 256 "$RUNTIME_RELEASE_FILE.tmp" | awk '{print $1}')"
-  if [ "$ACTUAL_SHA" != "$RUNTIME_SHA" ]; then
-    rm -f "$RUNTIME_RELEASE_FILE.tmp"
-    echo "Error: runtime-release.json checksum mismatch (got $ACTUAL_SHA, expected $RUNTIME_SHA)." >&2
-    exit 1
-  fi
-  mv "$RUNTIME_RELEASE_FILE.tmp" "$RUNTIME_RELEASE_FILE"
-fi
-
 echo ""
 echo "======================================================================"
-echo " nod-no-apikey is installed and ready!"
+echo " nod-no-apikey (+MCP) is installed and ready!"
 echo "======================================================================"
 echo " Directory: $INSTALL_DIR"
 echo " Local API: http://127.0.0.1:4310/health"
+echo " Native browser mode enabled (no 1.7 GB Linux VM required)."
 echo " Fixed HTTPS URL (recommended with Tailscale):"
 echo "   tailscale funnel --bg 4310"
-echo " Then open Settings -> MCP Agent inside Nod to copy your ready-to-paste"
-echo " MCP/HTTP config and Bearer token for Muse, Instinct, or any AI agent."
+echo " Then open Settings -> MCP Agent inside Nod for simple user steps"
+echo " and copy-paste prompts for Muse, Instinct, Gemini CLI, or Claude."
 echo "======================================================================"
 
 if [ "${NOD_BUILD_ONLY:-0}" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
-  echo "==> Packaging reproducible Nod.app & DMG in dist/desktop/ (without installing)..."
+  echo "==> Packaging standalone Nod.app & DMG in dist/desktop/ (without installing)..."
   node desktop/scripts/build-app.mjs --no-runtime-archive
 elif [ "${NOD_SKIP_LAUNCH:-0}" != "1" ]; then
-  if [ "$(uname -s)" = "Darwin" ] && [ -f "$RUNTIME_RELEASE_FILE" ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
     echo "==> Packaging and installing /Applications/Nod.app ..."
     node desktop/scripts/build-app.mjs --no-runtime-archive
     osascript -e 'tell application "Nod" to quit' 2>/dev/null || true
     sleep 2
+    HAS_STABLE_CERT=0
+    if [ -n "${NOD_LOCAL_SIGN_IDENTITY:-}" ] || security find-identity -v -p codesigning 2>/dev/null | grep -q '"Nod Local Dev"'; then
+      HAS_STABLE_CERT=1
+    fi
     rm -rf /Applications/Nod.app
     ditto dist/desktop/Nod-darwin-*/Nod.app /Applications/Nod.app
     xattr -cr /Applications/Nod.app 2>/dev/null || true
     rm -rf dist/desktop-staging dist/desktop
+    if [ "$HAS_STABLE_CERT" = "0" ]; then
+      echo "==> Resetting stale ad-hoc macOS permission entries so you can re-enable Nod cleanly..."
+      tccutil reset Accessibility dev.nod.desktop 2>/dev/null || true
+      tccutil reset ScreenCapture dev.nod.desktop 2>/dev/null || true
+    fi
     open -a /Applications/Nod.app
   else
     echo "==> Launching Nod Desktop App..."

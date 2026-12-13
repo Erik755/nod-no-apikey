@@ -3,8 +3,21 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BrowserWindow, ipcMain, screen, systemPreferences } from 'electron';
 
-const collapsedSize = { width: 224, height: 44 };
-const expandedSize = { width: 304, height: 376 };
+const collapsedSize = { width: 256, height: 44 };
+const expandedSize = { width: 312, height: 410 };
+const chatSize = { width: 344, height: 452 };
+
+function ensureMacAppRunningHidden(appName) {
+  if (process.platform !== 'darwin') return Promise.resolve();
+  return new Promise((resolveDone) => {
+    execFile('/usr/bin/pgrep', ['-x', appName], { timeout: 3000 }, (err) => {
+      if (!err) return resolveDone();
+      execFile('/usr/bin/open', ['-gj', '-a', appName], { timeout: 8000 }, () => {
+        setTimeout(resolveDone, 450);
+      });
+    });
+  });
+}
 
 const connectMailScript = [
   'on run argv',
@@ -93,7 +106,7 @@ function inferChannel(recipient, explicit) {
   return String(recipient || '').includes('@') ? 'email' : 'imessage';
 }
 
-export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) {
+export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint, engineRequest }) {
   const controllerPath = join(profileRoot, 'mcp-controller.json');
   const relayPath = join(profileRoot, 'mcp-relay.json');
   const relayStatusPath = join(profileRoot, 'mcp-relay-status.json');
@@ -101,9 +114,11 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
 
   let win;
   let expanded = false;
+  let hudMode = 'collapsed';
   let startupPicker = false;
   let pollTimer;
   let lastRaw = '';
+  let lastMessagesKey = '';
   let ipcRegistered = false;
   let disposed = false;
   let spaceSubId;
@@ -279,6 +294,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       profile.channel === 'email'
         ? ['-e', connectMailScript, targetAddr, `[Nod] Conectado: ${profile.name}`, body]
         : ['-e', connectMessagesScript, targetAddr, body];
+    await ensureMacAppRunningHidden(profile.channel === 'email' ? 'Mail' : 'Messages');
     return await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 20_000, maxBuffer: 256 * 1024 }, (error) => {
         const safeError = error
@@ -332,6 +348,7 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       profile.channel === 'email'
         ? ['-e', connectMailScript, targetAddr, subject, body]
         : ['-e', connectMessagesScript, targetAddr, body];
+    await ensureMacAppRunningHidden(profile.channel === 'email' ? 'Mail' : 'Messages');
     return await new Promise((resolveDone) => {
       execFile('/usr/bin/osascript', args, { timeout: 12_000, maxBuffer: 256 * 1024 }, (error) => {
         resolveDone(!error);
@@ -345,11 +362,39 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
     win.webContents.send('nod:hud:state', { ...state, ...extra });
   }
 
-  function applyWindowSize(nextExpanded) {
+  async function fetchRecentMessages() {
+    if (typeof engineRequest !== 'function') return [];
+    try {
+      const response = await engineRequest('/api/state', {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!response.ok) return [];
+      const data = await response.json();
+      const raw = Array.isArray(data?.messages) ? data.messages : [];
+      return raw
+        .filter(
+          (item) => item && (item.role === 'user' || item.role === 'assistant') && !item.hidden,
+        )
+        .slice(-16)
+        .map((item) => ({
+          id: String(item.id || ''),
+          role: item.role,
+          text: String(item.text || '').trim(),
+          createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
+        }))
+        .filter((item) => item.text.length > 0);
+    } catch {
+      return [];
+    }
+  }
+
+  function applyWindowSize(nextExpanded, nextMode) {
     if (!win || win.isDestroyed()) return;
-    expanded = Boolean(nextExpanded);
+    hudMode = nextMode || (nextExpanded ? 'agents' : 'collapsed');
+    expanded = hudMode !== 'collapsed';
     const bounds = win.getBounds();
-    const target = expanded ? expandedSize : collapsedSize;
+    const target =
+      hudMode === 'chat' ? chatSize : hudMode === 'agents' ? expandedSize : collapsedSize;
     const area = screen.getDisplayMatching(bounds).workArea;
     const nextX = Math.max(area.x + 8, Math.min(bounds.x, area.x + area.width - target.width - 8));
     const nextY = Math.max(
@@ -444,8 +489,85 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
 
     ipcMain.handle('nod:hud:set-expanded', (_event, next) => {
       if (!next) startupPicker = false;
-      applyWindowSize(Boolean(next));
-      return { expanded };
+      applyWindowSize(Boolean(next), next ? 'agents' : 'collapsed');
+      return { expanded, mode: hudMode };
+    });
+
+    ipcMain.handle('nod:hud:set-mode', (_event, mode) => {
+      const clean = mode === 'chat' || mode === 'agents' ? mode : 'collapsed';
+      if (clean === 'collapsed') startupPicker = false;
+      applyWindowSize(clean !== 'collapsed', clean);
+      return { expanded, mode: hudMode };
+    });
+
+    ipcMain.handle('nod:hud:tunnel-health', async () => {
+      if (typeof engineRequest !== 'function') return { ok: false, publicOk: false };
+      try {
+        const res = await engineRequest('/api/mcp/tunnel-health', {
+          signal: AbortSignal.timeout(5500),
+        });
+        if (!res.ok) return { ok: false, publicOk: false };
+        return await res.json();
+      } catch {
+        return { ok: false, publicOk: false };
+      }
+    });
+
+    ipcMain.handle('nod:hud:reconnect-tunnel', async () => {
+      if (typeof engineRequest !== 'function') return { ok: false };
+      try {
+        const res = await engineRequest('/api/mcp/reconnect-tunnel', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(5000),
+        });
+        return res.ok ? await res.json() : { ok: false };
+      } catch {
+        return { ok: false };
+      }
+    });
+
+    ipcMain.handle('nod:hud:get-messages', async () => {
+      const messages = await fetchRecentMessages();
+      return { ok: true, messages };
+    });
+
+    ipcMain.handle('nod:hud:send-message', async (_event, text) => {
+      const clean = String(text || '').trim();
+      if (!clean || typeof engineRequest !== 'function') return { ok: false };
+      try {
+        await engineRequest('/api/mcp/typing', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ typing: false }),
+        }).catch(() => {});
+        const res = await engineRequest('/api/messages', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: clean }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const messages = await fetchRecentMessages();
+        return { ok: res.ok, messages };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'No se pudo enviar.' };
+      }
+    });
+
+    ipcMain.handle('nod:hud:typing', async (_event, typing) => {
+      if (typeof engineRequest !== 'function') return { ok: false };
+      try {
+        await engineRequest('/api/mcp/typing', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ typing: Boolean(typing), ttlMs: 4500 }),
+          signal: AbortSignal.timeout(2500),
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
     });
 
     ipcMain.handle('nod:hud:disconnect', async () => {
@@ -646,8 +768,8 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
       void savePosition();
     });
     win.on('blur', () => {
-      if (expanded && !startupPicker) {
-        applyWindowSize(false);
+      if (expanded && hudMode === 'agents' && !startupPicker) {
+        applyWindowSize(false, 'collapsed');
         void pushState({ _forceCollapse: true });
       }
     });
@@ -668,7 +790,15 @@ export function createAgentHud({ desktopRoot, profileRoot, getPublicEndpoint }) 
         lastRaw = raw;
         await pushState();
       }
-    }, 2000);
+      const messages = await fetchRecentMessages();
+      const key = messages.map((m) => `${m.id}:${m.text.length}`).join('|');
+      if (key !== lastMessagesKey) {
+        lastMessagesKey = key;
+        if (!disposed && win && !win.isDestroyed()) {
+          win.webContents.send('nod:hud:messages', { messages });
+        }
+      }
+    }, 2500);
   }
 
   function destroy() {

@@ -27,21 +27,23 @@ Usar un agente de _computer use_ con capturas de pantalla, árboles de interfaz 
 
 ---
 
-## Instalación en 1 solo comando (macOS y Linux)
+## Instalación en 1 solo comando (macOS, Linux y Windows)
 
-Todo en **un solo comando** — verifica/instala Node.js 24+ y pnpm 10+, clona o actualiza el repo, instala las dependencias del workspace y de la app de escritorio Electron, crea `.env` con un `NOD_MCP_TOKEN` de 256 bits, descarga los binarios de PostgreSQL, compila la interfaz web y de escritorio y arranca la app de Nod (con HUD flotante, Computer Use, skills de MacBook y notificaciones por Mail/iMessage):
+Todo en **un solo comando** — verifica/instala Node.js 24+ y pnpm 10+, clona o actualiza el repo, instala dependencias, crea `.env` con un `NOD_MCP_TOKEN` de 256 bits, compila la interfaz, prepara PostgreSQL y abre **Nod +MCP** usando **tu navegador real** (sin descargar ni arrancar la máquina virtual de 1.7 GB):
+
+**macOS y Linux:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Erik755/nod-no-apikey/main/scripts/install.sh | bash
 ```
 
-Si ya clonaste el repositorio localmente, corre el mismo instalador completo desde la carpeta:
+**Windows (PowerShell):**
 
-```bash
-chmod +x scripts/install.sh && ./scripts/install.sh
+```powershell
+irm https://raw.githubusercontent.com/Erik755/nod-no-apikey/main/scripts/install.ps1 | iex
 ```
 
-Para compilar un paquete reproducible (`Nod.app` + `nod-arm64.dmg`) sin sobrescribir `/Applications/Nod.app`, ejecuta `NOD_BUILD_ONLY=1 ./scripts/install.sh` (este mismo empaquetado reproducible también corre en GitHub Actions vía [`.github/workflows/package-macos.yml`](./.github/workflows/package-macos.yml)).
+Si ya clonaste el repositorio localmente, corre `./scripts/install.sh` (macOS/Linux) o `.\scripts\install.ps1` (Windows). Para compilar un paquete reproducible (`Nod.app` + `nod-arm64.dmg`) sin sobrescribir `/Applications/Nod.app`, ejecuta `NOD_BUILD_ONLY=1 ./scripts/install.sh` (este mismo flujo también compila macOS y valida Windows en [`.github/workflows/package-macos.yml`](./.github/workflows/package-macos.yml)).
 
 ### Configuración inicial en macOS (App sin firmar y orden de permisos)
 
@@ -58,20 +60,24 @@ Como las compilaciones de comunidad usan firma ad-hoc (no están notarizadas con
    2. **Accesibilidad:** abre **Ajustes del Sistema → Privacidad y seguridad → Accesibilidad** y activa **Nod** (necesario para clics, atajos de teclado y lectura de ventanas).
    3. **Grabación de pantalla y audio del sistema:** abre **Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema** y activa **Nod** (necesario para capturas de ventana). Si macOS pide reiniciar Nod, acepta.
    4. **Activar Computer Use dentro de Nod:** ve a **Settings → Computer use** dentro de Nod y activa **«Let Nod use apps on this Mac»**.
-   5. **Automatización (avisos opcionales):** si configuras avisos por correo o iMessage en **Settings → MCP Agent**, pulsa **Send test** una vez y acepta cuando macOS pida permiso para controlar Mail / Mensajes.
-   6. **Conservar permisos en futuras recompilaciones (opcional, una sola vez):** crea un certificado autofirmado llamado `Nod Local Dev` en **Acceso a Llaveros → Asistente para Certificados → Crear un certificado…** (Tipo: **Firma de código / Code Signing**) o define `NOD_LOCAL_SIGN_IDENTITY="Tu Certificado"`. `build-app.mjs` lo detecta automáticamente para que futuras compilaciones conserven Llavero, Accesibilidad y Grabación de pantalla intactos.
+   5. **Automatización (avisos para Instinct en Mac):** si usas Instinct, pulsa **Send test** una vez en **Settings → MCP Agent** y acepta cuando macOS pida permiso para Mensajes / Mail.
+   6. **Conservar permisos en futuras recompilaciones (opcional, una sola vez):** crea un certificado autofirmado llamado `Nod Local Dev` en **Acceso a Llaveros → Asistente para Certificados → Crear un certificado…** (Tipo: **Firma de código / Code Signing**). `build-app.mjs` lo detecta automáticamente para conservar tus permisos. _(Si actualizas sin ese certificado, `install.sh` limpia los registros ad-hoc viejos con `tccutil reset` para que puedas volver a encender el interruptor sin borrar ni dar de alta la app a mano.)_
 
-### Conecta tu agente en la nube (Muse, Instinct, Claude, etc.)
+### Conecta tu agente (Muse, Instinct, Gemini CLI o Claude Code)
+
+Dentro de Nod (**Settings → MCP Agent**), elige tu agente y verás todo dividido de forma muy simple en **Instrucciones para el usuario** y **Prompt para el agente (solo copiar y pegar)** (que además le pide leer `macos-navigation` en Mac o `windows-navigation` en Windows antes de empezar):
 
 1. Expón el puerto `4310` con una **URL HTTPS fija y privada** usando Tailscale (un solo comando):
    ```bash
    tailscale funnel --bg 4310
    ```
-2. Abre **Settings → MCP Agent** dentro de Nod para copiar la configuración lista para pegar y tu token Bearer:
-   - **Clientes MCP (Muse, Claude, Codex, Cursor, etc.):** `https://tu-tunel-tailscale/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, opcional `X-Agent-Name: Muse`).
-   - **Clientes HTTP JSON (Instinct, scripts propios):** `https://tu-tunel-tailscale/api/instinct` (`Authorization: Bearer <token>`; salud pública mínima en `GET /health`).
+2. **Muse / Gemini CLI / Claude Code (MCP directo — no necesitan correo ni iMessage):**
+   - Conectan directo a `https://tu-tunel-tailscale/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, `X-Agent-Name: Muse|Gemini|Claude`).
    - **Nunca pongas tokens en la URL** (`/api/instinct/{token}/*` se rechaza con `token_in_path_deprecated`).
-3. Configura de forma independiente **Email (Mail.app)**, **iMessage** o **Both (ambos)** en **Settings → MCP Agent** (con botón **Send test** de prueba inmediata; iMessage envía cada mensaje al instante y Email agrupa en ventana de 5 minutos).
+3. **Instinct (HTTP + avisos para despertar):**
+   - **En Mac:** Nod avisa a Instinct por **iMessage** (recomendado para no llenar tu bandeja de Enviados) y/o **Mail**. **Es obligatorio** capturar tu número de iMessage y/o correo en **Settings → MCP Agent** y pulsar **Send test**, porque si no los colocas, Instinct no recibe los avisos.
+   - **En Windows:** Apple iMessage y Mail no existen en Windows. Puedes configurar una cuenta Gmail aparte por SMTP en `.env` (`NOD_SMTP_USER`, `NOD_SMTP_PASS`, `NOD_SMTP_HOST=smtp.gmail.com`, `NOD_SMTP_PORT=465`) con una contraseña de aplicación, o dejar que Instinct consulte directo por HTTP `/next`.
+4. **Mini-chat flotante siempre encima:** pulsa el botón **💬** en la ventanita flotante (visible incluso sobre apps en pantalla completa) para ver al instante cuando el agente te pregunta algo y contestar ahí mismo sin que el agente te robe el foco mientras escribes.
 
 ---
 

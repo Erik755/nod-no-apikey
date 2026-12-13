@@ -1,6 +1,7 @@
 import { Tooltip } from '../components/tooltip';
 import { ResetChat } from '../components/reset-chat';
 import { McpApprovalBanner } from '../components/mcp-approval-banner';
+import { HandwrittenMcpBadge } from '../components/brand';
 import {
   Fragment,
   lazy,
@@ -148,10 +149,93 @@ function atOrBefore(
   return difference < 0 || (difference === 0 && message.id <= boundary.id);
 }
 function Welcome() {
+  const [setupStatus, setSetupStatus] = useState<{
+    tunnelOk: boolean;
+    agentConnected: boolean;
+    agentName: string;
+    computerOk: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const [infoRes, statusRes] = await Promise.all([
+          fetch('/api/mcp/info').then((r) => (r.ok ? r.json() : null)),
+          fetch('/api/mcp/tunnel-health').then((r) => (r.ok ? r.json() : null)),
+        ]);
+        if (!active || !infoRes) return;
+        const permsRes = await fetch('/api/computer/permissions')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
+        if (!active) return;
+        const tunnelOk = Boolean(
+          statusRes?.publicOk || (infoRes.tunnelStatus === 'running' && infoRes.publicUrl),
+        );
+        const computerOk = Boolean(
+          permsRes?.accessibility === 'granted' && permsRes?.screen === 'granted',
+        );
+        setSetupStatus({
+          tunnelOk,
+          agentConnected: Boolean(infoRes.enabled && infoRes.tokenConfigured),
+          agentName: infoRes.publicUrl ? 'Ready' : '',
+          computerOk,
+        });
+      } catch {}
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const needsSetup =
+    setupStatus &&
+    (!setupStatus.computerOk || !setupStatus.tunnelOk || !setupStatus.agentConnected);
+
   return (
     <div className="welcome">
       <NodAvatar size="xl" ground pokeable paused />
+      <div className="welcome-brand-title" aria-label="Nod +MCP">
+        <span className="welcome-nod-word">NOD</span>
+        <HandwrittenMcpBadge />
+      </div>
       <h2>What’s on your mind?</h2>
+      {needsSetup && (
+        <div className="welcome-setup-card" role="region" aria-label="Quick 3-step setup">
+          <div className="welcome-setup-head">
+            <span>Configuración rápida (3 pasos)</span>
+          </div>
+          <ul className="welcome-setup-list">
+            <li>
+              <span className={`setup-dot ${setupStatus.computerOk ? 'ok' : ''}`} />
+              <span>
+                1. Permisos de pantalla y control (
+                {setupStatus.computerOk ? 'Listos' : 'Pendientes'})
+              </span>
+            </li>
+            <li>
+              <span className={`setup-dot ${setupStatus.tunnelOk ? 'ok' : ''}`} />
+              <span>
+                2. Dirección fija / túnel HTTPS (
+                {setupStatus.tunnelOk ? 'Conectado' : 'Sin túnel público'})
+              </span>
+            </li>
+            <li>
+              <span className={`setup-dot ${setupStatus.agentConnected ? 'ok' : ''}`} />
+              <span>3. Conectar tu agente (Muse, Instinct, Gemini o Claude)</span>
+            </li>
+          </ul>
+          <div className="welcome-setup-actions">
+            <a className="btn btn-secondary btn-sm" href="/settings/mcp">
+              Abrir conexión de agentes
+            </a>
+            <a className="btn btn-ghost btn-sm" href="/settings/computer-use">
+              Ver permisos
+            </a>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3420,8 +3504,15 @@ export function Chat({
             </Notice>
           )}
           <div
+            onFocusCapture={() => {
+              void post('/api/mcp/typing', { typing: true, ttlMs: 4500 }).catch(() => {});
+            }}
             onInputCapture={() => {
               unreadPositioned.current = currentUnreadVisit.current;
+              void post('/api/mcp/typing', { typing: true, ttlMs: 4500 }).catch(() => {});
+            }}
+            onBlurCapture={() => {
+              void post('/api/mcp/typing', { typing: false }).catch(() => {});
             }}
           >
             <ChatComposer
@@ -3454,9 +3545,18 @@ export function Chat({
                 taskReply.current = null;
                 setReplyTo(null);
               }}
-              onSend={(value, attachments, recording, displayText) =>
-                send(value, attachments, replyTo, undefined, recording, undefined, displayText)
-              }
+              onSend={(value, attachments, recording, displayText) => {
+                void post('/api/mcp/typing', { typing: false }).catch(() => {});
+                return send(
+                  value,
+                  attachments,
+                  replyTo,
+                  undefined,
+                  recording,
+                  undefined,
+                  displayText,
+                );
+              }}
               onStop={
                 working ||
                 state.tasks?.some((task) =>

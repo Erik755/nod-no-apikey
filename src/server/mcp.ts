@@ -19,6 +19,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
@@ -758,17 +759,126 @@ async function runMacKey(input: { keys: string; app?: string }) {
   );
 }
 
+async function sendSmtpTlsEmail(input: {
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  to: string;
+  subject: string;
+  text: string;
+}) {
+  const socket = tlsConnect({ host: input.host, port: input.port, servername: input.host });
+  socket.setTimeout(15_000);
+  let buffer = '';
+  const readResponse = () =>
+    new Promise<string>((resolveResp, rejectResp) => {
+      const cleanup = () => {
+        socket.off('data', onData);
+        socket.off('error', onErr);
+        socket.off('timeout', onTimeout);
+      };
+      const onErr = (err: Error) => {
+        cleanup();
+        rejectResp(err);
+      };
+      const onTimeout = () => {
+        cleanup();
+        rejectResp(new Error('SMTP connection timed out.'));
+      };
+      const onData = (chunk: Buffer | string) => {
+        buffer += chunk.toString();
+        const lines = buffer.split(/\r?\n/);
+        for (let i = 0; i < lines.length - 1; i++) {
+          const line = lines[i] ?? '';
+          if (/^\d{3} /.test(line)) {
+            const complete = lines.slice(0, i + 1).join('\n');
+            buffer = lines.slice(i + 1).join('\n');
+            cleanup();
+            resolveResp(complete);
+            return;
+          }
+        }
+      };
+      socket.on('data', onData);
+      socket.on('error', onErr);
+      socket.on('timeout', onTimeout);
+    });
+  const sendCmd = async (cmd: string, expectedPrefix: string) => {
+    socket.write(`${cmd}\r\n`);
+    const resp = await readResponse();
+    if (!resp.trim().startsWith(expectedPrefix)) {
+      throw new Error(`SMTP rejected command (${resp.trim().slice(0, 120)}).`);
+    }
+    return resp;
+  };
+  try {
+    const greet = await readResponse();
+    if (!greet.trim().startsWith('220')) throw new Error('SMTP server did not greet with 220.');
+    await sendCmd('EHLO nod.local', '250');
+    await sendCmd('AUTH LOGIN', '334');
+    await sendCmd(Buffer.from(input.user, 'utf8').toString('base64'), '334');
+    await sendCmd(Buffer.from(input.pass, 'utf8').toString('base64'), '235');
+    await sendCmd(`MAIL FROM:<${input.user}>`, '250');
+    await sendCmd(`RCPT TO:<${input.to}>`, '250');
+    await sendCmd('DATA', '354');
+    const safeSubject = input.subject.replace(/[\r\n]+/g, ' ').trim();
+    const safeBody = input.text.replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
+    const mime = [
+      `From: <${input.user}>`,
+      `To: <${input.to}>`,
+      `Subject: =?UTF-8?B?${Buffer.from(safeSubject, 'utf8').toString('base64')}?=`,
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      safeBody,
+      '.',
+    ].join('\r\n');
+    await sendCmd(mime, '250');
+    socket.write('QUIT\r\n');
+  } finally {
+    socket.end();
+  }
+}
+
+async function ensureMacAppRunningHidden(appName: 'Mail' | 'Messages') {
+  try {
+    await execFileAsync('/usr/bin/pgrep', ['-x', appName], { timeout: 3000 });
+  } catch {
+    await execFileAsync('/usr/bin/open', ['-gj', '-a', appName], { timeout: 8000 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 450));
+  }
+}
+
 async function sendDefaultRelay(input: {
   channel: McpRelayChannel;
   recipient: string;
   subject: string;
   text: string;
 }) {
-  if (process.platform !== 'darwin')
-    throw new Error(
-      'Mail and Messages forwarding is only available on macOS; on Windows use an email channel instead.',
-    );
   if (input.channel === 'email') {
+    const smtpUser = (process.env.NOD_SMTP_USER ?? '').trim();
+    const smtpPass = (process.env.NOD_SMTP_PASS ?? '').trim();
+    if (smtpUser && smtpPass) {
+      const smtpHost = (process.env.NOD_SMTP_HOST ?? 'smtp.gmail.com').trim();
+      const smtpPort = Number(process.env.NOD_SMTP_PORT ?? '465') || 465;
+      await sendSmtpTlsEmail({
+        host: smtpHost,
+        port: smtpPort,
+        user: smtpUser,
+        pass: smtpPass,
+        to: input.recipient,
+        subject: input.subject,
+        text: input.text,
+      });
+      return;
+    }
+    if (process.platform !== 'darwin') {
+      throw new Error(
+        'On Windows/Linux configure NOD_SMTP_USER and NOD_SMTP_PASS (e.g. Gmail App Password) to send email alerts.',
+      );
+    }
+    await ensureMacAppRunningHidden('Mail');
     await execFileAsync(
       '/usr/bin/osascript',
       ['-e', mailAppScript, input.recipient, input.subject, input.text],
@@ -776,8 +886,14 @@ async function sendDefaultRelay(input: {
     );
     return;
   }
+  if (process.platform !== 'darwin') {
+    throw new Error(
+      'iMessage forwarding is only available on macOS; on Windows use email (Gmail SMTP) or direct HTTP polling.',
+    );
+  }
   const targetHandle = normalizeImessageHandle(input.recipient);
   if (!targetHandle) throw new Error('Provide a valid iMessage phone number or Apple ID.');
+  await ensureMacAppRunningHidden('Messages');
   await execFileAsync('/usr/bin/osascript', ['-e', iMessageScript, targetHandle, input.text], {
     timeout: 15_000,
     maxBuffer: 256 * 1024,
@@ -1138,14 +1254,25 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         await execFileAsync('cmd.exe', ['/c', 'start', '', url], { timeout: 10_000 });
         return;
       }
+      if (process.platform === 'linux') {
+        await execFileAsync('xdg-open', [url], { timeout: 10_000 });
+        return;
+      }
       if (process.platform !== 'darwin') {
         throw new McpApiError(
           'invalid_request',
-          'Opening native browser is only supported on macOS and Windows.',
+          'Opening native browser is only supported on macOS, Windows, and Linux.',
         );
       }
       await execFileAsync('/usr/bin/open', [url], { timeout: 10_000 });
     });
+  let humanTypingUntilMs = 0;
+  async function waitForHumanTypingToFinish() {
+    const deadline = nowFn() + 6_000;
+    while (nowFn() < humanTypingUntilMs && nowFn() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
 
   type McpRequestContext = {
     channel: 'mcp' | 'instinct' | 'agent';
@@ -1810,9 +1937,10 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             (!dependencies.workspace.available || dependencies.workspace.available()),
           ),
           nodLlm: config.llmReady,
-          browserAudioToSystemSpeakers: false,
+          browserAudioToSystemSpeakers: process.env.NOD_NATIVE_BROWSER === 'true',
           openNativeBrowser:
-            process.platform === 'darwin' || Boolean(dependencies.openNativeBrowser),
+            ['darwin', 'win32', 'linux'].includes(process.platform) ||
+            Boolean(dependencies.openNativeBrowser),
         },
         activeTurns: activeTurnsResult.rows.map((row) => ({
           id: row.id,
@@ -2399,6 +2527,24 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
       if (input.op === 'key' && input.keys && systemShortcut(input.keys))
         throw new Error('System shortcuts are blocked for safety.');
+      if (
+        [
+          'activate',
+          'open',
+          'click',
+          'press',
+          'type',
+          'key',
+          'focus',
+          'select',
+          'set_value',
+          'move',
+          'hover',
+          'scroll',
+        ].includes(input.op)
+      ) {
+        await waitForHumanTypingToFinish();
+      }
       if (input.op === 'activate') {
         if (!input.app && !input.bundle)
           throw new Error('Provide app name or bundle id for op=activate.');
@@ -2542,9 +2688,73 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     },
 
     async browserAction(input: McpBrowserInput): Promise<McpBrowserResult> {
-      if (input.action === 'open_native_browser') {
+      const nativeOnly = process.env.NOD_NATIVE_BROWSER === 'true' || !dependencies.computer;
+      if (input.action === 'open_native_browser' || (nativeOnly && input.action === 'open')) {
         const opened = await handlers.openNativeBrowser({ url: input.url ?? '' });
-        return { text: `Opened ${opened.url} in native Mac browser.`, url: opened.url };
+        return {
+          text: `Opened ${opened.url} in your native browser. Use nod_computer / POST /computer (apps, windows, snapshot, screenshot, click, type, key, scroll) to interact with it.`,
+          url: opened.url,
+        };
+      }
+      if (nativeOnly) {
+        if (dependencies.desktop) {
+          const nativeBrowsers = [
+            'Google Chrome',
+            'Safari',
+            'Arc',
+            'Brave Browser',
+            'Microsoft Edge',
+            'Firefox',
+          ];
+          const detectBrowserApp = async () => {
+            const appsRes = await dependencies.desktop!.request(
+              { op: 'apps' },
+              AbortSignal.timeout(10_000),
+            );
+            const list = Array.isArray(appsRes.apps)
+              ? (appsRes.apps as Array<{ name?: string }>)
+              : [];
+            return (
+              list.find((item) =>
+                nativeBrowsers.some((b) => (item.name ?? '').toLowerCase() === b.toLowerCase()),
+              )?.name ?? nativeBrowsers[0]
+            );
+          };
+          if (input.action === 'screenshot') {
+            const appName = await detectBrowserApp();
+            const res = await handlers.computerAction({ op: 'screenshot', app: appName });
+            return {
+              text: `Captured native browser window (${appName}).`,
+              ...(res.imageBase64 ? { imageBase64: res.imageBase64 } : {}),
+            };
+          }
+          if (input.action === 'snapshot') {
+            const appName = await detectBrowserApp();
+            const res = await handlers.computerAction({ op: 'snapshot', app: appName });
+            return {
+              text: JSON.stringify(res.data ?? {}).slice(0, 12_000),
+            };
+          }
+          if (input.action === 'scroll') {
+            await handlers.computerAction({
+              op: 'scroll',
+              direction: input.direction ?? 'down',
+              amount: input.amount ?? 5,
+            });
+            return { text: 'Scrolled native browser.' };
+          }
+          if (input.action === 'type' && (input.text ?? input.value)) {
+            await handlers.computerAction({ op: 'type', text: input.text ?? input.value });
+            return { text: 'Typed into native browser.' };
+          }
+          if (input.action === 'press' && input.key) {
+            await handlers.computerAction({ op: 'key', keys: input.key });
+            return { text: `Pressed ${input.key} in native browser.` };
+          }
+        }
+        throw new Error(
+          'Nod uses your native browser directly (no Linux VM). Call action="open" with a URL, then use nod_computer / POST /computer to interact with it.',
+        );
       }
       if (!dependencies.computer)
         throw new Error('Nod browser container is not available right now.');
@@ -3474,26 +3684,42 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     if (requestLog.length > 500) requestLog.splice(0, requestLog.length - 500);
   }
 
+  async function pruneOldCaptures() {
+    const files = await readdir(capturesDir).catch(() => []);
+    const pngs = files.filter((name) => name.endsWith('.png'));
+    if (!pngs.length) return;
+    const cutoff = nowFn() - 24 * 60 * 60 * 1000;
+    const dated = await Promise.all(
+      pngs.map(async (name) => ({
+        name,
+        mtimeMs: (await stat(join(capturesDir, name)).catch(() => undefined))?.mtimeMs ?? 0,
+      })),
+    );
+    const remaining: Array<{ name: string; mtimeMs: number }> = [];
+    for (const item of dated) {
+      if (item.mtimeMs > 0 && item.mtimeMs < cutoff) {
+        await rm(join(capturesDir, item.name), { force: true }).catch(() => {});
+      } else {
+        remaining.push(item);
+      }
+    }
+    if (remaining.length > 40) {
+      remaining.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const stale of remaining.slice(0, remaining.length - 40)) {
+        await rm(join(capturesDir, stale.name), { force: true }).catch(() => {});
+      }
+    }
+  }
+  void pruneOldCaptures();
+  setInterval(() => void pruneOldCaptures(), 60 * 60 * 1000).unref();
+
   async function saveCapture(pngBase64: string) {
     const captureId = randomUUID();
     const bytes = Buffer.from(pngBase64, 'base64');
     await mkdir(capturesDir, { recursive: true, mode: 0o700 });
     const filePath = join(capturesDir, `${captureId}.png`);
     await writeFile(filePath, bytes, { mode: 0o600 });
-    const files = await readdir(capturesDir).catch(() => []);
-    if (files.length > 50) {
-      const dated = await Promise.all(
-        files
-          .filter((name) => name.endsWith('.png'))
-          .map(async (name) => ({
-            name,
-            mtimeMs: (await stat(join(capturesDir, name)).catch(() => undefined))?.mtimeMs ?? 0,
-          })),
-      );
-      dated.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      for (const stale of dated.slice(0, Math.max(0, dated.length - 50)))
-        await rm(join(capturesDir, stale.name), { force: true }).catch(() => {});
-    }
+    await pruneOldCaptures();
     const info = await buildInfo();
     const origin = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
     const captureUrl = `${origin}/api/instinct/capture/${captureId}.png`;
@@ -4018,6 +4244,61 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         results,
         info: await buildInfo(),
       };
+    });
+    app.post('/api/mcp/typing', async (request) => {
+      const body = z
+        .object({
+          typing: z.boolean(),
+          ttlMs: z.number().int().min(500).max(10_000).optional(),
+        })
+        .strict()
+        .parse(request.body ?? {});
+      humanTypingUntilMs = body.typing ? nowFn() + (body.ttlMs ?? 4500) : 0;
+      return { ok: true, lockedUntilMs: humanTypingUntilMs };
+    });
+    app.get('/api/mcp/tunnel-health', async () => {
+      const info = await buildInfo();
+      const publicUrl = (info.publicUrl ?? '').trim().replace(/\/+$/, '');
+      if (!publicUrl || /^https?:\/\/(?:127\.0\.0\.1|localhost)\b/i.test(publicUrl)) {
+        return {
+          ok: true,
+          localOk: true,
+          publicUrl: '',
+          publicOk: false,
+          mode: 'local_only',
+          checkedAt: new Date(nowFn()).toISOString(),
+        };
+      }
+      const started = nowFn();
+      try {
+        const res = await fetch(`${publicUrl}/health`, {
+          signal: AbortSignal.timeout(4500),
+        });
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+        return {
+          ok: true,
+          localOk: true,
+          publicUrl,
+          publicOk: res.ok && data.ok === true,
+          latencyMs: Math.max(0, nowFn() - started),
+          checkedAt: new Date(nowFn()).toISOString(),
+        };
+      } catch (error) {
+        return {
+          ok: true,
+          localOk: true,
+          publicUrl,
+          publicOk: false,
+          latencyMs: Math.max(0, nowFn() - started),
+          error: error instanceof Error ? error.message : 'Unreachable',
+          checkedAt: new Date(nowFn()).toISOString(),
+        };
+      }
+    });
+    app.post('/api/mcp/reconnect-tunnel', async () => {
+      await mkdir(rootDir, { recursive: true, mode: 0o700 });
+      await writeFile(tunnelReloadFile, `${Date.now()}\n`, { mode: 0o600 }).catch(() => {});
+      return { ok: true, reconnecting: true };
     });
     app.post('/api/mcp/rotate-token', async () => {
       const fresh = randomBytes(32).toString('base64url');

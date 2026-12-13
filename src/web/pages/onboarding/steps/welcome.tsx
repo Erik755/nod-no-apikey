@@ -1,9 +1,9 @@
 import { useEffect, type CSSProperties } from 'react';
+import { HandwrittenMcpBadge } from '../../../components/brand';
 import { DataSharing } from '../../../components/data-sharing';
 import { LockKeyhole, MousePointerClick, ShieldCheck, Sparkles } from '../../../components/icons';
 import { NodGlyph } from '../../../components/motion';
 import { Button } from '../../../components/ui';
-import { appPages } from '../../../../shared/app-links';
 import { desktopRuntimeAvailable } from '../../../lib/desktop';
 import { legalLinks } from '../../../../shared/onboarding';
 import type { StepProps } from '..';
@@ -12,23 +12,23 @@ function differentiators(local: boolean) {
   return [
     {
       icon: MousePointerClick,
-      title: 'Gets tasks done',
-      text: 'Nod uses your apps and its own browser to complete tasks.',
+      title: 'Uses your real apps & browser',
+      text: 'Controls your desktop apps and your real browser directly — no heavy virtual machine.',
     },
     {
       icon: Sparkles,
-      title: 'Works proactively',
-      text: `Turn on automatic preparation in ${appPages['/settings/notifications']} to get useful work from app changes, within a monthly allowance.`,
+      title: 'No API keys needed',
+      text: 'Connect your existing subscription agent (Muse, Instinct, Gemini, or Claude) over MCP or HTTP.',
     },
     {
       icon: LockKeyhole,
-      title: `Runs on your ${local ? 'computer' : 'server'}`,
-      text: 'Nod works in a private workspace. Sign in with your AI provider or use your own key.',
+      title: `Runs privately on your ${local ? 'computer' : 'server'}`,
+      text: 'Only one selected agent has control at a time from your floating HUD.',
     },
     {
       icon: ShieldCheck,
       title: 'Keeps you in control',
-      text: 'Nod asks you before taking potentially dangerous actions.',
+      text: 'Nod asks for your approval before deleting or overwriting files or running risky actions.',
     },
   ];
 }
@@ -56,9 +56,10 @@ export function Welcome({
   return (
     <section className="ob-step ob-welcome">
       <div className="ob-welcome-content">
-        <h1 className="ob-welcome-wordmark" aria-label="Nod">
+        <h1 className="ob-welcome-wordmark" aria-label="Nod +MCP">
           <NodGlyph size={48} mode="bounce" className="ob-welcome-mark" />
           <span aria-hidden="true">Nod</span>
+          <HandwrittenMcpBadge />
         </h1>
         <p className="ob-welcome-copy">An assistant that takes work off your plate.</p>
         <ul className="ob-welcome-points">

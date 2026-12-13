@@ -5,6 +5,7 @@ import { api, errorMessage } from '../lib/api';
 import { usePageData } from '../hooks/use-page-data';
 
 type RelayChannel = 'email' | 'imessage' | 'both';
+type AgentPreset = 'instinct' | 'muse' | 'gemini' | 'claude' | 'json';
 
 type McpInfo = {
   enabled: boolean;
@@ -36,14 +37,16 @@ type McpInfo = {
 
 const path = '/api/mcp/info';
 
-function buildMcpJson(endpoint: string, token: string) {
+function buildMcpJson(endpoint: string, token: string, agentName = 'Muse') {
   return JSON.stringify(
     {
       mcpServers: {
         nod: {
           url: endpoint,
+          httpUrl: endpoint,
           headers: {
             Authorization: `Bearer ${token || 'YOUR_NOD_MCP_TOKEN'}`,
+            'X-Agent-Name': agentName,
           },
         },
       },
@@ -53,39 +56,73 @@ function buildMcpJson(endpoint: string, token: string) {
   );
 }
 
-function buildAgentInstructions(endpoint: string, token: string, tools: string[]) {
+function buildGeminiSettingsJson(endpoint: string, token: string) {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        nod: {
+          httpUrl: endpoint,
+          headers: {
+            Authorization: `Bearer ${token || 'YOUR_NOD_MCP_TOKEN'}`,
+            'X-Agent-Name': 'Gemini',
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function buildAgentInstructions(
+  endpoint: string,
+  token: string,
+  tools: string[],
+  agentName = 'Muse',
+) {
   return [
-    'Connect to my local Nod desktop runtime using MCP (Streamable HTTP).',
-    'You are the brain/engine driving Nod directly — no separate LLM API key is required inside Nod.',
+    `Connect to my local Nod desktop app using MCP (Streamable HTTP) as "${agentName}".`,
+    'You are the AI brain driving Nod directly — no API key is needed inside Nod.',
     '',
     `- MCP URL: ${endpoint}`,
     `- Transport: Streamable HTTP`,
     `- Header: Authorization: Bearer ${token || 'YOUR_NOD_MCP_TOKEN'}`,
-    `- Optional header (to identify yourself in Nod HUD): X-Agent-Name: <YourAgentName>`,
+    `- Header: X-Agent-Name: ${agentName}`,
     '',
-    'MCP client JSON configuration:',
+    'FIRST STEP BEFORE DESKTOP WORK (IMPORTANT):',
+    '- On macOS, call `nod_get_skill(name="macos-navigation")` first and follow it.',
+    '- On Windows, call `nod_get_skill(name="windows-navigation")` first and follow it.',
+    '- Nod uses my real native browser (no Linux VM): call `nod_browser(action="open", url="...")` or `nod_open_native_browser(url="...")` and interact with `nod_computer`.',
+    '',
+    'Exclusive control & reply rules:',
+    '- Call `nod_status` first and check `activeController.connected` and `activeController.name`.',
+    '- If another agent is active or `connected === false`, stop polling Nod and keep working normally elsewhere.',
+    '- For chat sessions, loop `nod_wait_message(timeoutSec=25, afterSeq=<lastSeq>)` and ALWAYS answer with `nod_post_reply(agentId, replyToMessageId, text)` (check `deduplicated` / `published`, not only `ok`).',
+    '- Respect human typing: if I am typing in Nod, wait briefly before clicking or focusing other apps.',
+    '',
+    `Available MCP tools (${tools.length}): ${tools.join(', ')}.`,
+  ].join('\n');
+}
+
+function buildGeminiPrompt(endpoint: string, token: string, tools: string[]) {
+  return [
+    '1) Config para ~/.gemini/settings.json:',
     '```json',
-    buildMcpJson(endpoint, token),
+    buildGeminiSettingsJson(endpoint, token),
     '```',
     '',
-    'Available Nod MCP tools:',
-    ...tools.map((tool) => `- ${tool}`),
+    '2) Instrucciones para pegar en Gemini:',
+    buildAgentInstructions(endpoint, token, tools, 'Gemini'),
+  ].join('\n');
+}
+
+function buildClaudePrompt(endpoint: string, token: string, tools: string[]) {
+  return [
+    '1) Comando para registrar Nod en Claude Code:',
+    `claude mcp add --transport http nod "${endpoint}" --header "Authorization: Bearer ${token || 'YOUR_NOD_MCP_TOKEN'}" --header "X-Agent-Name: Claude"`,
     '',
-    'Exclusive control, heartbeat & standby/pause rule (important):',
-    '- Nod has a floating HUD where the owner chooses ONE active agent at a time (`activeController`).',
-    '- Call `nod_status` first and check `activeController.connected` and `activeController.name`.',
-    '- Report activity at least every 60 seconds (via `nod_heartbeat` or any active poll); after 60s of inactivity `connected` automatically becomes `false`.',
-    '- If `activeController.connected === false` or `activeController.name` is NOT you, STOP watching Nod immediately and keep working normally in your other channels until reactivated.',
-    '- For real-time Nod chat sessions, loop `nod_wait_message(timeoutSec=25, afterSeq=<lastSeq>)` (or `after=<lastMessageId>`): messages are claimed atomically and never delivered twice.',
-    '',
-    'Multi-agent conversations & direct engine workflow (works even when llmReady is false):',
-    '1. List all Nod agent conversations (`Nod` + custom bots, each with its own isolated `threadId`) with `nod_list_agents`.',
-    '2. Read messages with `nod_get_messages(agentId=...)` (each message includes `seq`, `status`, `claimedBy`, `agentId`, `agentName`) and ALWAYS reply with `nod_post_reply(agentId, replyToMessageId, text)` for idempotency.',
-    '3. Create, list, read, write, or delete Mac files safely (no shell) inside Desktop/Documents/Downloads/Pictures with `nod_local_file`. Deleting or overwriting existing files creates a pending approval in Nod.',
-    '4. Control Mac apps directly with `nod_computer`: `permissions`, `apps`, `windows`, `open` (`app` or `bundle`), `activate`, `snapshot`, `screenshot`, `click` (`ref` or `x,y`), `move`, `hover`, `type` (full UTF-8), `key`, `scroll`, `open_native_browser`.',
-    '5. Browse the web directly with `nod_browser` (`open`, `snapshot` with `offset`, `click`, `fill`, `type`, `scroll`, `wait`, `screenshot`). Nod browser audio does not play through Mac speakers (`browserAudioToSystemSpeakers: false`): use `nod_open_native_browser(url)` when audio/media should play natively.',
-    '6. Read built-in MacBook navigation & desktop skills via `nod_list_skills` and `nod_get_skill(name="macos-navigation")` before complex macOS desktop workflows.',
-    '7. Only use `nod_send_instruction` if Nod also has its own internal model configured (`llmReady: true`).',
+    '2) Instrucciones para pegar en Claude:',
+    buildAgentInstructions(endpoint, token, tools, 'Claude'),
   ].join('\n');
 }
 
@@ -94,41 +131,71 @@ function buildHttpGetInstructions(endpoint: string, token: string) {
   const t = token || 'YOUR_NOD_MCP_TOKEN';
   const base = `${origin}/api/instinct`;
   return [
-    'Connect to my local Nod desktop runtime using HTTP JSON requests (always JSON, structured errors `{ok:false, error:"<code>", message:"..."}`).',
-    `Auth ONLY via header: Authorization: Bearer ${t} (path tokens /api/instinct/{token}/* are deprecated and rejected with token_in_path_deprecated).`,
-    'Use POST with JSON body for mutations (GET works for legacy compatibility and is flagged deprecated in /log).',
+    'Connect to my local Nod desktop app using HTTP JSON requests (errors always return `{ok:false, error:"<code>", message:"..."}`).',
+    `Auth ONLY via header: Authorization: Bearer ${t} (never put the token in the URL path).`,
+    'Always send header: X-Agent-Name: Instinct',
+    'Use POST with JSON body for mutations.',
     '',
-    'Nod health, chat, multi-agent, heartbeat & diagnostics:',
-    `- Public health (no auth): GET ${origin}/health`,
-    `- Status (includes activeAgent & browserAudioToSystemSpeakers): GET ${base}/status`,
-    `- Controller status & change history: GET ${base}/controller`,
-    `- Heartbeat (required within 60s of inactivity): POST ${base}/heartbeat`,
-    `- List all Nod agents/conversations (each has isolated threadId): GET ${base}/agents`,
-    `- Read messages (isolated per agentId, includes seq & status): GET ${base}/messages?agentId=nod&limit=20`,
-    `- Long-poll with monotonic cursor & atomic claim: GET ${base}/next?agentId=nod&afterSeq=0&timeout=20`,
-    `- Idempotent reply (deduplicated by replyToMessageId + agentId): POST ${base}/reply {"agentId":"nod","replyToMessageId":"<UUID>","text":"Hola"}`,
-    `- Delete a single message: POST ${base}/delete-message {"id":"<UUID>"}`,
-    `- Clear/reset conversation: POST ${base}/clear`,
-    `- Audit log (export JSON with &download=true, zero tokens): GET ${base}/log?limit=100`,
-    `- Poll async job: GET ${base}/job/{jobId}`,
-    `- Pending approvals: GET ${base}/approvals`,
-    `- Approve/deny: POST ${base}/approve {"id":"<UUID>","decision":"allow"}`,
-    `- Stop active turn: POST ${base}/stop {"all":true}`,
+    'FIRST STEP BEFORE DESKTOP WORK (IMPORTANT):',
+    `- On macOS, read GET ${base}/skill?name=macos-navigation before clicking or typing.`,
+    `- On Windows, read GET ${base}/skill?name=windows-navigation before clicking or typing.`,
+    '- Nod uses my real native browser (no Linux VM): call POST /browser {"action":"open","url":"..."} or POST /open-native-browser {"url":"..."}, then interact with POST /computer.',
     '',
-    'Safe Mac files, chunked uploads (>1 MB chunks) & approvals:',
-    `- File operations (delete/overwrite require approval): POST ${base}/file {"op":"list","path":"Desktop"}`,
-    `- Chunked upload start: POST ${base}/upload/start {"path":"Desktop/file.bin","totalSize":5242880}`,
-    `- Chunked upload chunk (up to 2 MB per chunk): POST ${base}/upload/chunk {"sessionId":"<UUID>","index":0,"b64":"<BASE64>"}`,
-    `- Chunked upload finish: POST ${base}/upload/finish {"sessionId":"<UUID>"}`,
-    `- Restricted /exec (mkdir, mv, cp, rm, ls inside Desktop/Documents/Downloads/Pictures): POST ${base}/exec {"cmd":"ls Desktop"}`,
+    'Chat, status & control:',
+    `- Public health: GET ${origin}/health`,
+    `- Status & active controller: GET ${base}/status`,
+    `- Controller history: GET ${base}/controller`,
+    `- Heartbeat: POST ${base}/heartbeat`,
+    `- Agents/threads: GET ${base}/agents`,
+    `- Read messages: GET ${base}/messages?agentId=nod&limit=20`,
+    `- Long-poll next message: GET ${base}/next?agentId=nod&afterSeq=0&timeout=20`,
+    `- Reply (idempotent — check published / deduplicated): POST ${base}/reply {"agentId":"nod","replyToMessageId":"<UUID>","text":"Hola"}`,
+    `- Approvals: GET ${base}/approvals | POST ${base}/approve {"id":"<UUID>","decision":"allow"}`,
     '',
-    'Direct Mac apps, browser, skills & native audio playback:',
-    `- List Nod skills (includes macos-navigation): GET ${base}/skills`,
-    `- Read MacBook navigation skill: GET ${base}/skill?name=macos-navigation`,
-    `- Computer control: POST ${base}/computer {"op":"apps"}`,
-    `- Nod Chromium browser: POST ${base}/browser {"action":"open","url":"https://example.com"}`,
-    `- Open URL in Mac native browser (system speakers audio): POST ${base}/open-native-browser {"url":"https://example.com"}`,
+    'Files, apps, browser & skills:',
+    `- Skills: GET ${base}/skills | GET ${base}/skill?name=macos-navigation | GET ${base}/skill?name=windows-navigation`,
+    `- Safe files (Desktop/Documents/Downloads/Pictures): POST ${base}/file {"op":"list","path":"Desktop"}`,
+    `- Large files (>1 MB): POST ${base}/upload/start -> /upload/chunk -> /upload/finish`,
+    `- Apps & windows (no pid needed): POST ${base}/computer {"op":"apps"} | POST ${base}/computer {"op":"windows"}`,
+    `- Desktop actions: POST ${base}/computer {"op":"snapshot"|"screenshot"|"click"|"type"|"key"|"scroll",...}`,
+    `- Real native browser: POST ${base}/browser {"action":"open","url":"https://example.com"}`,
   ].join('\n');
+}
+
+function userStepsForPreset(preset: AgentPreset): string[] {
+  if (preset === 'instinct') {
+    return [
+      'En Mac, Nod avisa a Instinct por iMessage (recomendado para no llenar tu bandeja de Enviados) y/o Correo. Abajo debes guardar tu número de iMessage y/o tu correo de Instinct y pulsar «Send test»; si no los colocas, Instinct no recibe avisos.',
+      'En Windows no existe iMessage ni Mail de Apple: configura un correo Gmail aparte (SMTP en .env con NOD_SMTP_USER y NOD_SMTP_PASS) o deja que Instinct lea directo por HTTP.',
+      'Enciende los permisos del sistema (en Mac: Accesibilidad y Grabación de pantalla) y activa Computer use dentro de Nod.',
+      'Copia el «Prompt para el agente» de abajo, pégalo en tu chat con Instinct y selecciona Instinct en la ventanita flotante.',
+    ];
+  }
+  if (preset === 'muse') {
+    return [
+      'En Muse, agrega un conector MCP (Streamable HTTP) usando la URL y el token que aparecen en el prompt de abajo. No necesitas correo ni iMessage.',
+      'Activa los permisos del sistema (Accesibilidad y Grabación de pantalla en Mac) y enciende Computer use en Nod.',
+      'Copia el «Prompt para el agente», pégalo en Muse y elige Muse en la ventanita flotante.',
+    ];
+  }
+  if (preset === 'gemini') {
+    return [
+      'Abre ~/.gemini/settings.json en tu computadora y pega el bloque JSON del paso 1 de abajo (no necesitas API key dentro de Nod).',
+      'Reinicia Gemini CLI en tu terminal y activa los permisos del sistema + Computer use en Nod.',
+      'Copia el «Prompt para el agente», pégalo en Gemini y selecciona Gemini en la ventanita flotante.',
+    ];
+  }
+  if (preset === 'claude') {
+    return [
+      'Ejecuta en tu terminal el comando del paso 1 de abajo para registrar Nod como servidor MCP en Claude Code.',
+      'Activa los permisos del sistema y Computer use en Nod.',
+      'Pega las instrucciones del paso 2 en Claude y elige Claude en la ventanita flotante.',
+    ];
+  }
+  return [
+    'Usa este JSON en cualquier cliente compatible con MCP (Cursor, Windsurf, Antigravity, Codex, etc.).',
+    'Recuerda nunca poner tu token en la URL: siempre va en el header Authorization: Bearer.',
+  ];
 }
 
 export function McpAgentSettings() {
@@ -151,8 +218,8 @@ export function McpAgentSettings() {
   const [rotating, setRotating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [copied, setCopied] = useState<'' | 'json' | 'prompt' | 'get' | 'token' | 'url'>('');
-  const [previewTab, setPreviewTab] = useState<'get' | 'prompt' | 'json'>('get');
+  const [copied, setCopied] = useState<'' | AgentPreset | 'token' | 'url'>('');
+  const [previewTab, setPreviewTab] = useState<AgentPreset>('instinct');
   const [revealToken, setRevealToken] = useState(false);
 
   useEffect(() => {
@@ -190,18 +257,16 @@ export function McpAgentSettings() {
     data.activeEndpoint || data.publicUrl || data.tunnelUrl || data.localEndpoint;
   const activeToken = data.token ?? '';
   const previewToken = revealToken ? activeToken : '<YOUR_NOD_MCP_TOKEN>';
-  const previewText =
-    previewTab === 'get'
-      ? buildHttpGetInstructions(activeEndpoint, previewToken)
-      : previewTab === 'prompt'
-        ? buildAgentInstructions(activeEndpoint, previewToken, data.tools)
-        : buildMcpJson(activeEndpoint, previewToken);
-  const copyValueForTab =
-    previewTab === 'get'
-      ? buildHttpGetInstructions(activeEndpoint, activeToken)
-      : previewTab === 'prompt'
-        ? buildAgentInstructions(activeEndpoint, activeToken, data.tools)
-        : buildMcpJson(activeEndpoint, activeToken);
+  const buildForPreset = (preset: AgentPreset, tok: string) => {
+    if (preset === 'instinct') return buildHttpGetInstructions(activeEndpoint, tok);
+    if (preset === 'muse') return buildAgentInstructions(activeEndpoint, tok, data.tools, 'Muse');
+    if (preset === 'gemini') return buildGeminiPrompt(activeEndpoint, tok, data.tools);
+    if (preset === 'claude') return buildClaudePrompt(activeEndpoint, tok, data.tools);
+    return buildMcpJson(activeEndpoint, tok);
+  };
+  const previewText = buildForPreset(previewTab, previewToken);
+  const copyValueForTab = buildForPreset(previewTab, activeToken);
+  const userSteps = userStepsForPreset(previewTab);
 
   async function saveTunnelSettings() {
     setBusy(true);
@@ -321,7 +386,7 @@ export function McpAgentSettings() {
     }
   }
 
-  async function copyText(kind: 'json' | 'prompt' | 'get' | 'token' | 'url', value: string) {
+  async function copyText(kind: AgentPreset | 'token' | 'url', value: string) {
     setError('');
     try {
       await navigator.clipboard.writeText(value);
@@ -460,34 +525,29 @@ export function McpAgentSettings() {
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: '8px',
-            marginBottom: '8px',
+            marginBottom: '12px',
           }}
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-            <Button
-              type="button"
-              variant={previewTab === 'get' ? 'default' : 'secondary'}
-              size="sm"
-              onClick={() => setPreviewTab('get')}
-            >
-              HTTP GET
-            </Button>
-            <Button
-              type="button"
-              variant={previewTab === 'prompt' ? 'default' : 'secondary'}
-              size="sm"
-              onClick={() => setPreviewTab('prompt')}
-            >
-              MCP Streamable HTTP
-            </Button>
-            <Button
-              type="button"
-              variant={previewTab === 'json' ? 'default' : 'secondary'}
-              size="sm"
-              onClick={() => setPreviewTab('json')}
-            >
-              MCP JSON
-            </Button>
+            {(
+              [
+                ['instinct', 'Instinct'],
+                ['muse', 'Muse'],
+                ['gemini', 'Gemini CLI'],
+                ['claude', 'Claude Code'],
+                ['json', 'MCP JSON'],
+              ] as const
+            ).map(([id, label]) => (
+              <Button
+                key={id}
+                type="button"
+                variant={previewTab === id ? 'default' : 'secondary'}
+                size="sm"
+                onClick={() => setPreviewTab(id)}
+              >
+                {label}
+              </Button>
+            ))}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Button
@@ -511,7 +571,7 @@ export function McpAgentSettings() {
               ) : (
                 <Copy size={14} aria-hidden="true" />
               )}
-              {copied === previewTab ? 'Copied' : 'Copy instructions'}
+              {copied === previewTab ? 'Copiado' : 'Copiar prompt para el agente'}
             </Button>
             <Button
               type="button"
@@ -524,10 +584,32 @@ export function McpAgentSettings() {
               ) : (
                 <Copy size={14} aria-hidden="true" />
               )}
-              {copied === 'url' ? 'URL copied' : 'Copy URL'}
+              {copied === 'url' ? 'URL copiada' : 'Copiar URL'}
             </Button>
           </div>
         </div>
+        <div style={{ marginBottom: '12px' }}>
+          <strong style={{ display: 'block', fontSize: '0.84rem', marginBottom: '6px' }}>
+            Instrucciones para el usuario:
+          </strong>
+          <ol
+            className="field-hint"
+            style={{
+              margin: 0,
+              paddingLeft: '20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '5px',
+            }}
+          >
+            {userSteps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ol>
+        </div>
+        <strong style={{ display: 'block', fontSize: '0.84rem', marginBottom: '6px' }}>
+          Prompt para el agente (solo copiar y pegar):
+        </strong>
         <pre
           style={{
             margin: 0,
@@ -547,7 +629,9 @@ export function McpAgentSettings() {
           {previewText}
         </pre>
         <p className="field-hint" style={{ marginTop: '8px' }}>
-          Exposed MCP tools: {data.tools.join(', ')}.
+          Skills incluidas para agentes: <code>macos-navigation</code> y{' '}
+          <code>windows-navigation</code>. Herramientas MCP ({data.tools.length}):{' '}
+          {data.tools.join(', ')}.
         </p>
         {error && <Notice>{error}</Notice>}
       </section>

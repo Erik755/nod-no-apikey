@@ -58,10 +58,13 @@ Use this playbook whenever you need to navigate a MacBook, operate native macOS 
 - Only open Finder (`com.apple.finder`) when the user specifically asks to visually show a folder/file on screen, drag-and-drop into another app, or inspect a file with Quick Look.
 - For large files (>1 MB), use chunked uploads (`/upload/start`, `/upload/chunk`, `/upload/finish`) instead of single query strings.
 
-## 4. Web Tasks & MacBook Speaker Audio
+## 4. Web Tasks & Native Mac Browser
 
-- Use `nod_browser` (embedded Chromium) for fast automated web browsing, form filling, reading pages, and scraping.
-- Remember that `nod_browser` does **not** route audio to MacBook speakers (`browserAudioToSystemSpeakers: false`). Whenever the owner asks to play music, YouTube, podcasts, videos with sound, or open a site in their logged-in browser, use `nod_open_native_browser(url)` (or `POST /api/instinct/open-native-browser`).
+- Nod uses the owner's **real native Mac browser** (Chrome, Safari, Arc, Brave, etc.) — there is no heavy Linux VM or isolated Chromium container.
+- To open any website (including logged-in apps, YouTube, music, podcasts, or sites needing speaker audio), call `nod_browser(action="open", url="...")` or `nod_open_native_browser(url="...")` (HTTP: `POST /browser` or `POST /open-native-browser`).
+- After opening a URL, interact with the browser window using `nod_computer` (`op="snapshot"`, `op="screenshot"`, `op="click"`, `op="type"`, `op="key"` such as `cmd+l`, `cmd+t`, `cmd+f`, and `op="scroll"`).
+- `op="windows"` works with just `app="Google Chrome"` (no `pid` required) or with no arguments at all to list every visible window on the Mac.
+- Keyboard shortcuts (`op="key"`) run directly via CoreGraphics `CGEvent` (no `System Events` hangs).
 
 ## 5. Multi-Window, Spaces & Full-Screen Tips
 

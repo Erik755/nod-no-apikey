@@ -59,6 +59,15 @@ const { app } = await createApplication(createDefaultAdapters(process.env, compu
   starting,
 });
 closeApplication = () => app.close();
+if (parent) {
+  parent.on('message', (event) => {
+    const message = event.data as { type?: string } | null;
+    if (message?.type !== 'nod-power-resume') return;
+    try {
+      app.server.closeIdleConnections?.();
+    } catch {}
+  });
+}
 if (!desktopMode && process.env.NODE_ENV !== 'production') {
   const { createServer } = await import('vite');
   const vite = await createServer({

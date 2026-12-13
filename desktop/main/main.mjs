@@ -178,6 +178,7 @@ const computerOverlay = createComputerOverlay({
 const agentHud = createAgentHud({
   desktopRoot,
   profileRoot,
+  engineRequest,
   getPublicEndpoint: async () => {
     try {
       const saved = JSON.parse(await readFile(join(profileRoot, 'mcp-public-url.json'), 'utf8'));
@@ -436,6 +437,14 @@ const lifecycle = createDesktopLifecycle({
   },
   prepareRuntime: async ({ signal, onStatus, database, onMoved }) => {
     await mkdir(profileRoot, { recursive: true, mode: 0o700 });
+    if (process.env.NOD_ENABLE_LINUX_VM !== 'true') {
+      onStatus?.({ stage: 'ready', message: 'Using native browser & desktop mode.' });
+      await writeDiagnostic('Native desktop mode ready (Linux VM disabled).', {
+        event: 'runtime_ready',
+        durationMs: 0,
+      }).catch(() => {});
+      return { environment: {} };
+    }
     await writeDiagnostic('Preparing local runtime.', { event: 'runtime_prepare' }).catch(() => {});
     const started = Date.now();
     let phase = 'runtime';
@@ -484,6 +493,7 @@ const lifecycle = createDesktopLifecycle({
   startEngine,
   stopEngine,
   stopRuntime: async () => {
+    if (process.env.NOD_ENABLE_LINUX_VM !== 'true') return;
     const { stopRuntime } = await import(
       pathToFileURL(join(engineRoot, 'desktop', 'runtime', 'index.mjs')).href
     );
@@ -1972,6 +1982,15 @@ async function notifyStartupRelay(publicEndpoint) {
   await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
   if (quitting) return;
   for (const target of targets) {
+    const appName = target.channel === 'email' ? 'Mail' : 'Messages';
+    await new Promise((resolveRun) => {
+      execFile('/usr/bin/pgrep', ['-x', appName], { timeout: 3000 }, (pgrepErr) => {
+        if (!pgrepErr) return resolveRun();
+        execFile('/usr/bin/open', ['-gj', '-a', appName], { timeout: 8000 }, () => {
+          setTimeout(resolveRun, 450);
+        });
+      });
+    });
     const args =
       target.channel === 'email'
         ? ['-e', startupMailScript, target.recipient, '[Nod] Nod iniciado', body]
@@ -2066,6 +2085,61 @@ function stopMcpTunnel() {
   void writeMcpTunnelState({ managed: true, mode: 'quick', status: 'stopped', publicUrl: '' });
 }
 
+async function findTailscaleBinary() {
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\Tailscale\\tailscale.exe',
+          'C:\\Program Files (x86)\\Tailscale\\tailscale.exe',
+        ]
+      : [
+          '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+          '/opt/homebrew/bin/tailscale',
+          '/usr/local/bin/tailscale',
+          '/usr/bin/tailscale',
+        ];
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {}
+  }
+  return undefined;
+}
+
+let wakeRefreshInFlight = false;
+async function refreshIngressAfterWake(reason = 'resume') {
+  if (quitting || wakeRefreshInFlight) return;
+  wakeRefreshInFlight = true;
+  try {
+    try {
+      engine?.postMessage?.({ type: 'nod-power-resume' });
+    } catch {}
+    const named = await readNamedTunnelConfig();
+    const port = mcpTunnelPort || engineBound?.port || 4310;
+    if (named.publicUrl && /\.ts\.net\b/i.test(named.publicUrl)) {
+      const tsBin = await findTailscaleBinary();
+      if (tsBin) {
+        await new Promise((resolveDone) => {
+          execFile(
+            tsBin,
+            ['funnel', '--bg', String(port)],
+            { timeout: 12_000, windowsHide: true },
+            () => resolveDone(),
+          );
+        });
+      }
+    } else if (mcpTunnelPort && !named.publicUrl) {
+      await startMcpTunnel(port);
+    }
+    void writeDiagnostic(`Refreshed HTTP connections and ingress tunnel (${reason}).`, {
+      event: 'wake_tunnel_refresh',
+    }).catch(() => {});
+  } finally {
+    wakeRefreshInFlight = false;
+  }
+}
+
 function watchMcpTunnelReload(port) {
   if (mcpTunnelWatcher) {
     try {
@@ -2080,7 +2154,10 @@ function watchMcpTunnelReload(port) {
       if (debounce) clearTimeout(debounce);
       debounce = setTimeout(() => {
         debounce = undefined;
-        if (!quitting && engineBound && mcpTunnelPort === port) void startMcpTunnel(port);
+        if (!quitting && engineBound && mcpTunnelPort === port) {
+          void startMcpTunnel(port);
+          void refreshIngressAfterWake('manual_reload');
+        }
       }, 400);
     });
   } catch {}
@@ -3969,6 +4046,7 @@ async function startEngine({ database, signal }) {
     NODE_ENV: 'production',
     PORT: String(port),
     NOD_DESKTOP: 'true',
+    NOD_NATIVE_BROWSER: process.env.NOD_ENABLE_LINUX_VM === 'true' ? 'false' : 'true',
     NOD_HOST: '127.0.0.1',
     NOD_APP_VERSION: app.getVersion(),
     ...(build.appRelease ? { NOD_APP_RELEASE: build.appRelease } : {}),
@@ -4571,7 +4649,13 @@ else {
       }
       nativeTheme.on('updated', publishPreferences);
       for (const name of ['on-ac', 'on-battery']) powerMonitor.on(name, holdAwake);
-      powerMonitor.on('resume', () => void checkWaiting());
+      powerMonitor.on('resume', () => {
+        void checkWaiting();
+        void refreshIngressAfterWake('power_resume');
+      });
+      powerMonitor.on('unlock-screen', () => {
+        void refreshIngressAfterWake('unlock_screen');
+      });
       watchWaiting();
       try {
         refreshLoginItem();

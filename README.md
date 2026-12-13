@@ -27,21 +27,23 @@ Running an autonomous computer-use agent with screenshots, UI snapshots, and mul
 
 ---
 
-## One-Command Install (macOS & Linux)
+## One-Command Install (macOS, Linux & Windows)
 
-Everything in **one command** — automatically ensures Node.js 24+ and pnpm 10+, clones/updates the repo, installs workspace + Electron desktop dependencies, creates `.env` with a fresh 256-bit `NOD_MCP_TOKEN`, downloads PostgreSQL binaries, builds the web & desktop UI, and launches Nod Desktop (with the Floating HUD, Computer Use, Skills, and Mail/iMessage relay):
+Everything in **one command** — ensures Node.js 24+ and pnpm 10+, clones/updates the repo, installs dependencies, creates `.env` with a fresh 256-bit `NOD_MCP_TOKEN`, builds the UI, prepares PostgreSQL, and launches **Nod +MCP** directly in **native browser mode** (no 1.7 GB Linux VM!):
+
+**macOS & Linux:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Erik755/nod-no-apikey/main/scripts/install.sh | bash
 ```
 
-If you already cloned the repo locally, run the same full setup in one line from inside it:
+**Windows (PowerShell):**
 
-```bash
-chmod +x scripts/install.sh && ./scripts/install.sh
+```powershell
+irm https://raw.githubusercontent.com/Erik755/nod-no-apikey/main/scripts/install.ps1 | iex
 ```
 
-To build a reproducible `Nod.app` + `nod-arm64.dmg` without overwriting `/Applications/Nod.app`, run `NOD_BUILD_ONLY=1 ./scripts/install.sh` (the same reproducible build also runs on GitHub Actions in [`.github/workflows/package-macos.yml`](./.github/workflows/package-macos.yml)).
+If you already cloned the repo locally, run `./scripts/install.sh` (macOS/Linux) or `.\scripts\install.ps1` (Windows). To build a standalone `Nod.app` + `nod-arm64.dmg` without overwriting `/Applications/Nod.app`, run `NOD_BUILD_ONLY=1 ./scripts/install.sh` (also built & verified on macOS + Windows in [`.github/workflows/package-macos.yml`](./.github/workflows/package-macos.yml)).
 
 ### First-Time Setup on macOS (Unsigned App & Permissions Order)
 
@@ -58,20 +60,24 @@ Because community builds are ad-hoc signed (not notarized with a paid Apple Deve
    2. **Accessibility:** Open **System Settings → Privacy & Security → Accessibility** and turn **Nod** ON (needed for clicks, keyboard shortcuts, and UI snapshots).
    3. **Screen & System Audio Recording:** Open **System Settings → Privacy & Security → Screen & System Audio Recording** and turn **Nod** ON (needed for window screenshots). macOS may ask to restart Nod — allow it.
    4. **Enable Computer Use inside Nod:** Open **Settings → Computer use** in Nod and turn ON **"Let Nod use apps on this Mac"**.
-   5. **Automation (optional notifications):** If you configure Email or iMessage alerts in **Settings → MCP Agent**, click **Send test** once and click **Allow** when macOS asks permission to control Mail / Messages.
-   6. **Preserve permissions across future rebuilds (optional, one-time):** Create a self-signed Code Signing certificate named `Nod Local Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…** (Certificate Type: **Code Signing**), or pass `NOD_LOCAL_SIGN_IDENTITY="Your Cert"`. `build-app.mjs` detects it automatically so future rebuilds keep Keychain, Accessibility, and Screen Recording intact.
+   5. **Automation (optional Instinct alerts):** If you use Instinct with Mac notifications, click **Send test** once in **Settings → MCP Agent** and click **Allow** for Messages / Mail.
+   6. **Preserve permissions across future rebuilds (optional, one-time):** Create a self-signed Code Signing certificate named `Nod Local Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…** (Certificate Type: **Code Signing**). `build-app.mjs` detects it automatically so future rebuilds keep Keychain, Accessibility, and Screen Recording intact. (Without a stable certificate, `install.sh` cleanly resets stale ad-hoc TCC entries on update so you can simply toggle Nod back ON without manually deleting/re-adding it.)
 
-### Connect your cloud agent (Muse, Instinct, Claude, etc.)
+### Connect your agent (Muse, Instinct, Gemini CLI, or Claude Code)
+
+Inside Nod (**Settings → MCP Agent**), pick your agent tab — everything is split into **User Instructions** and a one-click **Copy-paste Agent Prompt** (which also tells your agent to read `macos-navigation` on Mac or `windows-navigation` on Windows before acting):
 
 1. Expose port `4310` over a **private fixed HTTPS URL** with Tailscale (one command):
    ```bash
    tailscale funnel --bg 4310
    ```
-2. Open **Settings → MCP Agent** inside Nod to copy your ready-to-paste config and Bearer token:
-   - **MCP clients (Muse, Claude, Codex, Cursor, etc.):** `https://your-tailscale-host/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, optional `X-Agent-Name: Muse`).
-   - **HTTP JSON clients (Instinct, custom scripts):** `https://your-tailscale-host/api/instinct` (`Authorization: Bearer <token>`; minimal public health check at `GET /health`).
+2. **Muse / Gemini CLI / Claude Code (direct MCP — no email or iMessage needed):**
+   - Connect directly to `https://your-tailscale-host/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, `X-Agent-Name: Muse|Gemini|Claude`).
    - **Never put tokens in URL paths** (`/api/instinct/{token}/*` is rejected with `token_in_path_deprecated`).
-3. Configure optional **Email (Mail.app)**, **iMessage**, or **Both** notifications independently in **Settings → MCP Agent** (with a one-click **Send test** button; iMessage sends immediately, while Email groups notices on a 5-minute window).
+3. **Instinct (HTTP + wake alerts):**
+   - **On macOS:** Nod wakes Instinct via **iMessage** (recommended so your Mail Sent folder stays clean) and/or **Mail**. You **must** enter your iMessage phone/handle and/or email in **Settings → MCP Agent** and click **Send test** — otherwise Instinct won't receive wake alerts.
+   - **On Windows:** Apple iMessage and Mail do not exist on Windows. Set optional background Gmail SMTP in `.env` (`NOD_SMTP_USER`, `NOD_SMTP_PASS`, `NOD_SMTP_HOST=smtp.gmail.com`, `NOD_SMTP_PORT=465`) using a dedicated Gmail App Password, or let Instinct poll HTTP `/next` directly.
+4. **Floating HUD & Mini-Chat:** Click the **💬** button on the always-on-top HUD (visible even over full-screen apps) to read agent questions and reply without switching windows. While you are typing, Nod automatically holds focus-stealing desktop actions so the agent never interrupts you.
 
 ---
 

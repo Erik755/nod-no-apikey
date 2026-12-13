@@ -1,4 +1,4 @@
-name: Package macOS App
+name: Package macOS & Verify Windows
 
 on:
   push:
@@ -41,17 +41,7 @@ jobs:
           node desktop/scripts/build-ui.mjs
           node desktop/scripts/postgres-binaries.mjs
 
-      - name: Download and verify upstream macOS arm64 runtime descriptor
-        run: |
-          mkdir -p .local/desktop-runtime-release
-          curl -fsSL \
-            "https://github.com/n8n-io/nod/releases/download/nod-v0.10.12/runtime-release.json" \
-            -o .local/desktop-runtime-release/runtime-release.json
-          ACTUAL_SHA="$(shasum -a 256 .local/desktop-runtime-release/runtime-release.json | awk '{print $1}')"
-          EXPECTED_SHA="f27eeb6f6c5ecf479aa8a8b0c2afc19524b68169522db3141b22c40d55d98eaa"
-          test "$ACTUAL_SHA" = "$EXPECTED_SHA"
-
-      - name: Package Nod.app and DMG
+      - name: Package standalone Nod.app and DMG (no Linux VM)
         run: node desktop/scripts/build-app.mjs --no-runtime-archive
 
       - name: Verify packaged app signature and bundled skills
@@ -59,7 +49,7 @@ jobs:
           APP="dist/desktop/Nod-darwin-arm64/Nod.app"
           codesign --verify --deep --strict "$APP"
           test -f "$APP/Contents/Resources/engine/src/runtime/skills/macos-navigation/SKILL.md"
-          test -f "$APP/Contents/Resources/engine/runtime-release.json"
+          test -f "$APP/Contents/Resources/engine/src/runtime/skills/windows-navigation/SKILL.md"
           (cd dist/desktop && shasum -a 256 nod-arm64.dmg nod-arm64.zip > SHA256SUMS.txt)
           cat dist/desktop/SHA256SUMS.txt
 
@@ -72,3 +62,32 @@ jobs:
             dist/desktop/nod-arm64.zip
             dist/desktop/SHA256SUMS.txt
           retention-days: 30
+
+  verify-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24.24.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install workspace and desktop dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir desktop install --frozen-lockfile
+
+      - name: Run MCP and HTTP contract tests on Windows
+        run: pnpm exec tsx --test tests/mcp-server.test.ts
+
+      - name: Build web UI, desktop UI, and PostgreSQL binaries on Windows
+        run: |
+          pnpm exec vite build
+          node desktop/scripts/build-ui.mjs
+          node desktop/scripts/postgres-binaries.mjs

@@ -1234,6 +1234,91 @@ select.input {
   width: 48px;
   height: 48px;
 }
+.welcome-brand-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 10px;
+  margin-bottom: 4px;
+}
+.welcome-nod-word {
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  color: var(--ink);
+}
+.handwritten-mcp {
+  display: inline-flex;
+  align-items: center;
+  color: var(--brand-pink, #ea4b71);
+  transform: rotate(-7deg) translateY(-5px);
+  margin-left: 2px;
+  user-select: none;
+}
+.handwritten-mcp svg {
+  width: 82px;
+  height: 32px;
+  overflow: visible;
+}
+.handwritten-mcp-compact {
+  transform: rotate(-6deg) translateY(-2px);
+}
+.handwritten-mcp-compact svg {
+  width: 58px;
+  height: 22px;
+}
+.welcome-setup-card {
+  margin-top: 18px;
+  width: min(100%, 460px);
+  background: var(--surface, var(--canvas));
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+}
+.welcome-setup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.welcome-setup-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ink-muted, var(--muted));
+}
+.welcome-setup-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.setup-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #f59e0b;
+}
+.setup-dot.ok {
+  background: #22c55e;
+}
+.welcome-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
 .welcome h2 {
   background: var(--canvas);
   padding: 8px 16px;
