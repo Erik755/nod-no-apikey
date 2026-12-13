@@ -400,9 +400,18 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
       'nod_send_instruction',
       'nod_status',
       'nod_stop',
+      'nod_user_state',
       'nod_wait_message',
       'nod_workspace_exec',
     ]);
+
+    const userStateToolCall = await client.callTool({ name: 'nod_user_state', arguments: {} });
+    const userStateToolPayload = JSON.parse(
+      (userStateToolCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    ) as { status: string; busy: boolean; avoidFocusSteal: boolean };
+    assert.equal(userStateToolPayload.status, 'idle');
+    assert.equal(userStateToolPayload.busy, false);
+    assert.equal(userStateToolPayload.avoidFocusSteal, false);
 
     const skillsToolCall = await client.callTool({ name: 'nod_list_skills', arguments: {} });
     const skillsToolPayload = JSON.parse(
@@ -2108,6 +2117,101 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     assert.equal(macSkillJson.ok, true);
     assert.equal(macSkillJson.name, 'macos-navigation');
     assert.ok(macSkillJson.content.includes('MacBook'));
+
+    const hudMsgId = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+    const mainMsgId = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2';
+    fakePool.addUserMessage(hudMsgId, 'Mensaje desde la ventana flotante', null);
+    fakePool.addUserMessage(mainMsgId, 'Mensaje desde la ventana principal', null);
+    mcp.recordMessageOrigin(hudMsgId, 'floating_hud');
+    mcp.recordMessageOrigin(mainMsgId, 'nod_window');
+
+    const taggedMsgsRes = await fetch(`${instinctBase}/messages?agentId=nod&limit=10`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const taggedMsgsJson = (await taggedMsgsRes.json()) as {
+      ok: boolean;
+      messages: Array<{ id: string; origin?: string; fromFloatingHud?: boolean }>;
+    };
+    assert.equal(taggedMsgsJson.ok, true);
+    const foundHudMsg = taggedMsgsJson.messages.find((item) => item.id === hudMsgId);
+    const foundMainMsg = taggedMsgsJson.messages.find((item) => item.id === mainMsgId);
+    assert.equal(foundHudMsg?.origin, 'floating_hud');
+    assert.equal(foundHudMsg?.fromFloatingHud, true);
+    assert.equal(foundMainMsg?.origin, 'nod_window');
+    assert.equal(foundMainMsg?.fromFloatingHud, false);
+
+    const setHudBusyRes = await fetch(`http://127.0.0.1:${port}/api/mcp/typing`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ hudOpen: true, hudFocused: true, hudMode: 'chat', typing: false }),
+    });
+    assert.equal(setHudBusyRes.status, 200);
+
+    const userStateRes = await fetch(`${instinctBase}/user-state`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const userStateJson = (await userStateRes.json()) as {
+      ok: boolean;
+      status: string;
+      busy: boolean;
+      avoidFocusSteal: boolean;
+      hudOpen: boolean;
+      hudFocused: boolean;
+      hudMode: string;
+    };
+    assert.equal(userStateJson.ok, true);
+    assert.equal(userStateJson.status, 'hud_focused');
+    assert.equal(userStateJson.busy, true);
+    assert.equal(userStateJson.avoidFocusSteal, true);
+    assert.equal(userStateJson.hudOpen, true);
+    assert.equal(userStateJson.hudFocused, true);
+    assert.equal(userStateJson.hudMode, 'chat');
+
+    const statusWithAttentionRes = await fetch(`${instinctBase}/status`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const statusWithAttentionJson = (await statusWithAttentionRes.json()) as {
+      ok: boolean;
+      userAttention?: { status: string; busy: boolean };
+    };
+    assert.equal(statusWithAttentionJson.ok, true);
+    assert.equal(statusWithAttentionJson.userAttention?.status, 'hud_focused');
+    assert.equal(statusWithAttentionJson.userAttention?.busy, true);
+
+    const blockedWhileHudOpenRes = await fetch(`${instinctBase}/computer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${instinctTok2}` },
+      body: JSON.stringify({ op: 'click', ref: '@e1' }),
+    });
+    const blockedWhileHudOpenJson = (await blockedWhileHudOpenRes.json()) as {
+      ok: boolean;
+      error?: string;
+    };
+    assert.equal(blockedWhileHudOpenJson.ok, false);
+    assert.equal(blockedWhileHudOpenJson.error, 'user_busy');
+
+    await fetch(`http://127.0.0.1:${port}/api/mcp/typing`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        hudOpen: false,
+        hudFocused: false,
+        hudMode: 'collapsed',
+        typing: false,
+      }),
+    });
+
+    const userStateIdleRes = await fetch(`${instinctBase}/user-state`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const userStateIdleJson = (await userStateIdleRes.json()) as {
+      ok: boolean;
+      status: string;
+      busy: boolean;
+    };
+    assert.equal(userStateIdleJson.ok, true);
+    assert.equal(userStateIdleJson.status, 'idle');
+    assert.equal(userStateIdleJson.busy, false);
   } finally {
     await mcp.close();
     await serverApp.close();

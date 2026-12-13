@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { BrowserWindow, ipcMain, screen, systemPreferences } from 'electron';
 
 const collapsedSize = { width: 278, height: 44 };
+const previewSize = { width: 328, height: 172 };
 const expandedSize = { width: 312, height: 410 };
 const chatSize = { width: 344, height: 452 };
 
@@ -112,6 +113,7 @@ export function createAgentHud({
   getPublicEndpoint,
   engineRequest,
   onVisibilityChange,
+  isMainWindowFocused,
 }) {
   const controllerPath = join(profileRoot, 'mcp-controller.json');
   const relayPath = join(profileRoot, 'mcp-relay.json');
@@ -121,6 +123,7 @@ export function createAgentHud({
   let win;
   let expanded = false;
   let hudMode = 'collapsed';
+  let hudFocused = false;
   let userHidden = false;
   let startupPicker = false;
   let pollTimer;
@@ -395,13 +398,37 @@ export function createAgentHud({
     }
   }
 
+  async function syncUserAttention(extra = {}) {
+    if (typeof engineRequest !== 'function') return;
+    try {
+      await engineRequest('/api/mcp/typing', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          hudOpen: hudMode === 'chat' || hudMode === 'agents',
+          hudFocused,
+          hudMode,
+          ttlMs: 90_000,
+          ...extra,
+        }),
+        signal: AbortSignal.timeout(2500),
+      });
+    } catch {}
+  }
+
   function applyWindowSize(nextExpanded, nextMode) {
     if (!win || win.isDestroyed()) return;
     hudMode = nextMode || (nextExpanded ? 'agents' : 'collapsed');
     expanded = hudMode !== 'collapsed';
     const bounds = win.getBounds();
     const target =
-      hudMode === 'chat' ? chatSize : hudMode === 'agents' ? expandedSize : collapsedSize;
+      hudMode === 'chat'
+        ? chatSize
+        : hudMode === 'agents'
+          ? expandedSize
+          : hudMode === 'preview'
+            ? previewSize
+            : collapsedSize;
     const area = screen.getDisplayMatching(bounds).workArea;
     const nextX = Math.max(area.x + 8, Math.min(bounds.x, area.x + area.width - target.width - 8));
     const nextY = Math.max(
@@ -410,6 +437,7 @@ export function createAgentHud({
     );
     win.setBounds({ x: Math.round(nextX), y: Math.round(nextY), ...target }, false);
     applyFloatingBehavior(win);
+    void syncUserAttention();
   }
 
   async function savePosition() {
@@ -515,7 +543,7 @@ export function createAgentHud({
 
     ipcMain.handle('nod:hud:set-mode', (event, mode) => {
       assertHudSender(event);
-      const clean = mode === 'chat' || mode === 'agents' ? mode : 'collapsed';
+      const clean = mode === 'chat' || mode === 'agents' || mode === 'preview' ? mode : 'collapsed';
       if (clean === 'collapsed') startupPicker = false;
       applyWindowSize(clean !== 'collapsed', clean);
       return { expanded, mode: hudMode };
@@ -568,14 +596,13 @@ export function createAgentHud({
       const clean = String(text || '').trim();
       if (!clean || typeof engineRequest !== 'function') return { ok: false };
       try {
-        await engineRequest('/api/mcp/typing', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ typing: false }),
-        }).catch(() => {});
+        await syncUserAttention({ typing: false });
         const res = await engineRequest('/api/messages', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            'x-nod-message-origin': 'floating_hud',
+          },
           body: JSON.stringify({ text: clean }),
           signal: AbortSignal.timeout(10_000),
         });
@@ -590,12 +617,7 @@ export function createAgentHud({
       assertHudSender(event);
       if (typeof engineRequest !== 'function') return { ok: false };
       try {
-        await engineRequest('/api/mcp/typing', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ typing: Boolean(typing), ttlMs: 4500 }),
-          signal: AbortSignal.timeout(2500),
-        });
+        await syncUserAttention({ typing: Boolean(typing), ttlMs: 4500 });
         return { ok: true };
       } catch {
         return { ok: false };
@@ -767,12 +789,26 @@ export function createAgentHud({
     if (byUser) userHidden = true;
     startupPicker = false;
     hudMode = 'collapsed';
+    hudFocused = false;
     expanded = false;
     if (win && !win.isDestroyed()) {
       applyWindowSize(false, 'collapsed');
       win.hide();
     }
+    void syncUserAttention({
+      hudOpen: false,
+      hudFocused: false,
+      hudMode: 'collapsed',
+      typing: false,
+    });
     onVisibilityChange?.();
+  }
+
+  function onMainWindowFocus() {
+    if (hudMode === 'preview' && win && !win.isDestroyed()) {
+      applyWindowSize(false, 'collapsed');
+      void pushState({ _dismissPreview: true });
+    }
   }
 
   async function toggle() {
@@ -835,11 +871,17 @@ export function createAgentHud({
     win.on('moved', () => {
       void savePosition();
     });
+    win.on('focus', () => {
+      hudFocused = true;
+      void syncUserAttention();
+    });
     win.on('blur', () => {
+      hudFocused = false;
       if (expanded && hudMode === 'agents' && !startupPicker) {
         applyWindowSize(false, 'collapsed');
         void pushState({ _forceCollapse: true });
       }
+      void syncUserAttention({ typing: false });
     });
     await win.loadFile(join(desktopRoot, 'main', 'agent-hud.html'));
     if (disposed || !win || win.isDestroyed()) return;
@@ -854,6 +896,9 @@ export function createAgentHud({
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       if (disposed || !win || win.isDestroyed()) return;
+      if (hudFocused || hudMode === 'chat') {
+        void syncUserAttention();
+      }
       const raw = await readFile(controllerPath, 'utf8').catch(() => '');
       if (raw && raw !== lastRaw) {
         lastRaw = raw;
@@ -864,7 +909,10 @@ export function createAgentHud({
       if (key !== lastMessagesKey) {
         lastMessagesKey = key;
         if (!disposed && win && !win.isDestroyed()) {
-          win.webContents.send('nod:hud:messages', { messages });
+          win.webContents.send('nod:hud:messages', {
+            messages,
+            mainFocused: Boolean(isMainWindowFocused?.()),
+          });
         }
       }
     }, 2500);
@@ -872,6 +920,14 @@ export function createAgentHud({
 
   function destroy() {
     disposed = true;
+    hudFocused = false;
+    hudMode = 'collapsed';
+    void syncUserAttention({
+      hudOpen: false,
+      hudFocused: false,
+      hudMode: 'collapsed',
+      typing: false,
+    });
     clearInterval(pollTimer);
     if (
       spaceSubId !== undefined &&
@@ -886,5 +942,15 @@ export function createAgentHud({
     win = undefined;
   }
 
-  return { show, hide, toggle, isVisible, isUserHidden, destroy, pushState, disconnectAll };
+  return {
+    show,
+    hide,
+    toggle,
+    isVisible,
+    isUserHidden,
+    destroy,
+    pushState,
+    disconnectAll,
+    onMainWindowFocus,
+  };
 }

@@ -57,8 +57,9 @@ Use this playbook whenever you are controlling a Windows PC through Nod (`nod_co
 - Apple Mail and iMessage do **not** exist on Windows.
 - On Windows, agents communicate directly over MCP (`/api/mcp`) or HTTP (`/api/instinct/*`, `/next?timeout=60`), and optional outbound email alerts use background Gmail/SMTP when configured by the user.
 
-## 6. Safety & Human Focus Rules
+## 6. Safety, Human Focus & Floating HUD Rules
 
+- **Check owner focus before stealing focus:** Before calling focus-stealing desktop actions (`activate`, `open`, `click`, `type`, `key`, `scroll`), check `nod_user_state` (MCP) / `GET /api/instinct/user-state` or `userAttention` in `nod_status` / `GET /status`. If `userAttention.busy === true` (`typing`, `hud_focused`, or `hud_open` in chat), wait until `busy` is `false` so you never steal focus while the user is typing (the server also blocks focus-stealing calls with `error: "user_busy"`).
+- **Floating HUD messages:** Messages sent from Nod's floating window arrive with `origin: "floating_hud"` and `fromFloatingHud: true` (vs `origin: "nod_window"` from the main window).
 - **Never** type into Windows UAC prompts, password fields, or Credential Manager dialogs.
 - Pause and wait for user approval inside Nod before deleting or overwriting files, sending external emails, or confirming purchases.
-- If the user is actively typing in Nod chat, Nod briefly pauses focus-stealing desktop actions so you do not interrupt their typing.

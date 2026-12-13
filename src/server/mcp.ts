@@ -34,15 +34,18 @@ import type {
   McpBrowserResult,
   McpComputerInput,
   McpComputerResult,
+  McpHudMode,
   McpInstructionInput,
   McpInstructionResult,
   McpLocalFileInput,
   McpLocalFileResult,
   McpMessageLifecycleState,
+  McpMessageOrigin,
   McpMessageSummary,
   McpMessagesQuery,
   McpMessagesResult,
   McpPendingApproval,
+  McpUserAttentionState,
   McpPostReplyInput,
   McpPostReplyResult,
   McpServerHandlers,
@@ -92,6 +95,7 @@ export type McpErrorCode =
   | 'approval_required'
   | 'owner_approval_required'
   | 'blocked_app'
+  | 'user_busy'
   | 'too_many_uploads'
   | 'invalid_request'
   | 'internal_error';
@@ -1309,10 +1313,42 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       await execFileAsync('/usr/bin/open', ['--', url], { timeout: 10_000 });
     });
   let humanTypingUntilMs = 0;
+  let hudFocusedState = false;
+  let hudFocusedUntilMs = 0;
+  let hudModeState: McpHudMode = 'collapsed';
+  let hudStateUpdatedAt = new Date(nowFn()).toISOString();
+
+  function getUserAttentionState(): McpUserAttentionState {
+    const now = nowFn();
+    const typing = now < humanTypingUntilMs;
+    const hudFocused = hudFocusedState && now < hudFocusedUntilMs;
+    const hudOpen = hudModeState === 'chat' || hudModeState === 'agents';
+    const busy = typing || hudFocused || hudModeState === 'chat';
+    const status = typing ? 'typing' : hudFocused ? 'hud_focused' : hudOpen ? 'hud_open' : 'idle';
+    return {
+      status,
+      busy,
+      avoidFocusSteal: busy,
+      typing,
+      hudOpen,
+      hudFocused,
+      hudMode: hudModeState,
+      updatedAt: hudStateUpdatedAt,
+    };
+  }
+
   async function waitForHumanTypingToFinish() {
-    const deadline = nowFn() + 6_000;
+    const deadline = nowFn() + 4_000;
     while (nowFn() < humanTypingUntilMs && nowFn() < deadline) {
       await new Promise((r) => setTimeout(r, 150));
+    }
+    const attention = getUserAttentionState();
+    if (attention.busy) {
+      throw new McpApiError(
+        'user_busy',
+        `Owner is currently active (${attention.status}). Wait until userAttention.busy is false before running desktop actions that steal focus.`,
+        { userAttention: attention },
+      );
     }
   }
 
@@ -1346,6 +1382,47 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   const messageClaims = new Map<string, MessageClaim>();
   const messageStatuses = new Map<string, McpMessageStatusRecord>();
   const seqRootDir = dependencies.dataRoot ?? defaultDataRoot;
+  const originsStateFile = join(seqRootDir, 'mcp-message-origins.json');
+  const messageOrigins = new Map<string, McpMessageOrigin>();
+  let originsPersistTimer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const rawOrigins = readFileSync(originsStateFile, 'utf8');
+    const parsedOrigins = JSON.parse(rawOrigins) as Record<string, unknown>;
+    if (parsedOrigins && typeof parsedOrigins === 'object') {
+      for (const [id, origin] of Object.entries(parsedOrigins)) {
+        if (origin === 'floating_hud' || origin === 'nod_window') {
+          messageOrigins.set(id, origin);
+        }
+      }
+    }
+  } catch {}
+
+  function scheduleOriginsPersist() {
+    if (originsPersistTimer || serverClosed) return;
+    originsPersistTimer = setTimeout(() => {
+      originsPersistTimer = undefined;
+      const entries = [...messageOrigins.entries()].slice(-2000);
+      void mkdir(seqRootDir, { recursive: true, mode: 0o700 })
+        .then(() =>
+          writeFile(originsStateFile, `${JSON.stringify(Object.fromEntries(entries))}\n`, {
+            mode: 0o600,
+          }),
+        )
+        .catch(() => {});
+    }, 250);
+  }
+
+  function recordMessageOrigin(messageId: string, origin: McpMessageOrigin) {
+    if (!messageId) return;
+    messageOrigins.set(messageId, origin);
+    if (messageOrigins.size > 2500) {
+      const oldest = messageOrigins.keys().next().value;
+      if (oldest) messageOrigins.delete(oldest);
+    }
+    scheduleOriginsPersist();
+  }
+
   const seqStateFile = join(seqRootDir, 'mcp-seq.json');
   const conversationSeq = new Map<string, { next: number; byId: Map<string, number> }>();
   let seqPersistTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2001,7 +2078,12 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           job: bot.job,
           status: bot.status,
         })),
+        userAttention: getUserAttentionState(),
       };
+    },
+
+    getUserAttention(): McpUserAttentionState {
+      return getUserAttentionState();
     },
 
     async sendInstruction(input: McpInstructionInput): Promise<McpInstructionResult> {
@@ -2188,6 +2270,12 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             botId: row.bot_id,
             agentId: rowAgentId,
             agentName: row.bot_name ?? defaultAgentName,
+            ...(row.role === 'user'
+              ? {
+                  origin: messageOrigins.get(row.id) ?? ('nod_window' as const),
+                  fromFloatingHud: messageOrigins.get(row.id) === 'floating_hud',
+                }
+              : {}),
             ...(statusInfo ? { status: statusInfo.status, claimedBy: statusInfo.claimedBy } : {}),
             createdAt: iso(row.created_at),
           };
@@ -4203,8 +4291,10 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     messageId: string;
     text: string;
     botId?: string;
+    origin?: McpMessageOrigin;
     attachments?: Array<{ name: string; mimeType: string }>;
   }) {
+    if (input.origin) recordMessageOrigin(input.messageId, input.origin);
     const relay = await readRelaySettings();
     const targets = resolveRelayTargets(relay);
     if (!relay.enabled || !targets.length) return;
@@ -4219,8 +4309,10 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     const info = await buildInfo();
     const origin = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
     const apiBase = origin ? `${origin}/api/instinct` : '';
+    const windowLabel = input.origin === 'floating_hud' ? 'ventana_flotante' : 'ventana_principal';
     const lines = [
       'Origen: nod_app',
+      `Ventana: ${windowLabel}`,
       `Agente: ${agent.agentName} (${agent.agentId})`,
       `Hora: ${nowIso}`,
       ...(apiBase ? [`URL base: ${apiBase}`] : []),
@@ -4373,13 +4465,40 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     app.post('/api/mcp/typing', async (request) => {
       const body = z
         .object({
-          typing: z.boolean(),
-          ttlMs: z.number().int().min(500).max(10_000).optional(),
+          typing: z.boolean().optional(),
+          ttlMs: z.number().int().min(500).max(120_000).optional(),
+          hudOpen: z.boolean().optional(),
+          hudFocused: z.boolean().optional(),
+          hudMode: z.enum(['collapsed', 'preview', 'agents', 'chat']).optional(),
         })
         .strict()
         .parse(request.body ?? {});
-      humanTypingUntilMs = body.typing ? nowFn() + (body.ttlMs ?? 4500) : 0;
-      return { ok: true, lockedUntilMs: humanTypingUntilMs };
+      const now = nowFn();
+      if (typeof body.typing === 'boolean') {
+        humanTypingUntilMs = body.typing ? now + (body.ttlMs ?? 4500) : 0;
+      }
+      if (body.hudMode !== undefined) {
+        hudModeState = body.hudMode;
+      } else if (typeof body.hudOpen === 'boolean') {
+        hudModeState = body.hudOpen
+          ? hudModeState === 'collapsed'
+            ? 'agents'
+            : hudModeState
+          : 'collapsed';
+      }
+      if (typeof body.hudFocused === 'boolean') {
+        hudFocusedState = body.hudFocused;
+        hudFocusedUntilMs = body.hudFocused ? now + (body.ttlMs ?? 90_000) : 0;
+      } else if (hudModeState === 'collapsed') {
+        hudFocusedState = false;
+        hudFocusedUntilMs = 0;
+      }
+      hudStateUpdatedAt = new Date(now).toISOString();
+      return {
+        ok: true,
+        lockedUntilMs: humanTypingUntilMs,
+        userAttention: getUserAttentionState(),
+      };
     });
     app.get('/api/mcp/tunnel-health', async () => {
       const info = await buildInfo();
@@ -4732,6 +4851,15 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       registerInstinctRoute(subpath, handler, options);
     }
 
+    registerInstinctGet(
+      '/user-state',
+      async () => ({
+        ok: true,
+        ...getUserAttentionState(),
+      }),
+      { log: false },
+    );
+
     registerInstinctGet('/status', async () => {
       try {
         const [status, controller] = await Promise.all([
@@ -4756,6 +4884,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             ...status.capabilities,
             directMacFiles: true,
           },
+          userAttention: status.userAttention ?? getUserAttentionState(),
           workspaceState: status.capabilities.directWorkspace ? 'ready' : 'starting',
           threadId: status.threadId,
           activeTurns: status.activeTurns,
@@ -6472,12 +6601,17 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   return {
     handlers,
     forwardOwnerMessage,
+    recordMessageOrigin,
     registerRoutes,
     getMessageStatus,
     listControlApprovals,
     resolveControlApproval,
     close: async () => {
       serverClosed = true;
+      if (originsPersistTimer) {
+        clearTimeout(originsPersistTimer);
+        originsPersistTimer = undefined;
+      }
       if (seqPersistTimer) {
         clearTimeout(seqPersistTimer);
         seqPersistTimer = undefined;

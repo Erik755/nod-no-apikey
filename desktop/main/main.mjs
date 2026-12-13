@@ -176,6 +176,8 @@ const agentHud = createAgentHud({
   profileRoot,
   engineRequest,
   onVisibilityChange: () => refreshTray(),
+  isMainWindowFocused: () =>
+    Boolean(engineWindow && !engineWindow.isDestroyed() && engineWindow.isFocused()),
   getPublicEndpoint: async () => {
     try {
       const saved = JSON.parse(await readFile(join(profileRoot, 'mcp-public-url.json'), 'utf8'));
@@ -1385,7 +1387,10 @@ async function openExternal(value) {
 function protectWindow(window, origin) {
   if (origin) trackZoomFactor(window);
   window.on('close', () => window.once('closed', () => setTimeout(appClosed, 0)));
-  window.on('focus', updateReadinessNotice);
+  window.on('focus', () => {
+    updateReadinessNotice();
+    if (window === engineWindow) agentHud.onMainWindowFocus();
+  });
   for (const event of ['blur', 'hide', 'closed'])
     window.on(event, () => setTimeout(updateReadinessNotice, 100));
   window.webContents.on('will-prevent-unload', (event) => {

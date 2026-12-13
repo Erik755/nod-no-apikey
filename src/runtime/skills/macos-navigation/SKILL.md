@@ -72,8 +72,10 @@ Use this playbook whenever you need to navigate a MacBook, operate native macOS 
 - If a window is partly off-screen or narrow, check its bounds before clicking raw coordinates; prefer `ref` clicks or keyboard shortcuts.
 - If the owner is inside a macOS Full-Screen Space, opening another app switches Spaces; bring the target app forward explicitly with `op="activate"` before sending keystrokes or clicks.
 
-## 6. Safety & Confirmation Rules
+## 6. Safety, Human Focus & Floating HUD Rules
 
+- **Check owner focus before stealing focus:** Before calling focus-stealing desktop actions (`activate`, `open`, `click`, `type`, `key`, `scroll`), check `nod_user_state` (MCP) / `GET /api/instinct/user-state` or `userAttention` in `nod_status` / `GET /status`. If `userAttention.busy === true` (`typing`, `hud_focused`, or `hud_open` in chat), wait until `busy` is `false` so you never steal focus while the owner is typing in the Floating HUD (the server also blocks focus-stealing calls with `error: "user_busy"`).
+- **Floating HUD messages:** Messages sent from Nod's floating window arrive with `origin: "floating_hud"` and `fromFloatingHud: true` (vs `origin: "nod_window"` from the main window). When Nod is in the background, your reply is shown directly as a readable preview inside the Floating HUD.
 - **Never** type into password fields, macOS Keychain prompts, or authentication sheets.
 - **Always** pause and let the owner approve destructive actions (deleting/overwriting existing files, sending external emails or messages, submitting purchases/payments, or changing system security settings).
 - If an action times out or UI state diverges from what you expected, re-read with `snapshot` before retrying so you never double-click a destructive or irreversible action.

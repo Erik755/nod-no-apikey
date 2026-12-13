@@ -41,13 +41,31 @@ export function createNodMcpServer(handlers: McpServerHandlers) {
     {
       title: 'Get Nod Status',
       description:
-        'Returns Nod active thread, configured model provider, running or waiting turns, pending approval requests, and available bots.',
+        'Returns Nod active thread, configured model provider, activeController, live userAttention (whether the owner is typing or has the Floating HUD open/focused), running turns, pending approvals, and bots.',
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
     async () => {
       try {
         return jsonResult(await handlers.getStatus());
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'nod_user_state',
+    {
+      title: 'Get Owner Focus & Floating HUD State',
+      description:
+        'Checks whether the owner is currently typing or has the Nod Floating HUD open/focused (userAttention.busy / avoidFocusSteal). Call this before desktop actions that steal focus so you never interrupt the owner.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      try {
+        return jsonResult(handlers.getUserAttention());
       } catch (error) {
         return errorResult(error);
       }

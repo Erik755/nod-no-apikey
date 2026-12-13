@@ -302,8 +302,10 @@ export interface AppDependencies {
     messageId: string;
     text: string;
     botId?: string;
+    origin?: 'floating_hud' | 'nod_window';
     attachments?: Array<{ name: string; mimeType: string }>;
   }) => Promise<void>;
+  recordMessageOrigin?: (messageId: string, origin: 'floating_hud' | 'nod_window') => void;
   getMessageStatus?: (
     messageId: string,
     role?: string,
@@ -1245,6 +1247,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
       )
       .parse(request.body);
     const clientMessageId = input.clientMessageId ?? randomUUID();
+    const messageOrigin: 'floating_hud' | 'nod_window' =
+      request.headers['x-nod-message-origin'] === 'floating_hud' ? 'floating_hud' : 'nod_window';
     if (
       input.text.trim().toLowerCase() === '/clear' &&
       (!input.questionAnswer ||
@@ -1308,6 +1312,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
           input.botId ?? null,
         ],
       );
+      dependencies.recordMessageOrigin?.(clientMessageId, messageOrigin);
       refresh();
       void dependencies
         .onExternalMessage?.({
@@ -1315,6 +1320,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
           messageId: clientMessageId,
           text: input.text,
           ...(input.botId ? { botId: input.botId } : {}),
+          origin: messageOrigin,
           attachments: attachments.map((item) => ({ name: item.name, mimeType: item.mimeType })),
         })
         .catch(() => {});
@@ -1325,6 +1331,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
       };
     }
+    dependencies.recordMessageOrigin?.(clientMessageId, messageOrigin);
     const submitted = await (dependencies.submitMessage ?? submitUserMessage)(
       input.text,
       attachments,

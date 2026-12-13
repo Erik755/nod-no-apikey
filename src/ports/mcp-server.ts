@@ -3,6 +3,21 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 export type McpMessageLifecycleState =
   'received' | 'claimed' | 'answered' | 'action_done' | 'failed';
 
+export type McpMessageOrigin = 'floating_hud' | 'nod_window';
+
+export type McpHudMode = 'collapsed' | 'preview' | 'agents' | 'chat';
+
+export interface McpUserAttentionState {
+  status: 'idle' | 'typing' | 'hud_focused' | 'hud_open';
+  busy: boolean;
+  avoidFocusSteal: boolean;
+  typing: boolean;
+  hudOpen: boolean;
+  hudFocused: boolean;
+  hudMode: McpHudMode;
+  updatedAt: string;
+}
+
 export interface McpMessageSummary {
   id: string;
   seq: number;
@@ -13,6 +28,8 @@ export interface McpMessageSummary {
   botId: string | null;
   agentId: string;
   agentName: string;
+  origin?: McpMessageOrigin;
+  fromFloatingHud?: boolean;
   status?: McpMessageLifecycleState;
   claimedBy?: string | null;
   createdAt: string;
@@ -101,6 +118,7 @@ export interface McpStatusResult {
   activeTurns: McpTurnSummary[];
   pendingApprovals: McpPendingApproval[];
   bots: McpBotSummary[];
+  userAttention?: McpUserAttentionState;
 }
 
 export interface McpInstructionInput {
@@ -340,6 +358,7 @@ export interface McpSkillDetail extends McpSkillSummary {
 
 export interface McpServerHandlers {
   getStatus(): Promise<McpStatusResult>;
+  getUserAttention(): McpUserAttentionState;
   sendInstruction(input: McpInstructionInput): Promise<McpInstructionResult>;
   getTurn(turnId: string): Promise<McpTurnDetailResult | null>;
   getMessages(input: McpMessagesQuery): Promise<McpMessagesResult>;

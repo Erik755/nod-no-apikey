@@ -3242,9 +3242,12 @@ async function initializeApplication(
         messageId: string;
         text: string;
         botId?: string;
+        origin?: 'floating_hud' | 'nod_window';
         attachments?: Array<{ name: string; mimeType: string }>;
       }) => Promise<void>)
     | undefined;
+  let recordExternalMessageOrigin:
+    ((messageId: string, origin: 'floating_hud' | 'nod_window') => void) | undefined;
   let lookupExternalMessageStatus:
     | ((
         messageId: string,
@@ -3264,6 +3267,7 @@ async function initializeApplication(
     artifacts,
     submitMessage: userMessages.submit,
     onExternalMessage: (input) => forwardExternalMessage?.(input) ?? Promise.resolve(),
+    recordMessageOrigin: (messageId, origin) => recordExternalMessageOrigin?.(messageId, origin),
     getMessageStatus: (id, role) => lookupExternalMessageStatus?.(id, role),
     reactToMessage,
     speech,
@@ -3434,6 +3438,7 @@ async function initializeApplication(
     listTasks: tasks.read,
   });
   forwardExternalMessage = mcpServer.forwardOwnerMessage;
+  recordExternalMessageOrigin = mcpServer.recordMessageOrigin;
   lookupExternalMessageStatus = mcpServer.getMessageStatus;
   mcpServer.registerRoutes(app);
   let channelSettings: Awaited<ReturnType<typeof createChannelSettings>> | undefined;

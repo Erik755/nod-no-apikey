@@ -177,6 +177,42 @@
       .shell.mode-agents .panel-agents {
         display: block;
       }
+      .shell.mode-preview .panel-preview {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px 10px;
+        overflow: hidden;
+      }
+      .preview-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .preview-from {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--accent);
+      }
+      .preview-body {
+        flex: 1;
+        min-height: 0;
+        font-size: 12px;
+        line-height: 1.38;
+        color: var(--text);
+        overflow-y: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        user-select: text;
+        cursor: pointer;
+      }
+      .preview-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px;
+      }
       .shell.mode-chat .panel-chat {
         display: flex;
         flex-direction: column;
@@ -421,6 +457,20 @@
         <button class="toggle-btn" id="hideBtn" title="Ocultar ventana flotante">−</button>
       </div>
 
+      <div class="panel panel-preview" id="panelPreview">
+        <div class="preview-head">
+          <span class="preview-from" id="previewFrom">Nuevo mensaje</span>
+          <button class="btn btn-ghost" id="previewCloseBtn" type="button" title="Cerrar aviso">
+            ×
+          </button>
+        </div>
+        <div class="preview-body" id="previewBody" title="Clic para responder"></div>
+        <div class="preview-actions">
+          <button class="btn btn-ghost" id="previewIgnoreBtn" type="button">Cerrar</button>
+          <button class="btn btn-primary" id="previewReplyBtn" type="button">Responder</button>
+        </div>
+      </div>
+
       <div class="panel panel-agents" id="panelAgents">
         <div class="status-row">
           <span class="status-text" id="statusText"></span>
@@ -504,6 +554,11 @@
       const chatInput = document.getElementById('chatInput');
       const chatSend = document.getElementById('chatSend');
       const chatHint = document.getElementById('chatHint');
+      const previewFromEl = document.getElementById('previewFrom');
+      const previewBodyEl = document.getElementById('previewBody');
+      const previewReplyBtn = document.getElementById('previewReplyBtn');
+      const previewCloseBtn = document.getElementById('previewCloseBtn');
+      const previewIgnoreBtn = document.getElementById('previewIgnoreBtn');
 
       let currentState = null;
       let mode = 'collapsed';
@@ -538,10 +593,14 @@
       }
 
       async function setMode(nextMode) {
-        mode = nextMode === 'chat' || nextMode === 'agents' ? nextMode : 'collapsed';
+        mode =
+          nextMode === 'chat' || nextMode === 'agents' || nextMode === 'preview'
+            ? nextMode
+            : 'collapsed';
         shell.classList.toggle('expanded', mode !== 'collapsed');
         shell.classList.toggle('mode-agents', mode === 'agents');
         shell.classList.toggle('mode-chat', mode === 'chat');
+        shell.classList.toggle('mode-preview', mode === 'preview');
         toggleBtn.textContent = mode === 'agents' ? '▴' : '▾';
         chatBtn.classList.toggle('active', mode === 'chat');
         if (mode === 'chat') {
@@ -580,8 +639,9 @@
         }
       }
 
-      function renderMessages(list) {
+      function renderMessages(list, mainFocused = false) {
         messages = Array.isArray(list) ? list : [];
+        let latestNewAssistant = null;
         if (!initializedMessages) {
           initializedMessages = true;
           for (const m of messages) {
@@ -590,15 +650,23 @@
         } else {
           for (const m of messages) {
             if (m.role === 'assistant' && m.id && !seenAssistantIds.has(m.id)) {
-              if (mode === 'chat') {
-                seenAssistantIds.add(m.id);
-              } else {
-                seenAssistantIds.add(m.id);
+              seenAssistantIds.add(m.id);
+              if (mode !== 'chat') {
                 unreadCount += 1;
+                latestNewAssistant = m;
               }
             }
           }
           updateUnreadBadge();
+          if (latestNewAssistant && !mainFocused && mode !== 'chat' && mode !== 'agents') {
+            const sender =
+              currentState && currentState.connected && currentState.activeName
+                ? currentState.activeName + ' escribió:'
+                : 'Nuevo mensaje de Nod:';
+            previewFromEl.textContent = sender;
+            previewBodyEl.textContent = latestNewAssistant.text;
+            void setMode('preview');
+          }
         }
 
         chatMessagesEl.innerHTML = '';
@@ -728,6 +796,26 @@
         void window.nodHud.hide();
       });
 
+      previewReplyBtn.addEventListener('click', () => {
+        void setMode('chat');
+      });
+
+      previewBodyEl.addEventListener('click', () => {
+        void setMode('chat');
+      });
+
+      previewCloseBtn.addEventListener('click', () => {
+        unreadCount = 0;
+        updateUnreadBadge();
+        void setMode('collapsed');
+      });
+
+      previewIgnoreBtn.addEventListener('click', () => {
+        unreadCount = 0;
+        updateUnreadBadge();
+        void setMode('collapsed');
+      });
+
       reconnectBtn.addEventListener('click', async () => {
         reconnectBtn.disabled = true;
         tunnelStatusText.textContent = 'Reconectando túnel…';
@@ -829,16 +917,22 @@
         }
         if (state && state._forceCollapse && mode === 'agents') {
           mode = 'collapsed';
-          shell.classList.remove('expanded', 'mode-agents', 'mode-chat');
+          shell.classList.remove('expanded', 'mode-agents', 'mode-chat', 'mode-preview');
           toggleBtn.textContent = '▾';
           chatBtn.classList.remove('active');
+        }
+        if (state && state._dismissPreview && mode === 'preview') {
+          mode = 'collapsed';
+          unreadCount = 0;
+          updateUnreadBadge();
+          shell.classList.remove('expanded', 'mode-agents', 'mode-chat', 'mode-preview');
         }
         render(state);
       });
 
       window.nodHud.onMessages((payload) => {
         if (payload && Array.isArray(payload.messages)) {
-          renderMessages(payload.messages);
+          renderMessages(payload.messages, Boolean(payload.mainFocused));
         }
       });
 
