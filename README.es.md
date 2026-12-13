@@ -41,7 +41,25 @@ Si ya clonaste el repositorio localmente, corre el mismo instalador completo des
 chmod +x scripts/install.sh && ./scripts/install.sh
 ```
 
-> **Nota sobre permisos en macOS:** para que macOS conserve los permisos de Accesibilidad, Grabación de pantalla y Automatización entre recompilaciones locales de `Nod.app`, crea un certificado local autofirmado de _Code Signing_ llamado `Nod Local Dev` en Acceso a Llaveros (o define `NOD_LOCAL_SIGN_IDENTITY="Tu Certificado"`). `build-app.mjs` lo detecta automáticamente en lugar de usar firma ad-hoc.
+Para compilar un paquete reproducible (`Nod.app` + `nod-arm64.dmg`) sin sobrescribir `/Applications/Nod.app`, ejecuta `NOD_BUILD_ONLY=1 ./scripts/install.sh` (este mismo empaquetado reproducible también corre en GitHub Actions vía [`.github/workflows/package-macos.yml`](./.github/workflows/package-macos.yml)).
+
+### Configuración inicial en macOS (App sin firmar y orden de permisos)
+
+Como las compilaciones de comunidad usan firma ad-hoc (no están notarizadas con una cuenta de pago de Apple Developer), macOS puede advertirte la primera vez que abras la app:
+
+1. **Si macOS bloquea la app («no se puede abrir» / «dañada» / «desarrollador no verificado»):**
+   - Ejecuta una sola vez en Terminal:
+     ```bash
+     xattr -cr /Applications/Nod.app
+     ```
+   - O abre **Ajustes del Sistema → Privacidad y seguridad**, baja a **Seguridad** y haz clic en **Abrir de todos modos** junto a **Nod**.
+2. **Otorga los permisos de macOS en este orden exacto al abrir por primera vez:**
+   1. **Llavero (`Nod Safe Storage`):** cuando macOS muestre el aviso de acceso al Llavero para Nod, haz clic en **Permitir siempre** (Nod espera ese clic antes de abrir el puerto `4310`).
+   2. **Accesibilidad:** abre **Ajustes del Sistema → Privacidad y seguridad → Accesibilidad** y activa **Nod** (necesario para clics, atajos de teclado y lectura de ventanas).
+   3. **Grabación de pantalla y audio del sistema:** abre **Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema** y activa **Nod** (necesario para capturas de ventana). Si macOS pide reiniciar Nod, acepta.
+   4. **Activar Computer Use dentro de Nod:** ve a **Settings → Computer use** dentro de Nod y activa **«Let Nod use apps on this Mac»**.
+   5. **Automatización (avisos opcionales):** si configuras avisos por correo o iMessage en **Settings → MCP Agent**, pulsa **Send test** una vez y acepta cuando macOS pida permiso para controlar Mail / Mensajes.
+   6. **Conservar permisos en futuras recompilaciones (opcional, una sola vez):** crea un certificado autofirmado llamado `Nod Local Dev` en **Acceso a Llaveros → Asistente para Certificados → Crear un certificado…** (Tipo: **Firma de código / Code Signing**) o define `NOD_LOCAL_SIGN_IDENTITY="Tu Certificado"`. `build-app.mjs` lo detecta automáticamente para que futuras compilaciones conserven Llavero, Accesibilidad y Grabación de pantalla intactos.
 
 ### Conecta tu agente en la nube (Muse, Instinct, Claude, etc.)
 

@@ -41,7 +41,25 @@ If you already cloned the repo locally, run the same full setup in one line from
 chmod +x scripts/install.sh && ./scripts/install.sh
 ```
 
-> **Note:** On macOS, to preserve granted Accessibility / Screen Recording / Automation permissions across local `.app` rebuilds, create a self-signed Code Signing certificate named `Nod Local Dev` in Keychain Access (or pass `NOD_LOCAL_SIGN_IDENTITY="Your Cert"`). `build-app.mjs` detects it automatically instead of ad-hoc signing.
+To build a reproducible `Nod.app` + `nod-arm64.dmg` without overwriting `/Applications/Nod.app`, run `NOD_BUILD_ONLY=1 ./scripts/install.sh` (the same reproducible build also runs on GitHub Actions in [`.github/workflows/package-macos.yml`](./.github/workflows/package-macos.yml)).
+
+### First-Time Setup on macOS (Unsigned App & Permissions Order)
+
+Because community builds are ad-hoc signed (not notarized with a paid Apple Developer ID), macOS may warn you on first launch:
+
+1. **If macOS blocks the app ("cannot be opened" / "damaged" / "unverified developer"):**
+   - Run once in Terminal:
+     ```bash
+     xattr -cr /Applications/Nod.app
+     ```
+   - Or go to **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** next to **Nod**.
+2. **Grant macOS permissions in this exact order on first launch:**
+   1. **Keychain (`Nod Safe Storage`):** When macOS prompts _"Nod wants to use your confidential information stored in 'Nod Safe Storage'"_, click **Always Allow** (Nod waits for this click before listening on port `4310`).
+   2. **Accessibility:** Open **System Settings → Privacy & Security → Accessibility** and turn **Nod** ON (needed for clicks, keyboard shortcuts, and UI snapshots).
+   3. **Screen & System Audio Recording:** Open **System Settings → Privacy & Security → Screen & System Audio Recording** and turn **Nod** ON (needed for window screenshots). macOS may ask to restart Nod — allow it.
+   4. **Enable Computer Use inside Nod:** Open **Settings → Computer use** in Nod and turn ON **"Let Nod use apps on this Mac"**.
+   5. **Automation (optional notifications):** If you configure Email or iMessage alerts in **Settings → MCP Agent**, click **Send test** once and click **Allow** when macOS asks permission to control Mail / Messages.
+   6. **Preserve permissions across future rebuilds (optional, one-time):** Create a self-signed Code Signing certificate named `Nod Local Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…** (Certificate Type: **Code Signing**), or pass `NOD_LOCAL_SIGN_IDENTITY="Your Cert"`. `build-app.mjs` detects it automatically so future rebuilds keep Keychain, Accessibility, and Screen Recording intact.
 
 ### Connect your cloud agent (Muse, Instinct, Claude, etc.)
 
