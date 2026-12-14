@@ -12,4 +12,4 @@ sidebar:
 - All data stays 100% local on your machine.
 - External AI agents you connect (Muse, Instinct, Gemini, Claude, etc.) operate under their own privacy policies and terms of service; we are not responsible for how third-party agents handle data you send to them.
 
-See [`PRIVACY.md`](../../../../PRIVACY.md) for details.
+See [`PRIVACY.md`](https://github.com/Erik755/nod-no-apikey/blob/main/PRIVACY.md) for details.

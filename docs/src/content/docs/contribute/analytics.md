@@ -24,7 +24,7 @@ Server events within a turn also include the trace boundary's pseudonymous `thre
 
 Don't infer completed tasks or frustration from conversations. Execution success, useful output, and user satisfaction are separate questions.
 
-The bounded task classifier is the only analytics model inference. It assigns a fixed primary purpose while usage sharing is enabled; it doesn't infer personal characteristics, sensitive subject matter, satisfaction, or success. Keep its inputs and output within the [published contract](/deploy/analytics/#task-categories).
+The bounded task classifier is the only analytics model inference. It assigns a fixed primary purpose while usage sharing is enabled; it doesn't infer personal characteristics, sensitive subject matter, satisfaction, or success. Keep its inputs and output within the [published contract](/deploy/analytics/).
 
 ## Add an event
 
@@ -95,7 +95,7 @@ Surveys are defined in PostHog and drawn by Nod's own [`SurveyCard`](https://git
 - The sanitizer accepts only UUID survey IDs, nonnegative iterations, UUID submission IDs, and the event's allowed completion markers. `survey sent` also carries question IDs and wording, integer scores from 0 to 10, and submitted text capped at 2,000 characters. Survey names, profile updates, and recording metadata are excluded.
 - Eligible sessions can fetch survey definitions with the project token and evaluate survey-only targeting flags with the token and analytics ID. The SDK adds a request timestamp in the URL. General feature-flag and remote-configuration requests remain blocked.
 - Keep survey impressions tied to visible cards. Preserve seen-survey markers when the same installation resumes sharing, while clearing draft answers and requests from the previous sharing period.
-- Survey answers are sent as entered. Don't ask for conversations, credentials, names, account details, or other [excluded content](/deploy/analytics/#what-is-excluded).
+- Survey answers are sent as entered. Don't ask for conversations, credentials, names, account details, or other [excluded content](/deploy/analytics/).
 - Keep `data-analytics-private` on the card to exclude it from user-triggered feedback screenshots. Session recording stays disabled.
 
 ## Keep capture bounded

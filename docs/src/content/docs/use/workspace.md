@@ -70,7 +70,7 @@ You can also open **Usage** and select a request to see its commands in the [ste
 
 Before Nod saves an entry, it removes known secrets from the command and output. This includes provider keys, tokens and values assigned to names such as `password`. Nod cannot identify every secret. Private file content can remain in the saved output and the CSV export.
 
-The display limits do not delete older records. The command records remain in your local or self-hosted database until you [remove all data](/trust/privacy/#delete-your-data).
+The display limits do not delete older records. The command records remain in your local or self-hosted database until you [remove all data](/trust/privacy/#delete-your-local-data).
 
 ## Give Nod files
 
@@ -169,7 +169,7 @@ Artifacts are private to you. Nod has no link that another person can open. To g
 
 ### Delete an artifact
 
-An artifact keeps every version until you delete it. Select the bin on its card in **Artifacts**, then **Delete**. This removes every version and also takes the file out of the chat it was made in. It cannot be undone. The file Nod wrote in its workspace stays there, so Nod can share it again if you ask. [Remove all data](/trust/privacy/#delete-your-data) deletes every artifact.
+An artifact keeps every version until you delete it. Select the bin on its card in **Artifacts**, then **Delete**. This removes every version and also takes the file out of the chat it was made in. It cannot be undone. The file Nod wrote in its workspace stays there, so Nod can share it again if you ask. [Remove all data](/trust/privacy/#delete-your-local-data) deletes every artifact.
 
 ## One workspace for all tasks
 

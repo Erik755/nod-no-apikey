@@ -41,4 +41,4 @@ Each connected agent and service has its **own independent privacy policy and te
 - **Manually:** Stop Nod and delete `~/Library/Application Support/nod/` (macOS), `%APPDATA%\nod\` (Windows), or `.local/` (source install).
 - To delete data you sent to an external AI agent (Muse, Instinct, Gemini, Claude, etc.), use that provider's own data-deletion controls.
 
-See also [`PRIVACY.md`](../../../../PRIVACY.md) and [`SECURITY.md`](../../../../SECURITY.md) in the repository root.
+See also [`PRIVACY.md`](https://github.com/Erik755/nod-no-apikey/blob/main/PRIVACY.md) and [`SECURITY.md`](https://github.com/Erik755/nod-no-apikey/blob/main/SECURITY.md) in the repository root.
