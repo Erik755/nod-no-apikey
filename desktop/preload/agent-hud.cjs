@@ -2,11 +2,15 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const listeners = new Set();
 const messageListeners = new Set();
+const streamListeners = new Set();
 ipcRenderer.on('nod:hud:state', (_event, state) => {
   for (const listener of listeners) listener(state);
 });
 ipcRenderer.on('nod:hud:messages', (_event, payload) => {
   for (const listener of messageListeners) listener(payload);
+});
+ipcRenderer.on('nod:hud:stream', (_event, payload) => {
+  for (const listener of streamListeners) listener(payload);
 });
 
 contextBridge.exposeInMainWorld('nodHud', {
@@ -21,7 +25,10 @@ contextBridge.exposeInMainWorld('nodHud', {
   tunnelHealth: () => ipcRenderer.invoke('nod:hud:tunnel-health'),
   reconnectTunnel: () => ipcRenderer.invoke('nod:hud:reconnect-tunnel'),
   getMessages: () => ipcRenderer.invoke('nod:hud:get-messages'),
-  sendMessage: (text) => ipcRenderer.invoke('nod:hud:send-message', text),
+  sendMessage: (payload) => ipcRenderer.invoke('nod:hud:send-message', payload),
+  uploadFile: (payload) => ipcRenderer.invoke('nod:hud:upload-file', payload),
+  sendAudio: (payload) => ipcRenderer.invoke('nod:hud:send-audio', payload),
+  getAttachmentDataUrl: (id) => ipcRenderer.invoke('nod:hud:attachment-data', id),
   setTyping: (typing) => ipcRenderer.invoke('nod:hud:typing', Boolean(typing)),
   onState: (listener) => {
     listeners.add(listener);
@@ -30,5 +37,9 @@ contextBridge.exposeInMainWorld('nodHud', {
   onMessages: (listener) => {
     messageListeners.add(listener);
     return () => messageListeners.delete(listener);
+  },
+  onStream: (listener) => {
+    streamListeners.add(listener);
+    return () => streamListeners.delete(listener);
   },
 });

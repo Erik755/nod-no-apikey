@@ -121,6 +121,8 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
       }
       if (!recording) throw invalid('Choose an audio recording.');
       validateRequestText(rawMessage);
+      const messageOrigin: 'floating_hud' | 'nod_window' =
+        request.headers['x-nod-message-origin'] === 'floating_hud' ? 'floating_hud' : 'nod_window';
       const input = messageInput
         .extend({ clientMessageId: z.uuid(), threadId: z.uuid() })
         .refine((value) => !value.approvalAnswer && !value.cardChoice)
@@ -186,8 +188,11 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
             replyTurnId: replyTarget?.turn_id,
           };
         }
-        if (!speech || !speech.transcriptionConfigured) throw new SpeechSetupError();
         const currentConfig = dependencies.configuration?.() ?? configuration();
+        const allowRawAudioForExternal =
+          !currentConfig.llmReady && currentConfig.externalAgentReady;
+        if (!allowRawAudioForExternal && (!speech || !speech.transcriptionConfigured))
+          throw new SpeechSetupError();
         if (
           !currentConfig.llmReady &&
           !currentConfig.externalAgentReady &&
@@ -212,11 +217,24 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
       }, pool);
       if (accepted.response) return accepted.response;
       const usageIds = new Set<string>();
-      const transcript = await speech!.transcribe(recording, signal, (usage) =>
-        usageIds.add(usage.id),
-      );
+      const transcriptConfig = dependencies.configuration?.() ?? configuration();
+      const rawExternalAudio = !transcriptConfig.llmReady && transcriptConfig.externalAgentReady;
+      let transcript = '';
+      if (speech && speech.transcriptionConfigured) {
+        try {
+          transcript = await speech.transcribe(recording, signal, (usage) =>
+            usageIds.add(usage.id),
+          );
+        } catch (error) {
+          if (!rawExternalAudio) throw error;
+        }
+      } else if (!rawExternalAudio) {
+        throw new SpeechSetupError();
+      }
       signal.throwIfAborted();
-      const text = [input.text, transcript].filter(Boolean).join('\n\n');
+      const text =
+        [input.text, transcript].filter(Boolean).join('\n\n') ||
+        (rawExternalAudio ? '[Audio adjunto]' : '');
       const displayText = input.displayText;
       if (text.length > messageTextLimit)
         throw Object.assign(invalid(messageTooLongError), { code: 'message_too_long' });
@@ -309,6 +327,7 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
           );
           await persist(client, response);
         }, pool);
+        dependencies.recordMessageOrigin?.(input.clientMessageId, messageOrigin);
         refresh();
         void dependencies
           .onExternalMessage?.({
@@ -316,9 +335,12 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
             messageId: input.clientMessageId,
             text,
             ...(input.botId ? { botId: input.botId } : {}),
+            origin: messageOrigin,
             attachments: storedAttachments.map((item) => ({
+              id: item.id,
               name: item.name,
               mimeType: item.mimeType,
+              size: item.size,
             })),
           })
           .catch(() => {});

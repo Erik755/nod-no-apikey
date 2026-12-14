@@ -303,7 +303,7 @@ export interface AppDependencies {
     text: string;
     botId?: string;
     origin?: 'floating_hud' | 'nod_window';
-    attachments?: Array<{ name: string; mimeType: string }>;
+    attachments?: Array<{ id?: string; name: string; mimeType: string; size?: number }>;
   }) => Promise<void>;
   recordMessageOrigin?: (messageId: string, origin: 'floating_hud' | 'nod_window') => void;
   getMessageStatus?: (
@@ -1321,7 +1321,12 @@ export async function createApp(dependencies: AppDependencies = {}) {
           text: input.text,
           ...(input.botId ? { botId: input.botId } : {}),
           origin: messageOrigin,
-          attachments: attachments.map((item) => ({ name: item.name, mimeType: item.mimeType })),
+          attachments: attachments.map((item) => ({
+            id: item.id,
+            name: item.name,
+            mimeType: item.mimeType,
+            size: item.size,
+          })),
         })
         .catch(() => {});
       return {

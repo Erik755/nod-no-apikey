@@ -3243,7 +3243,7 @@ async function initializeApplication(
         text: string;
         botId?: string;
         origin?: 'floating_hud' | 'nod_window';
-        attachments?: Array<{ name: string; mimeType: string }>;
+        attachments?: Array<{ id?: string; name: string; mimeType: string; size?: number }>;
       }) => Promise<void>)
     | undefined;
   let recordExternalMessageOrigin:

@@ -1,7 +1,41 @@
 import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import { BrowserWindow, ipcMain, screen, systemPreferences } from 'electron';
+
+const wsMagicGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeClientWsFrame(opcode, payloadBuf) {
+  const len = payloadBuf.length;
+  const mask = randomBytes(4);
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(6);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else if (len < 65536) {
+    header = Buffer.alloc(8);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  } else {
+    header = Buffer.alloc(14);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+    mask.copy(header, 10);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) {
+    masked[i] = payloadBuf[i] ^ mask[i & 3];
+  }
+  return Buffer.concat([header, masked]);
+}
 
 const collapsedSize = { width: 278, height: 44 };
 const previewSize = { width: 328, height: 172 };
@@ -112,6 +146,7 @@ export function createAgentHud({
   profileRoot,
   getPublicEndpoint,
   engineRequest,
+  getEngineWsInfo,
   onVisibilityChange,
   isMainWindowFocused,
 }) {
@@ -132,6 +167,13 @@ export function createAgentHud({
   let ipcRegistered = false;
   let disposed = false;
   let spaceSubId;
+  let hudWsSocket = null;
+  let hudWsOpen = false;
+  let hudWsConnecting = false;
+  let hudWsReconnectTimer;
+  let hudWsHeartbeatTimer;
+  let hudWsReconnectAttempt = 0;
+  let hudWsLastTrafficMs = 0;
 
   function cleanRecipient(value) {
     return String(value || '')
@@ -390,27 +432,264 @@ export function createAgentHud({
           id: String(item.id || ''),
           role: item.role,
           text: String(item.text || '').trim(),
+          attachments: Array.isArray(item.attachments)
+            ? item.attachments
+                .filter((a) => a && typeof a.id === 'string')
+                .map((a) => ({
+                  id: String(a.id),
+                  name: String(a.name || 'archivo'),
+                  mimeType: String(a.mimeType || 'application/octet-stream'),
+                  ...(typeof a.size === 'number' ? { size: a.size } : {}),
+                }))
+            : [],
           createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
         }))
-        .filter((item) => item.text.length > 0);
+        .filter((item) => item.text.length > 0 || item.attachments.length > 0);
     } catch {
       return [];
     }
   }
 
+  async function refreshAndPushMessages() {
+    if (disposed || !win || win.isDestroyed()) return;
+    const messages = await fetchRecentMessages();
+    const key = messages
+      .map((m) => `${m.id}:${m.text.length}:${m.attachments?.length ?? 0}`)
+      .join('|');
+    if (key !== lastMessagesKey) {
+      lastMessagesKey = key;
+      if (!disposed && win && !win.isDestroyed()) {
+        win.webContents.send('nod:hud:messages', {
+          messages,
+          mainFocused: Boolean(isMainWindowFocused?.()),
+        });
+      }
+    }
+  }
+
+  function sendHudWs(payload) {
+    if (!hudWsOpen || !hudWsSocket || hudWsSocket.destroyed) return false;
+    try {
+      const buf = Buffer.from(JSON.stringify(payload), 'utf8');
+      hudWsSocket.write(encodeClientWsFrame(0x1, buf));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function closeHudWs() {
+    clearTimeout(hudWsReconnectTimer);
+    hudWsReconnectTimer = undefined;
+    clearInterval(hudWsHeartbeatTimer);
+    hudWsHeartbeatTimer = undefined;
+    hudWsOpen = false;
+    hudWsConnecting = false;
+    if (hudWsSocket) {
+      try {
+        hudWsSocket.destroy();
+      } catch {}
+      hudWsSocket = null;
+    }
+  }
+
+  function scheduleHudWsReconnect() {
+    if (disposed || hudWsReconnectTimer) return;
+    const delay = Math.min(10_000, 500 * 2 ** Math.min(hudWsReconnectAttempt, 5));
+    hudWsReconnectAttempt += 1;
+    hudWsReconnectTimer = setTimeout(() => {
+      hudWsReconnectTimer = undefined;
+      ensureHudWs();
+    }, delay);
+  }
+
+  function ensureHudWs() {
+    if (disposed || hudWsOpen || hudWsConnecting || typeof getEngineWsInfo !== 'function') return;
+    const info = getEngineWsInfo();
+    if (!info?.origin) {
+      scheduleHudWsReconnect();
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL('/api/chat/ws', info.origin);
+    } catch {
+      scheduleHudWsReconnect();
+      return;
+    }
+    hudWsConnecting = true;
+    const key = randomBytes(16).toString('base64');
+    const expectedAccept = createHash('sha1').update(`${key}${wsMagicGuid}`).digest('base64');
+    const reqFn = parsed.protocol === 'https:' ? httpsRequest : httpRequest;
+    const req = reqFn(parsed, {
+      method: 'GET',
+      headers: {
+        ...(info.headers || {}),
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': key,
+      },
+    });
+    let upgraded = false;
+    req.on('upgrade', (res, socket, head) => {
+      upgraded = true;
+      hudWsConnecting = false;
+      const accept = String(res.headers['sec-websocket-accept'] || '');
+      if (accept !== expectedAccept) {
+        socket.destroy();
+        scheduleHudWsReconnect();
+        return;
+      }
+      hudWsSocket = socket;
+      hudWsOpen = true;
+      hudWsReconnectAttempt = 0;
+      hudWsLastTrafficMs = Date.now();
+      let buffer = head?.length ? Buffer.from(head) : Buffer.alloc(0);
+      let fragChunks = [];
+
+      const handleText = (raw) => {
+        hudWsLastTrafficMs = Date.now();
+        let msg;
+        try {
+          msg = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (msg.type === 'pong') return;
+        if (!disposed && win && !win.isDestroyed()) {
+          win.webContents.send('nod:hud:stream', {
+            ...msg,
+            mainFocused: Boolean(isMainWindowFocused?.()),
+          });
+        }
+        if (
+          msg.type === 'stream_done' ||
+          msg.type === 'stream_interrupted' ||
+          msg.type === 'user_message'
+        ) {
+          void refreshAndPushMessages();
+        }
+      };
+
+      const drain = () => {
+        while (buffer.length >= 2) {
+          const b0 = buffer[0];
+          const b1 = buffer[1];
+          const fin = (b0 & 0x80) !== 0;
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let len = b1 & 0x7f;
+          let offset = 2;
+          if (len === 126) {
+            if (buffer.length < 4) return;
+            len = buffer.readUInt16BE(2);
+            offset = 4;
+          } else if (len === 127) {
+            if (buffer.length < 10) return;
+            const big = buffer.readBigUInt64BE(2);
+            if (big > BigInt(4 * 1024 * 1024)) {
+              socket.destroy();
+              return;
+            }
+            len = Number(big);
+            offset = 10;
+          }
+          if (masked) offset += 4;
+          if (buffer.length < offset + len) return;
+          const payload = Buffer.from(buffer.subarray(offset, offset + len));
+          if (masked) {
+            const mask = buffer.subarray(offset - 4, offset);
+            for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
+          }
+          buffer = buffer.subarray(offset + len);
+          hudWsLastTrafficMs = Date.now();
+          if (opcode === 0x8) {
+            socket.destroy();
+            return;
+          }
+          if (opcode === 0x9) {
+            try {
+              socket.write(encodeClientWsFrame(0xa, payload));
+            } catch {}
+            continue;
+          }
+          if (opcode === 0xa) continue;
+          if (opcode === 0x1) {
+            if (fin) {
+              handleText(payload.toString('utf8'));
+            } else {
+              fragChunks = [payload];
+            }
+          } else if (opcode === 0x0 && fragChunks.length) {
+            fragChunks.push(payload);
+            if (fin) {
+              const joined = Buffer.concat(fragChunks);
+              fragChunks = [];
+              handleText(joined.toString('utf8'));
+            }
+          }
+        }
+      };
+
+      if (buffer.length) drain();
+      socket.on('data', (chunk) => {
+        buffer = buffer.length ? Buffer.concat([buffer, chunk]) : Buffer.from(chunk);
+        drain();
+      });
+      const onClosed = () => {
+        if (hudWsSocket === socket) {
+          hudWsSocket = null;
+          hudWsOpen = false;
+        }
+        clearInterval(hudWsHeartbeatTimer);
+        hudWsHeartbeatTimer = undefined;
+        scheduleHudWsReconnect();
+      };
+      socket.on('close', onClosed);
+      socket.on('error', onClosed);
+      clearInterval(hudWsHeartbeatTimer);
+      hudWsHeartbeatTimer = setInterval(() => {
+        if (!hudWsOpen || !hudWsSocket || hudWsSocket.destroyed) return;
+        if (Date.now() - hudWsLastTrafficMs > 45_000) {
+          hudWsSocket.destroy();
+          return;
+        }
+        sendHudWs({ type: 'ping' });
+      }, 20_000);
+    });
+    req.on('response', (res) => {
+      res.resume();
+      if (!upgraded) {
+        hudWsConnecting = false;
+        scheduleHudWsReconnect();
+      }
+    });
+    req.on('error', () => {
+      if (!upgraded) {
+        hudWsConnecting = false;
+        scheduleHudWsReconnect();
+      }
+    });
+    req.end();
+  }
+
   async function syncUserAttention(extra = {}) {
+    const payload = {
+      hudOpen: hudMode === 'chat' || hudMode === 'agents',
+      hudFocused,
+      hudMode,
+      window: 'floating_hud',
+      ttlMs: typeof extra.typing === 'boolean' ? 2000 : 90_000,
+      ...extra,
+    };
+    if (sendHudWs({ type: 'typing', ...payload })) return;
     if (typeof engineRequest !== 'function') return;
     try {
       await engineRequest('/api/mcp/typing', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          hudOpen: hudMode === 'chat' || hudMode === 'agents',
-          hudFocused,
-          hudMode,
-          ttlMs: 90_000,
-          ...extra,
-        }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(2500),
       });
     } catch {}
@@ -591,19 +870,28 @@ export function createAgentHud({
       return { ok: true, messages };
     });
 
-    ipcMain.handle('nod:hud:send-message', async (event, text) => {
+    ipcMain.handle('nod:hud:send-message', async (event, input) => {
       assertHudSender(event);
-      const clean = String(text || '').trim();
-      if (!clean || typeof engineRequest !== 'function') return { ok: false };
+      const text = typeof input === 'string' ? input.trim() : String(input?.text || '').trim();
+      const attachmentIds =
+        typeof input === 'object' && input && Array.isArray(input.attachmentIds)
+          ? input.attachmentIds.filter((id) => typeof id === 'string' && id.trim())
+          : [];
+      if ((!text && !attachmentIds.length) || typeof engineRequest !== 'function') {
+        return { ok: false };
+      }
       try {
-        await syncUserAttention({ typing: false });
+        await syncUserAttention({ typing: false, window: 'floating_hud' });
         const res = await engineRequest('/api/messages', {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
             'x-nod-message-origin': 'floating_hud',
           },
-          body: JSON.stringify({ text: clean }),
+          body: JSON.stringify({
+            text,
+            ...(attachmentIds.length ? { attachmentIds } : {}),
+          }),
           signal: AbortSignal.timeout(10_000),
         });
         const messages = await fetchRecentMessages();
@@ -613,11 +901,87 @@ export function createAgentHud({
       }
     });
 
+    ipcMain.handle('nod:hud:upload-file', async (event, input) => {
+      assertHudSender(event);
+      if (typeof engineRequest !== 'function') return { ok: false, error: 'Motor no disponible.' };
+      try {
+        const name = String(input?.name || 'archivo').slice(0, 140);
+        const mimeType = String(input?.mimeType || 'application/octet-stream').slice(0, 120);
+        const b64 = String(input?.base64 || '');
+        if (!b64) return { ok: false, error: 'Archivo vacío.' };
+        const bytes = Buffer.from(b64, 'base64');
+        const form = new FormData();
+        form.append('file', new Blob([bytes], { type: mimeType }), name);
+        const res = await engineRequest('/api/artifacts', {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) return { ok: false, error: 'No se pudo subir el archivo.' };
+        const artifact = await res.json();
+        return { ok: true, artifact };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Error al subir archivo.' };
+      }
+    });
+
+    ipcMain.handle('nod:hud:send-audio', async (event, input) => {
+      assertHudSender(event);
+      if (typeof engineRequest !== 'function') return { ok: false, error: 'Motor no disponible.' };
+      try {
+        const name = String(input?.name || 'nota-de-voz.webm').slice(0, 140);
+        const mimeType = String(input?.mimeType || 'audio/webm').slice(0, 120);
+        const b64 = String(input?.base64 || '');
+        const text = String(input?.text || '').trim();
+        if (!b64) return { ok: false, error: 'Audio vacío.' };
+        await syncUserAttention({ typing: false, window: 'floating_hud' });
+        const bytes = Buffer.from(b64, 'base64');
+        const form = new FormData();
+        form.append('audio', new Blob([bytes], { type: mimeType }), name);
+        if (text) form.append('text', text);
+        const res = await engineRequest('/api/messages/audio', {
+          method: 'POST',
+          headers: { 'x-nod-message-origin': 'floating_hud' },
+          body: form,
+          signal: AbortSignal.timeout(20_000),
+        });
+        const messages = await fetchRecentMessages();
+        return { ok: res.ok, messages };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Error al enviar audio.' };
+      }
+    });
+
+    ipcMain.handle('nod:hud:attachment-data', async (event, id) => {
+      assertHudSender(event);
+      const cleanId = String(id || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(cleanId) || typeof engineRequest !== 'function') {
+        return { ok: false };
+      }
+      try {
+        const res = await engineRequest(`/api/artifacts/${cleanId}`, {
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) return { ok: false };
+        const mimeType = (res.headers.get('content-type') || 'application/octet-stream').split(
+          ';',
+        )[0];
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 6 * 1024 * 1024) return { ok: false };
+        return { ok: true, mimeType, dataUrl: `data:${mimeType};base64,${buf.toString('base64')}` };
+      } catch {
+        return { ok: false };
+      }
+    });
+
     ipcMain.handle('nod:hud:typing', async (event, typing) => {
       assertHudSender(event);
-      if (typeof engineRequest !== 'function') return { ok: false };
       try {
-        await syncUserAttention({ typing: Boolean(typing), ttlMs: 4500 });
+        await syncUserAttention({
+          typing: Boolean(typing),
+          window: 'floating_hud',
+          ttlMs: 2000,
+        });
         return { ok: true };
       } catch {
         return { ok: false };
@@ -868,6 +1232,11 @@ export function createAgentHud({
     win.on('show', () => applyFloatingBehavior(win));
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (event) => event.preventDefault());
+    win.webContents.session.setPermissionRequestHandler((sender, permission, callback) => {
+      callback(
+        Boolean(win && !win.isDestroyed() && sender === win.webContents && permission === 'media'),
+      );
+    });
     win.on('moved', () => {
       void savePosition();
     });
@@ -893,9 +1262,11 @@ export function createAgentHud({
     await pushState(shouldExpand ? { _forceExpand: true } : {});
     onVisibilityChange?.();
 
+    ensureHudWs();
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       if (disposed || !win || win.isDestroyed()) return;
+      ensureHudWs();
       if (hudFocused || hudMode === 'chat') {
         void syncUserAttention();
       }
@@ -904,18 +1275,10 @@ export function createAgentHud({
         lastRaw = raw;
         await pushState();
       }
-      const messages = await fetchRecentMessages();
-      const key = messages.map((m) => `${m.id}:${m.text.length}`).join('|');
-      if (key !== lastMessagesKey) {
-        lastMessagesKey = key;
-        if (!disposed && win && !win.isDestroyed()) {
-          win.webContents.send('nod:hud:messages', {
-            messages,
-            mainFocused: Boolean(isMainWindowFocused?.()),
-          });
-        }
+      if (!hudWsOpen) {
+        await refreshAndPushMessages();
       }
-    }, 2500);
+    }, 5000);
   }
 
   function destroy() {
@@ -927,7 +1290,9 @@ export function createAgentHud({
       hudFocused: false,
       hudMode: 'collapsed',
       typing: false,
+      window: 'floating_hud',
     });
+    closeHudWs();
     clearInterval(pollTimer);
     if (
       spaceSubId !== undefined &&

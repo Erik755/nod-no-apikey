@@ -1,4 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -39,6 +41,7 @@ import type {
   McpInstructionResult,
   McpLocalFileInput,
   McpLocalFileResult,
+  McpMessageAttachment,
   McpMessageLifecycleState,
   McpMessageOrigin,
   McpMessageSummary,
@@ -66,11 +69,13 @@ import type { DesktopControl } from '../ports/desktop.ts';
 import type { Bot } from '../shared/bots.ts';
 import type { Configuration, Task } from '../shared/contracts.ts';
 import {
+  authorizeWebSocketUpgrade,
   getAuthenticatedAgent,
   listAllKnownTokensSync,
   readAgentTokensSync,
   rotateAgentToken,
 } from './access.ts';
+import { acceptWebSocketUpgrade, type RealtimeWsClient } from './realtime-ws.ts';
 import { systemShortcut } from './computer-use.ts';
 import {
   dataRoot as defaultDataRoot,
@@ -96,6 +101,7 @@ export type McpErrorCode =
   | 'owner_approval_required'
   | 'blocked_app'
   | 'user_busy'
+  | 'stream_interrupted'
   | 'too_many_uploads'
   | 'invalid_request'
   | 'internal_error';
@@ -1313,14 +1319,61 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       await execFileAsync('/usr/bin/open', ['--', url], { timeout: 10_000 });
     });
   let humanTypingUntilMs = 0;
+  let typingWindowState: McpMessageOrigin | null = null;
+  let typingExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   let hudFocusedState = false;
   let hudFocusedUntilMs = 0;
   let hudModeState: McpHudMode = 'collapsed';
   let hudStateUpdatedAt = new Date(nowFn()).toISOString();
 
+  type ActiveExternalStream = {
+    streamId: string;
+    agentId: string;
+    replyToMessageId?: string;
+    startedAtMs: number;
+    firstDeltaAtMs?: number;
+    text: string;
+    state: 'thinking' | 'writing';
+  };
+  let activeExternalStream: ActiveExternalStream | null = null;
+  const cancelledStreamIds = new Set<string>();
+  const interruptedMessageIds = new Set<string>();
+  const agentWsClients = new Map<
+    string,
+    {
+      client: RealtimeWsClient;
+      agentKey: string;
+      callerName: string;
+      authenticatedAgentId?: string;
+    }
+  >();
+  const chatWsClients = new Set<RealtimeWsClient>();
+  let wsUpgradeCleanup: (() => void) | undefined;
+
+  function broadcastChatWs(payload: Record<string, unknown>) {
+    for (const client of chatWsClients) {
+      if (!client.isOpen) {
+        chatWsClients.delete(client);
+        continue;
+      }
+      client.sendJson(payload);
+    }
+  }
+
+  function broadcastAgentWs(payload: Record<string, unknown>) {
+    for (const [key, entry] of agentWsClients.entries()) {
+      if (!entry.client.isOpen) {
+        agentWsClients.delete(key);
+        continue;
+      }
+      entry.client.sendJson(payload);
+    }
+  }
+
   function getUserAttentionState(): McpUserAttentionState {
     const now = nowFn();
     const typing = now < humanTypingUntilMs;
+    const typingWindow = typing ? typingWindowState : null;
     const hudFocused = hudFocusedState && now < hudFocusedUntilMs;
     const hudOpen = hudModeState === 'chat' || hudModeState === 'agents';
     const busy = typing || hudFocused || hudModeState === 'chat';
@@ -1329,12 +1382,84 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       status,
       busy,
       avoidFocusSteal: busy,
+      user_typing: typing,
       typing,
+      typing_window: typingWindow,
       hudOpen,
       hudFocused,
       hudMode: hudModeState,
       updatedAt: hudStateUpdatedAt,
     };
+  }
+
+  function broadcastUserAttentionState() {
+    const userAttention = getUserAttentionState();
+    const payload = {
+      type: 'user_state',
+      user_typing: userAttention.user_typing,
+      typing_window: userAttention.typing_window,
+      userAttention,
+    };
+    broadcastChatWs(payload);
+    broadcastAgentWs(payload);
+  }
+
+  function updateUserAttention(input: {
+    typing?: boolean;
+    ttlMs?: number;
+    window?: McpMessageOrigin;
+    hudOpen?: boolean;
+    hudFocused?: boolean;
+    hudMode?: McpHudMode;
+  }) {
+    const now = nowFn();
+    if (typeof input.typing === 'boolean') {
+      if (typingExpiryTimer) {
+        clearTimeout(typingExpiryTimer);
+        typingExpiryTimer = undefined;
+      }
+      if (input.typing) {
+        const effectiveTtl = input.ttlMs ?? 2000;
+        humanTypingUntilMs = now + effectiveTtl;
+        typingWindowState =
+          input.window ?? (input.hudFocused || hudFocusedState ? 'floating_hud' : 'nod_window');
+        typingExpiryTimer = setTimeout(
+          () => {
+            typingExpiryTimer = undefined;
+            if (nowFn() >= humanTypingUntilMs) {
+              humanTypingUntilMs = 0;
+              typingWindowState = null;
+              hudStateUpdatedAt = new Date(nowFn()).toISOString();
+              broadcastUserAttentionState();
+            }
+          },
+          Math.min(effectiveTtl + 25, 10_000),
+        );
+        typingExpiryTimer.unref?.();
+      } else {
+        humanTypingUntilMs = 0;
+        typingWindowState = null;
+      }
+    }
+    if (input.hudMode !== undefined) {
+      hudModeState = input.hudMode;
+    } else if (typeof input.hudOpen === 'boolean') {
+      hudModeState = input.hudOpen
+        ? hudModeState === 'collapsed'
+          ? 'agents'
+          : hudModeState
+        : 'collapsed';
+    }
+    if (typeof input.hudFocused === 'boolean') {
+      hudFocusedState = input.hudFocused;
+      hudFocusedUntilMs = input.hudFocused ? now + (input.ttlMs ?? 90_000) : 0;
+    } else if (hudModeState === 'collapsed') {
+      hudFocusedState = false;
+      hudFocusedUntilMs = 0;
+    }
+    hudStateUpdatedAt = new Date(now).toISOString();
+    broadcastUserAttentionState();
+    return getUserAttentionState();
   }
 
   async function waitForHumanTypingToFinish() {
@@ -1421,6 +1546,64 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       if (oldest) messageOrigins.delete(oldest);
     }
     scheduleOriginsPersist();
+  }
+
+  const inboxAttachmentsDir = join(seqRootDir, 'inbox-attachments');
+
+  async function resolveAttachmentsWithPaths(rawList: unknown): Promise<McpMessageAttachment[]> {
+    if (!Array.isArray(rawList) || !rawList.length) return [];
+    const results: McpMessageAttachment[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.id === 'string' && obj.id ? obj.id : '';
+      const name = typeof obj.name === 'string' && obj.name ? obj.name : 'attachment';
+      const mimeType =
+        typeof obj.mimeType === 'string' && obj.mimeType
+          ? obj.mimeType
+          : typeof obj.mime_type === 'string' && obj.mime_type
+            ? obj.mime_type
+            : 'application/octet-stream';
+      const size = typeof obj.size === 'number' ? obj.size : undefined;
+      let localPath: string | undefined;
+      if (id) {
+        const safeName = name.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'file';
+        const mirrorPath = join(inboxAttachmentsDir, `${id}-${safeName}`);
+        const existsMirror = await stat(mirrorPath)
+          .then((info) => info.isFile())
+          .catch(() => false);
+        if (existsMirror) {
+          localPath = mirrorPath;
+        } else {
+          const artifactRow = await db
+            .query<{ storage_path: string }>(
+              'SELECT storage_path FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NULL LIMIT 1',
+              [id, owner],
+            )
+            .catch(() => ({ rows: [] }));
+          const srcPath = artifactRow.rows[0]?.storage_path;
+          if (srcPath) {
+            try {
+              const bytes = await readFile(srcPath);
+              await mkdir(inboxAttachmentsDir, { recursive: true, mode: 0o700 });
+              await writeFile(mirrorPath, bytes, { mode: 0o600 });
+              localPath = mirrorPath;
+            } catch {
+              localPath = srcPath;
+            }
+          }
+        }
+      }
+      results.push({
+        id: id || randomUUID(),
+        name,
+        mimeType,
+        ...(size !== undefined ? { size } : {}),
+        ...(localPath ? { localPath } : {}),
+        ...(id ? { url: `/api/instinct/attachment/${id}` } : {}),
+      });
+    }
+    return results;
   }
 
   const seqStateFile = join(seqRootDir, 'mcp-seq.json');
@@ -2222,12 +2405,13 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             id: string;
             role: string;
             text: string;
+            attachments: unknown;
             turn_id: string | null;
             bot_id: string | null;
             bot_name: string | null;
             created_at: Date | string;
           }>(
-            `SELECT m.id,m.role,m.text,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
+            `SELECT m.id,m.role,m.text,m.attachments,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
              FROM messages m
              LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id
              WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
@@ -2239,12 +2423,13 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             id: string;
             role: string;
             text: string;
+            attachments: unknown;
             turn_id: string | null;
             bot_id: string | null;
             bot_name: string | null;
             created_at: Date | string;
           }>(
-            `SELECT m.id,m.role,m.text,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
+            `SELECT m.id,m.role,m.text,m.attachments,m.turn_id,m.bot_id,b.name AS bot_name,m.created_at
              FROM messages m
              LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id
              WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
@@ -2255,11 +2440,13 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       const resolvedThreadId = filterAll
         ? thread.id
         : agentThreadId(thread.id, target?.botId ?? null);
-      return {
-        threadId: resolvedThreadId,
-        messages: result.rows.reverse().map((row) => {
+      const orderedRows = result.rows.reverse();
+      const messages = await Promise.all(
+        orderedRows.map(async (row) => {
           const rowAgentId = row.bot_id ?? defaultAgentId;
           const statusInfo = getMessageStatus(row.id, row.role);
+          const origin = messageOrigins.get(row.id) ?? ('nod_window' as const);
+          const attachments = await resolveAttachmentsWithPaths(row.attachments);
           return {
             id: row.id,
             seq: assignMessageSeq(rowAgentId, row.id),
@@ -2272,14 +2459,25 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             agentName: row.bot_name ?? defaultAgentName,
             ...(row.role === 'user'
               ? {
-                  origin: messageOrigins.get(row.id) ?? ('nod_window' as const),
-                  fromFloatingHud: messageOrigins.get(row.id) === 'floating_hud',
+                  origin,
+                  windowLabel: (origin === 'floating_hud'
+                    ? 'ventana_flotante'
+                    : 'ventana_principal') as 'ventana_flotante' | 'ventana_principal',
+                  fromFloatingHud: origin === 'floating_hud',
                 }
               : {}),
+            ...(row.role === 'assistant' && interruptedMessageIds.has(row.id)
+              ? { interrupted: true }
+              : {}),
+            ...(attachments.length ? { attachments } : {}),
             ...(statusInfo ? { status: statusInfo.status, claimedBy: statusInfo.claimedBy } : {}),
             createdAt: iso(row.created_at),
           };
         }),
+      );
+      return {
+        threadId: resolvedThreadId,
+        messages,
       };
     },
 
@@ -2532,7 +2730,32 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             claimedBy: ctrl.activeName ?? undefined,
           });
         }
+        if (
+          activeExternalStream &&
+          (!input.replyToMessageId ||
+            !activeExternalStream.replyToMessageId ||
+            activeExternalStream.replyToMessageId === input.replyToMessageId)
+        ) {
+          activeExternalStream = null;
+        }
         refresh();
+        const doneAt = new Date(nowFn()).toISOString();
+        broadcastChatWs({
+          type: 'stream_done',
+          messageId,
+          threadId: resolvedThreadId,
+          agentId: target.agentId,
+          agentName: target.agentName,
+          ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+          text: input.text,
+          createdAt: doneAt,
+        });
+        broadcastChatWs({
+          type: 'agent_status',
+          status: 'idle',
+          agentId: target.agentId,
+          at: doneAt,
+        });
         return {
           ok: true,
           published: true,
@@ -4286,39 +4509,309 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     );
   }
 
+  async function interruptActiveStream(reason: string): Promise<{
+    streamId: string;
+    interruptedMessageId: string | null;
+  } | null> {
+    if (!activeExternalStream) return null;
+    const prev = activeExternalStream;
+    activeExternalStream = null;
+    cancelledStreamIds.add(prev.streamId);
+    if (cancelledStreamIds.size > 500) {
+      const oldest = cancelledStreamIds.values().next().value;
+      if (oldest) cancelledStreamIds.delete(oldest);
+    }
+    const at = new Date(nowFn()).toISOString();
+    let interruptedMessageId: string | null = null;
+    const partial = prev.text.trim();
+    if (partial) {
+      try {
+        const thread = await activeThread(db, owner);
+        const target = await resolveAgentTarget(prev.agentId).catch(() => ({
+          botId: null,
+          agentId: defaultAgentId,
+          agentName: defaultAgentName,
+        }));
+        const messageId = randomUUID();
+        const markedText = `${partial}\n\n_(Respuesta interrumpida)_`;
+        await db.query(
+          "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,attachments,reply_to_message_id,bot_id,created_at) VALUES($1,$2,$3,NULL,'assistant',$4,'[]'::jsonb,$5,$6,clock_timestamp())",
+          [messageId, owner, thread.id, markedText, prev.replyToMessageId ?? null, target.botId],
+        );
+        interruptedMessageIds.add(messageId);
+        if (interruptedMessageIds.size > 1000) {
+          const oldest = interruptedMessageIds.values().next().value;
+          if (oldest) interruptedMessageIds.delete(oldest);
+        }
+        assignMessageSeq(target.agentId, messageId);
+        interruptedMessageId = messageId;
+        refresh();
+      } catch {}
+    }
+    broadcastChatWs({
+      type: 'stream_interrupted',
+      streamId: prev.streamId,
+      agentId: prev.agentId,
+      ...(prev.replyToMessageId ? { replyToMessageId: prev.replyToMessageId } : {}),
+      text: partial,
+      interruptedMessageId,
+      reason,
+      at,
+    });
+    broadcastChatWs({
+      type: 'agent_status',
+      status: 'idle',
+      agentId: prev.agentId,
+      at,
+    });
+    broadcastAgentWs({
+      type: 'interrupt',
+      streamId: prev.streamId,
+      agentId: prev.agentId,
+      ...(prev.replyToMessageId ? { replyToMessageId: prev.replyToMessageId } : {}),
+      reason,
+      at,
+    });
+    return { streamId: prev.streamId, interruptedMessageId };
+  }
+
+  function startExternalStream(input: {
+    streamId?: string;
+    agentId?: string;
+    replyToMessageId?: string;
+  }) {
+    const streamId = input.streamId?.trim() || activeExternalStream?.streamId || randomUUID();
+    if (cancelledStreamIds.has(streamId)) {
+      throw new McpApiError(
+        'stream_interrupted',
+        'Stream was interrupted by a newer user message.',
+      );
+    }
+    const now = nowFn();
+    const agentId = input.agentId?.trim() || activeExternalStream?.agentId || defaultAgentId;
+    if (!activeExternalStream || activeExternalStream.streamId !== streamId) {
+      activeExternalStream = {
+        streamId,
+        agentId,
+        replyToMessageId: input.replyToMessageId,
+        startedAtMs: now,
+        text: '',
+        state: 'thinking',
+      };
+    }
+    broadcastChatWs({
+      type: 'agent_status',
+      status: activeExternalStream.state,
+      streamId: activeExternalStream.streamId,
+      agentId: activeExternalStream.agentId,
+      ...(activeExternalStream.replyToMessageId
+        ? { replyToMessageId: activeExternalStream.replyToMessageId }
+        : {}),
+      at: new Date(now).toISOString(),
+    });
+    return {
+      ok: true,
+      streamId: activeExternalStream.streamId,
+      state: activeExternalStream.state,
+    };
+  }
+
+  function appendExternalStreamDelta(input: {
+    streamId?: string;
+    agentId?: string;
+    replyToMessageId?: string;
+    delta: string;
+  }) {
+    if (input.streamId && cancelledStreamIds.has(input.streamId)) {
+      throw new McpApiError(
+        'stream_interrupted',
+        'Stream was interrupted by a newer user message.',
+      );
+    }
+    const now = nowFn();
+    if (
+      activeExternalStream &&
+      input.streamId &&
+      activeExternalStream.streamId !== input.streamId &&
+      activeExternalStream.replyToMessageId &&
+      input.replyToMessageId &&
+      activeExternalStream.replyToMessageId !== input.replyToMessageId
+    ) {
+      throw new McpApiError('stream_interrupted', 'Stream was replaced by a newer user message.');
+    }
+    if (
+      !activeExternalStream ||
+      (input.streamId && activeExternalStream.streamId !== input.streamId)
+    ) {
+      activeExternalStream = {
+        streamId: input.streamId?.trim() || randomUUID(),
+        agentId: input.agentId?.trim() || defaultAgentId,
+        replyToMessageId: input.replyToMessageId,
+        startedAtMs: now,
+        text: '',
+        state: 'writing',
+      };
+    }
+    if (!activeExternalStream.firstDeltaAtMs) {
+      activeExternalStream.firstDeltaAtMs = now;
+    }
+    activeExternalStream.state = 'writing';
+    activeExternalStream.text += input.delta;
+    const at = new Date(now).toISOString();
+    broadcastChatWs({
+      type: 'agent_status',
+      status: 'writing',
+      streamId: activeExternalStream.streamId,
+      agentId: activeExternalStream.agentId,
+      ...(activeExternalStream.replyToMessageId
+        ? { replyToMessageId: activeExternalStream.replyToMessageId }
+        : {}),
+      at,
+    });
+    broadcastChatWs({
+      type: 'stream_delta',
+      streamId: activeExternalStream.streamId,
+      agentId: activeExternalStream.agentId,
+      ...(activeExternalStream.replyToMessageId
+        ? { replyToMessageId: activeExternalStream.replyToMessageId }
+        : {}),
+      delta: input.delta,
+      text: activeExternalStream.text,
+      startedAtMs: activeExternalStream.startedAtMs,
+      firstDeltaAtMs: activeExternalStream.firstDeltaAtMs,
+      at,
+    });
+    return {
+      ok: true,
+      streamId: activeExternalStream.streamId,
+      length: activeExternalStream.text.length,
+    };
+  }
+
+  async function finishExternalStream(input: {
+    streamId?: string;
+    text?: string;
+    agentId?: string;
+    botId?: string;
+    replyToMessageId?: string;
+  }) {
+    if (input.streamId && cancelledStreamIds.has(input.streamId)) {
+      throw new McpApiError(
+        'stream_interrupted',
+        'Stream was interrupted by a newer user message.',
+      );
+    }
+    const current = activeExternalStream;
+    const finalText = (input.text ?? current?.text ?? '').trim();
+    const replyToMessageId = input.replyToMessageId ?? current?.replyToMessageId;
+    const agentId = input.agentId ?? current?.agentId;
+    activeExternalStream = null;
+    if (!finalText) {
+      broadcastChatWs({
+        type: 'agent_status',
+        status: 'idle',
+        agentId: agentId ?? defaultAgentId,
+        at: new Date(nowFn()).toISOString(),
+      });
+      return { ok: true, published: false };
+    }
+    return handlers.postReply({
+      text: finalText,
+      ...(agentId ? { agentId } : {}),
+      ...(input.botId ? { botId: input.botId } : {}),
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+    });
+  }
+
   async function forwardOwnerMessage(input: {
     threadId: string;
     messageId: string;
     text: string;
     botId?: string;
     origin?: McpMessageOrigin;
-    attachments?: Array<{ name: string; mimeType: string }>;
+    attachments?: Array<{ id?: string; name: string; mimeType: string; size?: number }>;
   }) {
-    if (input.origin) recordMessageOrigin(input.messageId, input.origin);
-    const relay = await readRelaySettings();
-    const targets = resolveRelayTargets(relay);
-    if (!relay.enabled || !targets.length) return;
-    const text = input.text.trim();
-    if (!text) return;
-    const nowIso = new Date().toISOString();
+    const resolvedOrigin: McpMessageOrigin = input.origin ?? 'nod_window';
+    recordMessageOrigin(input.messageId, resolvedOrigin);
+    await interruptActiveStream('new_user_message');
+    const nowMs = nowFn();
+    const nowIso = new Date(nowMs).toISOString();
     const agent = await resolveAgentTarget(undefined, input.botId).catch(() => ({
       botId: input.botId ?? null,
       agentId: input.botId ?? defaultAgentId,
       agentName: defaultAgentName,
     }));
+    const seq = assignMessageSeq(agent.agentId, input.messageId);
+    const windowLabel =
+      resolvedOrigin === 'floating_hud' ? 'ventana_flotante' : 'ventana_principal';
+    const attachments = await resolveAttachmentsWithPaths(input.attachments ?? []);
+    const text = input.text.trim();
+    const streamId = randomUUID();
+    activeExternalStream = {
+      streamId,
+      agentId: agent.agentId,
+      replyToMessageId: input.messageId,
+      startedAtMs: nowMs,
+      text: '',
+      state: 'thinking',
+    };
+    broadcastChatWs({
+      type: 'user_message',
+      messageId: input.messageId,
+      seq,
+      threadId: agentThreadId(input.threadId, agent.botId),
+      agentId: agent.agentId,
+      agentName: agent.agentName,
+      text,
+      origin: resolvedOrigin,
+      windowLabel,
+      fromFloatingHud: resolvedOrigin === 'floating_hud',
+      ...(attachments.length ? { attachments } : {}),
+      createdAt: nowIso,
+    });
+    broadcastChatWs({
+      type: 'agent_status',
+      status: 'thinking',
+      streamId,
+      agentId: agent.agentId,
+      replyToMessageId: input.messageId,
+      at: nowIso,
+    });
+    broadcastAgentWs({
+      type: 'message',
+      streamId,
+      messageId: input.messageId,
+      seq,
+      threadId: agentThreadId(input.threadId, agent.botId),
+      agentId: agent.agentId,
+      agentName: agent.agentName,
+      text,
+      origin: resolvedOrigin,
+      windowLabel,
+      fromFloatingHud: resolvedOrigin === 'floating_hud',
+      ...(attachments.length ? { attachments } : {}),
+      createdAt: nowIso,
+    });
+    const relay = await readRelaySettings();
+    const targets = resolveRelayTargets(relay);
+    if (!relay.enabled || !targets.length) return;
+    if (!text && !attachments.length) return;
     const info = await buildInfo();
-    const origin = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
-    const apiBase = origin ? `${origin}/api/instinct` : '';
-    const windowLabel = input.origin === 'floating_hud' ? 'ventana_flotante' : 'ventana_principal';
+    const originUrl = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
+    const apiBase = originUrl ? `${originUrl}/api/instinct` : '';
+    const attachmentLines = attachments.map(
+      (item) => `- ${item.name} (${item.mimeType})${item.localPath ? ` -> ${item.localPath}` : ''}`,
+    );
     const lines = [
       'Origen: nod_app',
       `Ventana: ${windowLabel}`,
       `Agente: ${agent.agentName} (${agent.agentId})`,
       `Hora: ${nowIso}`,
       ...(apiBase ? [`URL base: ${apiBase}`] : []),
+      ...(attachmentLines.length ? ['', 'Adjuntos:', ...attachmentLines] : []),
       '',
       'Mensaje:',
-      text,
+      text || '[Adjunto enviado]',
     ];
     await dispatchRelayTargets({
       targets,
@@ -4466,38 +4959,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       const body = z
         .object({
           typing: z.boolean().optional(),
-          ttlMs: z.number().int().min(500).max(120_000).optional(),
+          ttlMs: z.number().int().min(200).max(120_000).optional(),
+          window: z.enum(['nod_window', 'floating_hud']).optional(),
           hudOpen: z.boolean().optional(),
           hudFocused: z.boolean().optional(),
           hudMode: z.enum(['collapsed', 'preview', 'agents', 'chat']).optional(),
         })
         .strict()
         .parse(request.body ?? {});
-      const now = nowFn();
-      if (typeof body.typing === 'boolean') {
-        humanTypingUntilMs = body.typing ? now + (body.ttlMs ?? 4500) : 0;
-      }
-      if (body.hudMode !== undefined) {
-        hudModeState = body.hudMode;
-      } else if (typeof body.hudOpen === 'boolean') {
-        hudModeState = body.hudOpen
-          ? hudModeState === 'collapsed'
-            ? 'agents'
-            : hudModeState
-          : 'collapsed';
-      }
-      if (typeof body.hudFocused === 'boolean') {
-        hudFocusedState = body.hudFocused;
-        hudFocusedUntilMs = body.hudFocused ? now + (body.ttlMs ?? 90_000) : 0;
-      } else if (hudModeState === 'collapsed') {
-        hudFocusedState = false;
-        hudFocusedUntilMs = 0;
-      }
-      hudStateUpdatedAt = new Date(now).toISOString();
+      const userAttention = updateUserAttention(body);
       return {
         ok: true,
         lockedUntilMs: humanTypingUntilMs,
-        userAttention: getUserAttentionState(),
+        user_typing: userAttention.user_typing,
+        typing_window: userAttention.typing_window,
+        userAttention,
       };
     });
     app.get('/api/mcp/tunnel-health', async () => {
@@ -4884,6 +5360,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             ...status.capabilities,
             directMacFiles: true,
           },
+          user_typing: (status.userAttention ?? getUserAttentionState()).user_typing,
+          typing_window: (status.userAttention ?? getUserAttentionState()).typing_window,
           userAttention: status.userAttention ?? getUserAttentionState(),
           workspaceState: status.capabilities.directWorkspace ? 'ready' : 'starting',
           threadId: status.threadId,
@@ -5116,6 +5594,128 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       },
       { requireConnected: true, mutating: true },
     );
+
+    registerInstinctRoute(
+      '/stream/start',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              streamId: z.string().max(100).optional(),
+              agentId: z.string().max(100).optional(),
+              replyToMessageId: z.uuid().optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Invalid stream start parameters.',
+            };
+          }
+          return startExternalStream(parsed.data);
+        } catch (error) {
+          return toStructuredError(error, 'Could not start stream.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/stream/delta',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              streamId: z.string().max(100).optional(),
+              agentId: z.string().max(100).optional(),
+              replyToMessageId: z.uuid().optional(),
+              delta: z.string().min(1).max(16_000),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide a non-empty delta string.',
+            };
+          }
+          return appendExternalStreamDelta(parsed.data);
+        } catch (error) {
+          return toStructuredError(error, 'Could not append stream delta.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctRoute(
+      '/stream/done',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              streamId: z.string().max(100).optional(),
+              text: z.string().max(32_000).optional(),
+              agentId: z.string().max(100).optional(),
+              botId: z.uuid().optional(),
+              replyToMessageId: z.uuid().optional(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Invalid stream done parameters.',
+            };
+          }
+          return await finishExternalStream(parsed.data);
+        } catch (error) {
+          return toStructuredError(error, 'Could not finalize stream.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
+
+    registerInstinctGet('/attachment/:id', async (request, reply) => {
+      try {
+        const params = z.object({ id: z.uuid() }).safeParse(request.params);
+        if (!params.success) {
+          return reply.code(400).send({
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid attachment id.',
+          });
+        }
+        const row = await db.query<{ name: string; mime_type: string; storage_path: string }>(
+          'SELECT name,mime_type,storage_path FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NULL LIMIT 1',
+          [params.data.id, owner],
+        );
+        const artifact = row.rows[0];
+        if (!artifact) {
+          return reply.code(404).send({
+            ok: false,
+            error: 'not_found',
+            message: 'Attachment not found.',
+          });
+        }
+        const data = await readFile(artifact.storage_path).catch(() => undefined);
+        if (!data) {
+          return reply.code(404).send({
+            ok: false,
+            error: 'not_found',
+            message: 'Attachment file is missing on disk.',
+          });
+        }
+        const safeName = artifact.name.replace(/["\\\r\n]+/g, '_');
+        reply
+          .header('content-type', artifact.mime_type || 'application/octet-stream')
+          .header('content-disposition', `inline; filename="${safeName}"`)
+          .header('cache-control', 'private, no-store');
+        return reply.send(data);
+      } catch (error) {
+        return toStructuredError(error, 'Could not read attachment.');
+      }
+    });
 
     registerInstinctRoute(
       '/delete-message',
@@ -6596,6 +7196,281 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         }
       },
     });
+
+    const onUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+      const rawUrl = request.url ?? '';
+      const pathOnly = rawUrl.split('?')[0] ?? '';
+      const isAgentWs = pathOnly === '/api/instinct/ws';
+      const isChatWs = pathOnly === '/api/chat/ws';
+      if (!isAgentWs && !isChatWs) return;
+      void (async () => {
+        const auth = await authorizeWebSocketUpgrade(app, request, isAgentWs ? 'agent' : 'owner');
+        if (!auth.ok) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const ws = acceptWebSocketUpgrade(request, socket, head, randomUUID());
+        if (!ws) return;
+        if (isChatWs) {
+          chatWsClients.add(ws);
+          const userAttention = getUserAttentionState();
+          ws.sendJson({
+            type: 'hello',
+            channel: 'chat',
+            user_typing: userAttention.user_typing,
+            typing_window: userAttention.typing_window,
+            userAttention,
+            activeStream: activeExternalStream
+              ? {
+                  streamId: activeExternalStream.streamId,
+                  agentId: activeExternalStream.agentId,
+                  replyToMessageId: activeExternalStream.replyToMessageId,
+                  state: activeExternalStream.state,
+                  text: activeExternalStream.text,
+                  startedAtMs: activeExternalStream.startedAtMs,
+                }
+              : null,
+          });
+          ws.onMessage((raw) => {
+            try {
+              const msg = JSON.parse(raw) as Record<string, unknown>;
+              if (msg.type === 'ping') {
+                ws.sendJson({ type: 'pong', at: new Date(nowFn()).toISOString() });
+                return;
+              }
+              if (msg.type === 'typing') {
+                const win =
+                  msg.window === 'floating_hud' || msg.window === 'nod_window'
+                    ? msg.window
+                    : undefined;
+                const ttlMs =
+                  typeof msg.ttlMs === 'number' && msg.ttlMs >= 200 && msg.ttlMs <= 120_000
+                    ? Math.round(msg.ttlMs)
+                    : 2000;
+                updateUserAttention({
+                  ...(typeof msg.typing === 'boolean' ? { typing: msg.typing } : {}),
+                  ...(win ? { window: win } : {}),
+                  ttlMs,
+                  ...(typeof msg.hudOpen === 'boolean' ? { hudOpen: msg.hudOpen } : {}),
+                  ...(typeof msg.hudFocused === 'boolean' ? { hudFocused: msg.hudFocused } : {}),
+                  ...(msg.hudMode === 'collapsed' ||
+                  msg.hudMode === 'preview' ||
+                  msg.hudMode === 'agents' ||
+                  msg.hudMode === 'chat'
+                    ? { hudMode: msg.hudMode }
+                    : {}),
+                });
+                return;
+              }
+              if (msg.type === 'interrupt') {
+                void interruptActiveStream('user_cancelled');
+              }
+            } catch {}
+          });
+          ws.onClose(() => {
+            chatWsClients.delete(ws);
+          });
+          return;
+        }
+        const headerAgent =
+          typeof request.headers['x-agent-name'] === 'string'
+            ? request.headers['x-agent-name'].trim()
+            : typeof request.headers['x-controller-name'] === 'string'
+              ? request.headers['x-controller-name'].trim()
+              : '';
+        const callerName = auth.agentName || headerAgent || 'instinct';
+        const agentKey = controllerSlug(auth.agentId || callerName || 'instinct');
+        const previous = agentWsClients.get(agentKey);
+        if (previous && previous.client !== ws) {
+          previous.client.close(4000, 'replaced_by_new_session');
+        }
+        agentWsClients.set(agentKey, {
+          client: ws,
+          agentKey,
+          callerName,
+          authenticatedAgentId: auth.agentId,
+        });
+        const ctrl = await readControllerState().catch(() => undefined);
+        if (ctrl) {
+          const access = evaluateControllerAccess('instinct', callerName, ctrl);
+          if (access.allowed) touchControllerHeartbeat(ctrl, callerName);
+        }
+        const userAttention = getUserAttentionState();
+        ws.sendJson({
+          type: 'hello',
+          channel: 'agent',
+          agentKey,
+          callerName,
+          activeController: ctrl
+            ? { connected: ctrl.connected, id: ctrl.activeId, name: ctrl.activeName }
+            : null,
+          user_typing: userAttention.user_typing,
+          typing_window: userAttention.typing_window,
+          userAttention,
+        });
+        ws.onMessage((raw) => {
+          void (async () => {
+            let msg: Record<string, unknown>;
+            try {
+              msg = JSON.parse(raw) as Record<string, unknown>;
+            } catch {
+              ws.sendJson({ ok: false, error: 'invalid_request', message: 'Invalid JSON frame.' });
+              return;
+            }
+            const reqId = typeof msg.id === 'string' ? msg.id : undefined;
+            if (msg.type === 'ping') {
+              const latestCtrl = await readControllerState().catch(() => undefined);
+              if (latestCtrl) {
+                const access = evaluateControllerAccess('instinct', callerName, latestCtrl);
+                if (access.allowed) touchControllerHeartbeat(latestCtrl, callerName);
+              }
+              ws.sendJson({
+                type: 'pong',
+                ...(reqId ? { id: reqId } : {}),
+                at: new Date(nowFn()).toISOString(),
+              });
+              return;
+            }
+            if (msg.type === 'user_state') {
+              const ua = getUserAttentionState();
+              ws.sendJson({
+                type: 'user_state',
+                ...(reqId ? { id: reqId } : {}),
+                user_typing: ua.user_typing,
+                typing_window: ua.typing_window,
+                userAttention: ua,
+              });
+              return;
+            }
+            const latestCtrl = await readControllerState();
+            const access = evaluateControllerAccess('instinct', callerName, latestCtrl);
+            if (!access.allowed) {
+              ws.sendJson({
+                type: 'error',
+                ...(reqId ? { id: reqId } : {}),
+                ok: false,
+                error: 'controller_not_active',
+                message: access.reason ?? 'Controller is not active in Nod HUD.',
+                activeController: {
+                  connected: access.connected,
+                  id: access.activeId,
+                  name: access.activeName,
+                },
+              });
+              return;
+            }
+            touchControllerHeartbeat(latestCtrl, callerName);
+            const ctx: McpRequestContext = {
+              channel: 'instinct',
+              route: `/api/instinct/ws:${String(msg.type ?? '')}`,
+              method: 'WS',
+              callerName,
+              authenticatedAgentId: auth.agentId,
+            };
+            await requestContext.run(ctx, async () => {
+              try {
+                if (msg.type === 'heartbeat') {
+                  ws.sendJson({
+                    type: 'heartbeat_ack',
+                    ...(reqId ? { id: reqId } : {}),
+                    ok: true,
+                    at: new Date(nowFn()).toISOString(),
+                  });
+                  return;
+                }
+                if (msg.type === 'stream_start') {
+                  const res = startExternalStream({
+                    ...(typeof msg.streamId === 'string' ? { streamId: msg.streamId } : {}),
+                    ...(typeof msg.agentId === 'string' ? { agentId: msg.agentId } : {}),
+                    ...(typeof msg.replyToMessageId === 'string'
+                      ? { replyToMessageId: msg.replyToMessageId }
+                      : {}),
+                  });
+                  ws.sendJson({ type: 'ack', ...(reqId ? { id: reqId } : {}), ...res });
+                  return;
+                }
+                if (msg.type === 'delta' || msg.type === 'stream_delta') {
+                  const delta = typeof msg.delta === 'string' ? msg.delta : '';
+                  if (!delta) {
+                    ws.sendJson({
+                      type: 'error',
+                      ...(reqId ? { id: reqId } : {}),
+                      ok: false,
+                      error: 'invalid_request',
+                      message: 'Provide a non-empty delta string.',
+                    });
+                    return;
+                  }
+                  const res = appendExternalStreamDelta({
+                    ...(typeof msg.streamId === 'string' ? { streamId: msg.streamId } : {}),
+                    ...(typeof msg.agentId === 'string' ? { agentId: msg.agentId } : {}),
+                    ...(typeof msg.replyToMessageId === 'string'
+                      ? { replyToMessageId: msg.replyToMessageId }
+                      : {}),
+                    delta,
+                  });
+                  ws.sendJson({ type: 'ack', ...(reqId ? { id: reqId } : {}), ...res });
+                  return;
+                }
+                if (msg.type === 'done' || msg.type === 'stream_done') {
+                  const res = await finishExternalStream({
+                    ...(typeof msg.streamId === 'string' ? { streamId: msg.streamId } : {}),
+                    ...(typeof msg.text === 'string' ? { text: msg.text } : {}),
+                    ...(typeof msg.agentId === 'string' ? { agentId: msg.agentId } : {}),
+                    ...(typeof msg.botId === 'string' ? { botId: msg.botId } : {}),
+                    ...(typeof msg.replyToMessageId === 'string'
+                      ? { replyToMessageId: msg.replyToMessageId }
+                      : {}),
+                  });
+                  ws.sendJson({ type: 'ack', ...(reqId ? { id: reqId } : {}), ...res });
+                  return;
+                }
+                if (msg.type === 'reply') {
+                  const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+                  if (!text) {
+                    ws.sendJson({
+                      type: 'error',
+                      ...(reqId ? { id: reqId } : {}),
+                      ok: false,
+                      error: 'invalid_request',
+                      message: 'Provide a non-empty text field.',
+                    });
+                    return;
+                  }
+                  const res = await handlers.postReply({
+                    text,
+                    ...(typeof msg.agentId === 'string' ? { agentId: msg.agentId } : {}),
+                    ...(typeof msg.botId === 'string' ? { botId: msg.botId } : {}),
+                    ...(typeof msg.replyToMessageId === 'string'
+                      ? { replyToMessageId: msg.replyToMessageId }
+                      : {}),
+                  });
+                  ws.sendJson({ type: 'ack', ...(reqId ? { id: reqId } : {}), ...res });
+                  return;
+                }
+              } catch (error) {
+                ws.sendJson({
+                  type: 'error',
+                  ...(reqId ? { id: reqId } : {}),
+                  ...toStructuredError(error, 'WebSocket message failed.'),
+                });
+              }
+            });
+          })();
+        });
+        ws.onClose(() => {
+          const current = agentWsClients.get(agentKey);
+          if (current?.client === ws) {
+            agentWsClients.delete(agentKey);
+          }
+        });
+      })();
+    };
+    app.server.on('upgrade', onUpgrade);
+    wsUpgradeCleanup = () => {
+      app.server.off('upgrade', onUpgrade);
+    };
   }
 
   return {
@@ -6608,6 +7483,20 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     resolveControlApproval,
     close: async () => {
       serverClosed = true;
+      wsUpgradeCleanup?.();
+      wsUpgradeCleanup = undefined;
+      for (const client of chatWsClients) {
+        client.close(1001, 'server_closing');
+      }
+      chatWsClients.clear();
+      for (const entry of agentWsClients.values()) {
+        entry.client.close(1001, 'server_closing');
+      }
+      agentWsClients.clear();
+      if (typingExpiryTimer) {
+        clearTimeout(typingExpiryTimer);
+        typingExpiryTimer = undefined;
+      }
       if (originsPersistTimer) {
         clearTimeout(originsPersistTimer);
         originsPersistTimer = undefined;

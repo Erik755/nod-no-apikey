@@ -102,30 +102,34 @@ flowchart LR
   - `nod_wait_message` / `GET /next` perform **atomic server-side message claiming** with **monotonic `seq` / `afterSeq` cursors** and isolated `threadId` per `agentId`.
   - Switching or pausing the active controller immediately terminates open long-polls with the new `activeController` and invalidates prior claims.
 - **Presence & heartbeat:** Active controllers report activity via `nod_heartbeat` / `POST /heartbeat` (or any authenticated request). `/status` and `/controller` (authenticated) expose `alive` (`online` / `stale` / `offline`) and controller `history`. Set `NOD_MCP_HEARTBEAT_AUTO_DISCONNECT=true` if you want automatic disconnection after 60 seconds of inactivity.
+- **Real-time WebSocket, dual streaming, interruption & media:** One persistent WebSocket per session (`/api/instinct/ws` for agents, `/api/chat/ws` for UI/HUD) with 20 s heartbeat and exponential backoff reconnect. Supports live streaming deltas (`"Escribiendo…"` via WS `delta` or `POST /stream/delta`) and non-streaming agents (`"Pensando…"` until full `reply`), instant interruption (< 1 s) when the owner sends a new message, `user_typing` + `typing_window` (`nod_window` / `floating_hud`, auto-resets to `false` after 2 s), message origin (`origin`, `windowLabel`, `fromFloatingHud`) across all agents, and photo/file/microphone-audio attachments saved locally (`localPath`) + downloadable at `GET /api/instinct/attachment/:id`.
 - **Browser audio & native fallback:** `/status` (authenticated) reports `browserAudioToSystemSpeakers: false` for Nod's containerized Chromium browser and provide `open_native_browser(url)` to open URLs in the host's native browser with system speaker audio.
 
 ---
 
 ## Key Endpoints & MCP Tools
 
-| Capability                         | MCP Tool (`/api/mcp`)                        | HTTP Endpoint (`/api/instinct/*`, Bearer auth)          |
-| ---------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
-| Health (minimal: `ok` + version)   | —                                            | `GET /health`                                           |
-| Status & capabilities              | `nod_status`                                 | `GET /status`                                           |
-| Controller & history               | `nod_status`                                 | `GET /controller`                                       |
-| Heartbeat                          | `nod_heartbeat`                              | `POST /heartbeat`                                       |
-| Isolated agents/threads            | `nod_list_agents`                            | `GET /agents`                                           |
-| Messages (`seq`, `status`)         | `nod_get_messages`                           | `GET /messages?agentId=nod&limit=20`                    |
-| Long-poll (`afterSeq` / `after`)   | `nod_wait_message`                           | `GET /next?agentId=nod&afterSeq=0&timeout=20`           |
-| Idempotent reply                   | `nod_post_reply`                             | `POST /reply` (`{ agentId, replyToMessageId, text }`)   |
-| Desktop control                    | `nod_computer`                               | `POST /computer`                                        |
-| Built-in MacBook & Nod skills      | `nod_list_skills`, `nod_get_skill`           | `GET /skills`, `GET /skill?name=macos-navigation`       |
-| Chromium browser                   | `nod_browser`                                | `POST /browser`                                         |
-| Native browser (system audio)      | `nod_open_native_browser`                    | `POST /open-native-browser` (`{ url }`)                 |
-| Safe local files                   | `nod_local_file`                             | `POST /file`                                            |
-| Chunked uploads (up to 2 MB/chunk) | —                                            | `POST /upload/start`, `/upload/chunk`, `/upload/finish` |
-| Approvals                          | `nod_list_approvals`, `nod_respond_approval` | `GET /approvals`, `POST /approve`                       |
-| Audit log (JSON export)            | —                                            | `GET /log?limit=100&download=true`                      |
+| Capability                         | MCP Tool (`/api/mcp`)                        | HTTP Endpoint (`/api/instinct/*`, Bearer auth)                 |
+| ---------------------------------- | -------------------------------------------- | -------------------------------------------------------------- |
+| Health (minimal: `ok` + version)   | —                                            | `GET /health`                                                  |
+| Status & capabilities              | `nod_status`                                 | `GET /status`                                                  |
+| Controller & history               | `nod_status`                                 | `GET /controller`                                              |
+| Heartbeat                          | `nod_heartbeat`                              | `POST /heartbeat`                                              |
+| Isolated agents/threads            | `nod_list_agents`                            | `GET /agents`                                                  |
+| Messages (`seq`, `status`)         | `nod_get_messages`                           | `GET /messages?agentId=nod&limit=20`                           |
+| Long-poll (`afterSeq` / `after`)   | `nod_wait_message`                           | `GET /next?agentId=nod&afterSeq=0&timeout=20`                  |
+| Idempotent reply                   | `nod_post_reply`                             | `POST /reply` (`{ agentId, replyToMessageId, text }`)          |
+| Real-time WebSocket & streaming    | —                                            | `WS /api/instinct/ws`, `POST /stream/start`, `/delta`, `/done` |
+| Typing state (`user_typing`, 2 s)  | `nod_user_state`                             | `GET /user-state`, WS `user_state`                             |
+| Message attachments (photo/audio)  | `nod_get_messages` (`attachments[]`)         | `GET /attachment/:id`, `localPath`                             |
+| Desktop control                    | `nod_computer`                               | `POST /computer`                                               |
+| Built-in MacBook & Nod skills      | `nod_list_skills`, `nod_get_skill`           | `GET /skills`, `GET /skill?name=macos-navigation`              |
+| Chromium browser                   | `nod_browser`                                | `POST /browser`                                                |
+| Native browser (system audio)      | `nod_open_native_browser`                    | `POST /open-native-browser` (`{ url }`)                        |
+| Safe local files                   | `nod_local_file`                             | `POST /file`                                                   |
+| Chunked uploads (up to 2 MB/chunk) | —                                            | `POST /upload/start`, `/upload/chunk`, `/upload/finish`        |
+| Approvals                          | `nod_list_approvals`, `nod_respond_approval` | `GET /approvals`, `POST /approve`                              |
+| Audit log (JSON export)            | —                                            | `GET /log?limit=100&download=true`                             |
 
 All errors follow a consistent structured format:
 

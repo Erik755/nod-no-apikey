@@ -63,6 +63,7 @@ import type { ModelSelection } from '../../shared/models';
 import { desktopSettingsAvailable } from '../lib/desktop';
 import { usePageData } from '../hooks/use-page-data';
 import { api, apiResponse, ApiError, errorMessage, post, responseError } from '../lib/api';
+import { sendChatWs, subscribeChatWs } from '../lib/chat-ws';
 import { analyticsForCurrentSession, captureAnalytics } from '../lib/analytics';
 import {
   collapseScreenshotMessages,
@@ -1569,6 +1570,86 @@ export function Chat({
       document.removeEventListener('visibilitychange', update);
     };
   }, [visible, threadId, onReadLatest, focusTarget]);
+  const [externalStream, setExternalStream] = useState<{
+    streamId: string;
+    state: 'thinking' | 'writing';
+    text: string;
+  } | null>(null);
+  const [lastInterruptedNotice, setLastInterruptedNotice] = useState<string>('');
+  const typingPingAt = useRef(0);
+  const reportTyping = useCallback((typing: boolean) => {
+    const now = Date.now();
+    if (typing && now - typingPingAt.current < 400) return;
+    typingPingAt.current = typing ? now : 0;
+    const payload = {
+      type: 'typing',
+      typing,
+      window: 'nod_window' as const,
+      ttlMs: 2000,
+    };
+    if (!sendChatWs(payload)) {
+      void post('/api/mcp/typing', {
+        typing,
+        window: 'nod_window',
+        ttlMs: 2000,
+      }).catch(() => {});
+    }
+  }, []);
+  useEffect(() => {
+    return subscribeChatWs((event) => {
+      if (event.type === 'hello') {
+        if (event.activeStream) {
+          setExternalStream({
+            streamId: event.activeStream.streamId,
+            state: event.activeStream.state,
+            text: event.activeStream.text,
+          });
+        } else {
+          setExternalStream(null);
+        }
+        return;
+      }
+      if (event.type === 'agent_status') {
+        if (event.status === 'idle') {
+          setExternalStream(null);
+        } else {
+          const nextState = event.status;
+          setLastInterruptedNotice('');
+          setExternalStream((prev) => ({
+            streamId: event.streamId ?? prev?.streamId ?? 'live',
+            state: nextState,
+            text: prev && prev.streamId === event.streamId ? prev.text : '',
+          }));
+        }
+        return;
+      }
+      if (event.type === 'stream_delta') {
+        setLastInterruptedNotice('');
+        setExternalStream({
+          streamId: event.streamId,
+          state: 'writing',
+          text: event.text,
+        });
+        return;
+      }
+      if (event.type === 'stream_done') {
+        setExternalStream(null);
+        return;
+      }
+      if (event.type === 'stream_interrupted') {
+        setExternalStream(null);
+        if (event.text) {
+          setLastInterruptedNotice('Respuesta anterior interrumpida.');
+          setTimeout(() => setLastInterruptedNotice(''), 3500);
+        }
+      }
+    });
+  }, []);
+  useLayoutEffect(() => {
+    if (externalStream && stickToBottom.current && !window.getSelection()?.toString()) {
+      bottom.current?.scrollIntoView({ behavior: 'instant', block: 'end' });
+    }
+  }, [externalStream]);
   useEffect(() => {
     const ids = new Set(state.messages.map((message) => message.id));
     setOptimistic((current) => {
@@ -3310,6 +3391,40 @@ export function Chat({
                   );
                 }),
               ]}
+              {externalStream && externalStream.text && (
+                <MessageBubble
+                  key={`ext-${externalStream.streamId}`}
+                  message={{
+                    id: `ext-${externalStream.streamId}`,
+                    turnId: null,
+                    role: 'assistant',
+                    text: externalStream.text,
+                    attachments: [],
+                    createdAt: new Date().toISOString(),
+                  }}
+                  speakerName={chat?.name}
+                  answersDisabled
+                  handoffPaused={spendingPaused}
+                  connectedAppIds={connectedAppIds}
+                  streaming
+                  arriving={false}
+                  grouped={false}
+                  handoff={false}
+                />
+              )}
+              {externalStream && (
+                <Working
+                  bot={chat}
+                  label={externalStream.state === 'writing' ? 'Escribiendo…' : 'Pensando…'}
+                  writing={externalStream.state === 'writing'}
+                  quiet={externalStream.state !== 'writing'}
+                />
+              )}
+              {lastInterruptedNotice && (
+                <div className="history-control" role="status">
+                  {lastInterruptedNotice}
+                </div>
+              )}
               {planning ? (
                 <Working
                   bot={chat}
@@ -3505,14 +3620,17 @@ export function Chat({
           )}
           <div
             onFocusCapture={() => {
-              void post('/api/mcp/typing', { typing: true, ttlMs: 4500 }).catch(() => {});
+              reportTyping(true);
             }}
             onInputCapture={() => {
               unreadPositioned.current = currentUnreadVisit.current;
-              void post('/api/mcp/typing', { typing: true, ttlMs: 4500 }).catch(() => {});
+              reportTyping(true);
+            }}
+            onKeyDownCapture={() => {
+              reportTyping(true);
             }}
             onBlurCapture={() => {
-              void post('/api/mcp/typing', { typing: false }).catch(() => {});
+              reportTyping(false);
             }}
           >
             <ChatComposer

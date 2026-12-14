@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -29,10 +30,15 @@ function createFakePool() {
   const bots = [{ id: testBotId, name: 'Finanzas', job: 'Cuentas y pagos' }];
   let turnStatus = 'running';
   let approvalStatus = 'pending';
+  const artifacts = new Map<
+    string,
+    { id: string; name: string; mime_type: string; storage_path: string }
+  >();
   const replies: Array<{
     id: string;
     role: string;
     text: string;
+    attachments?: Array<{ id: string; name: string; mimeType: string; size?: number }>;
     turn_id: string | null;
     reply_to_message_id?: string | null;
     bot_id: string | null;
@@ -216,6 +222,10 @@ function createFakePool() {
           rowCount: 1,
         };
       }
+      if (normalized.includes('FROM artifacts WHERE id=$1 AND owner_id=$2')) {
+        const hit = artifacts.get(String(params[0]));
+        return { rows: hit ? [hit] : [], rowCount: hit ? 1 : 0 };
+      }
       return { rows: [], rowCount: 0 };
     },
     completeTurn(text: string) {
@@ -241,11 +251,20 @@ function createFakePool() {
     markTurnRunning() {
       turnStatus = 'running';
     },
-    addUserMessage(id: string, text: string, botId: string | null = null) {
+    addArtifact(id: string, name: string, mimeType: string, storagePath: string) {
+      artifacts.set(id, { id, name, mime_type: mimeType, storage_path: storagePath });
+    },
+    addUserMessage(
+      id: string,
+      text: string,
+      botId: string | null = null,
+      attachments: Array<{ id: string; name: string; mimeType: string; size?: number }> = [],
+    ) {
       replies.push({
         id,
         role: 'user',
         text,
+        attachments,
         turn_id: null,
         reply_to_message_id: null,
         bot_id: botId,
@@ -2213,6 +2232,459 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     assert.equal(userStateIdleJson.status, 'idle');
     assert.equal(userStateIdleJson.busy, false);
   } finally {
+    await mcp.close();
+    await serverApp.close();
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+function encodeTestWsFrame(opcode: number, payload: Buffer): Buffer {
+  const mask = randomBytes(4);
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(6);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else {
+    header = Buffer.alloc(8);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) masked[i] = payload[i]! ^ mask[i & 3]!;
+  return Buffer.concat([header, masked]);
+}
+
+async function openTestWs(url: string, headers: Record<string, string>) {
+  return await new Promise<{
+    sendJson: (payload: Record<string, unknown>) => void;
+    nextMatching: (
+      predicate: (msg: Record<string, unknown>) => boolean,
+      timeoutMs?: number,
+    ) => Promise<Record<string, unknown>>;
+    close: () => void;
+    frames: Array<Record<string, unknown>>;
+  }>((resolve, reject) => {
+    const parsed = new URL(url);
+    const key = randomBytes(16).toString('base64');
+    const req = httpRequest(parsed, {
+      method: 'GET',
+      headers: {
+        ...headers,
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': key,
+      },
+    });
+    const frames: Array<Record<string, unknown>> = [];
+    const waiters: Array<{
+      predicate: (msg: Record<string, unknown>) => boolean;
+      resolve: (msg: Record<string, unknown>) => void;
+    }> = [];
+    req.on('upgrade', (_res, socket, head) => {
+      let buf = head.length ? Buffer.from(head) : Buffer.alloc(0);
+      const dispatch = (msg: Record<string, unknown>) => {
+        frames.push(msg);
+        for (let i = waiters.length - 1; i >= 0; i -= 1) {
+          if (waiters[i]!.predicate(msg)) {
+            const [w] = waiters.splice(i, 1);
+            w!.resolve(msg);
+          }
+        }
+      };
+      const drain = () => {
+        while (buf.length >= 2) {
+          const b0 = buf[0]!;
+          const b1 = buf[1]!;
+          const opcode = b0 & 0x0f;
+          let len = b1 & 0x7f;
+          let offset = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            offset = 4;
+          }
+          if (buf.length < offset + len) return;
+          const payload = Buffer.from(buf.subarray(offset, offset + len));
+          buf = buf.subarray(offset + len);
+          if (opcode === 0x1) {
+            try {
+              dispatch(JSON.parse(payload.toString('utf8')) as Record<string, unknown>);
+            } catch {}
+          } else if (opcode === 0x9) {
+            socket.write(encodeTestWsFrame(0xa, payload));
+          }
+        }
+      };
+      if (buf.length) drain();
+      socket.on('data', (chunk) => {
+        buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+        drain();
+      });
+      resolve({
+        frames,
+        sendJson(payload) {
+          socket.write(encodeTestWsFrame(0x1, Buffer.from(JSON.stringify(payload), 'utf8')));
+        },
+        nextMatching(predicate, timeoutMs = 4000) {
+          const existing = frames.find(predicate);
+          if (existing) return Promise.resolve(existing);
+          return new Promise((resMsg, rejMsg) => {
+            const timer = setTimeout(() => {
+              rejMsg(new Error(`Timed out waiting for WS frame after ${timeoutMs}ms`));
+            }, timeoutMs);
+            waiters.push({
+              predicate,
+              resolve(msg) {
+                clearTimeout(timer);
+                resMsg(msg);
+              },
+            });
+          });
+        },
+        close() {
+          socket.destroy();
+        },
+      });
+    });
+    req.on('response', (res) => {
+      res.resume();
+      reject(new Error(`WS_HTTP_${res.statusCode}`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('Real-time WebSocket chat: streaming, non-streaming, <1s interrupt, 2s user_typing, origin & photo/audio attachments', async () => {
+  const fakePool = createFakePool();
+  const fakeHome = await mkdtemp(join(tmpdir(), 'nod-realtime-ws-'));
+  const port = 4720 + Math.floor(Math.random() * 150);
+  const serverApp = Fastify({ logger: false });
+  registerLocalAccess(serverApp, port, {
+    key: accessSecret,
+    dataRoot: fakeHome,
+    mcpToken: () => readDynamicMcpToken(fakeHome, mcpSecret),
+  });
+
+  await writeFile(
+    join(fakeHome, 'mcp-controller.json'),
+    `${JSON.stringify(
+      {
+        connected: true,
+        activeId: 'instinct',
+        activeName: 'Instinct',
+        source: 'external_mcp',
+        updatedAt: new Date().toISOString(),
+        profiles: [{ id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' }],
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
+
+  const mcp = createMcpServer({
+    pool: fakePool as unknown as Pool,
+    ownerId: testOwner,
+    dataRoot: fakeHome,
+    localFilesHome: fakeHome,
+    publicOrigin: `http://127.0.0.1:${port}`,
+    token: async () => readDynamicMcpToken(fakeHome, mcpSecret),
+    createAdapter: createMcpHttpAdapter,
+    configuration: () =>
+      configuration({
+        provider: '',
+        model: '',
+        llmReady: false,
+        integrationsReady: true,
+      }),
+    listBots: async () => [],
+    listTasks: async () => [],
+  });
+  mcp.registerRoutes(serverApp);
+  await serverApp.listen({ host: '127.0.0.1', port });
+
+  const wsBase = `http://127.0.0.1:${port}`;
+  const instinctBase = `http://127.0.0.1:${port}/api/instinct`;
+  let chatWs: Awaited<ReturnType<typeof openTestWs>> | undefined;
+  let agentWs: Awaited<ReturnType<typeof openTestWs>> | undefined;
+
+  try {
+    await assert.rejects(() => openTestWs(`${wsBase}/api/instinct/ws`, {}), /WS_HTTP_401/);
+    await assert.rejects(() => openTestWs(`${wsBase}/api/chat/ws`, {}), /WS_HTTP_401/);
+
+    chatWs = await openTestWs(`${wsBase}/api/chat/ws`, {
+      'x-nod-desktop-token': accessSecret,
+    });
+    agentWs = await openTestWs(`${wsBase}/api/instinct/ws`, {
+      Authorization: `Bearer ${mcpSecret}`,
+      'X-Agent-Name': 'Instinct',
+    });
+
+    const chatHello = await chatWs.nextMatching((m) => m.type === 'hello');
+    const agentHello = await agentWs.nextMatching((m) => m.type === 'hello');
+    assert.equal(chatHello.channel, 'chat');
+    assert.equal(agentHello.channel, 'agent');
+
+    agentWs.sendJson({ type: 'ping', id: 'p1' });
+    const pong = await agentWs.nextMatching((m) => m.type === 'pong' && m.id === 'p1');
+    assert.equal(pong.type, 'pong');
+
+    const msgStreamId = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee1';
+    fakePool.addUserMessage(msgStreamId, 'Hola en tiempo real');
+    const tSendStart = performance.now();
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId: msgStreamId,
+      text: 'Hola en tiempo real',
+      origin: 'floating_hud',
+    });
+
+    const pushedMsg = await agentWs.nextMatching(
+      (m) => m.type === 'message' && m.messageId === msgStreamId,
+    );
+    assert.equal(pushedMsg.origin, 'floating_hud');
+    assert.equal(pushedMsg.windowLabel, 'ventana_flotante');
+    assert.equal(pushedMsg.fromFloatingHud, true);
+    const streamId = String(pushedMsg.streamId);
+
+    const thinkingEvt = await chatWs.nextMatching(
+      (m) => m.type === 'agent_status' && m.status === 'thinking' && m.streamId === streamId,
+    );
+    assert.equal(thinkingEvt.status, 'thinking');
+
+    agentWs.sendJson({ type: 'delta', streamId, replyToMessageId: msgStreamId, delta: 'Hola ' });
+    const firstDelta = await chatWs.nextMatching(
+      (m) => m.type === 'stream_delta' && m.streamId === streamId && m.text === 'Hola ',
+    );
+    const ttfcMs = performance.now() - tSendStart;
+    assert.equal(firstDelta.delta, 'Hola ');
+    assert.ok(ttfcMs < 500, `Expected TTFC < 500ms, got ${ttfcMs.toFixed(1)}ms`);
+
+    agentWs.sendJson({ type: 'delta', streamId, replyToMessageId: msgStreamId, delta: 'Erik!' });
+    await chatWs.nextMatching(
+      (m) => m.type === 'stream_delta' && m.streamId === streamId && m.text === 'Hola Erik!',
+    );
+    agentWs.sendJson({ type: 'done', streamId, replyToMessageId: msgStreamId });
+    const doneEvt = await chatWs.nextMatching(
+      (m) => m.type === 'stream_done' && m.replyToMessageId === msgStreamId,
+    );
+    const totalStreamMs = performance.now() - tSendStart;
+    assert.equal(doneEvt.text, 'Hola Erik!');
+    assert.ok(totalStreamMs < 1000, `Expected total < 1000ms, got ${totalStreamMs.toFixed(1)}ms`);
+
+    const msgNonStreamId = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee2';
+    fakePool.addUserMessage(msgNonStreamId, 'Sin parciales');
+    const tNonStreamStart = performance.now();
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId: msgNonStreamId,
+      text: 'Sin parciales',
+      origin: 'nod_window',
+    });
+    const nonStreamPush = await agentWs.nextMatching(
+      (m) => m.type === 'message' && m.messageId === msgNonStreamId,
+    );
+    assert.equal(nonStreamPush.origin, 'nod_window');
+    assert.equal(nonStreamPush.windowLabel, 'ventana_principal');
+    agentWs.sendJson({
+      type: 'reply',
+      replyToMessageId: msgNonStreamId,
+      text: 'Respuesta completa directa',
+    });
+    const nonStreamDone = await chatWs.nextMatching(
+      (m) => m.type === 'stream_done' && m.replyToMessageId === msgNonStreamId,
+    );
+    const nonStreamMs = performance.now() - tNonStreamStart;
+    assert.equal(nonStreamDone.text, 'Respuesta completa directa');
+
+    const msgToInterrupt = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee3';
+    const msgNew = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee4';
+    fakePool.addUserMessage(msgToInterrupt, 'Cuéntame algo largo');
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId: msgToInterrupt,
+      text: 'Cuéntame algo largo',
+      origin: 'nod_window',
+    });
+    const longPush = await agentWs.nextMatching(
+      (m) => m.type === 'message' && m.messageId === msgToInterrupt,
+    );
+    const longStreamId = String(longPush.streamId);
+    agentWs.sendJson({
+      type: 'delta',
+      streamId: longStreamId,
+      replyToMessageId: msgToInterrupt,
+      delta: 'Empiezo a escribir una respuesta larga...',
+    });
+    await chatWs.nextMatching((m) => m.type === 'stream_delta' && m.streamId === longStreamId);
+
+    const tInterruptStart = performance.now();
+    fakePool.addUserMessage(msgNew, 'Mejor haz esto otro');
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId: msgNew,
+      text: 'Mejor haz esto otro',
+      origin: 'floating_hud',
+    });
+    const [agentInterruptEvt, chatInterruptEvt] = await Promise.all([
+      agentWs.nextMatching((m) => m.type === 'interrupt' && m.streamId === longStreamId),
+      chatWs.nextMatching((m) => m.type === 'stream_interrupted' && m.streamId === longStreamId),
+    ]);
+    const interruptMs = performance.now() - tInterruptStart;
+    assert.equal(agentInterruptEvt.streamId, longStreamId);
+    assert.ok(chatInterruptEvt.interruptedMessageId);
+    assert.ok(
+      interruptMs < 1000,
+      `Expected interruption < 1000ms, got ${interruptMs.toFixed(1)}ms`,
+    );
+
+    agentWs.sendJson({
+      type: 'delta',
+      id: 'late-1',
+      streamId: longStreamId,
+      replyToMessageId: msgToInterrupt,
+      delta: 'texto tardío',
+    });
+    const lateErr = await agentWs.nextMatching((m) => m.type === 'error' && m.id === 'late-1');
+    assert.equal(lateErr.error, 'stream_interrupted');
+
+    const interruptedPersisted = fakePool
+      .assistantReplies()
+      .find((r) => r.id === chatInterruptEvt.interruptedMessageId);
+    assert.ok(interruptedPersisted?.text.includes('_(Respuesta interrumpida)_'));
+
+    const tTypingStart = performance.now();
+    chatWs.sendJson({ type: 'typing', typing: true, window: 'floating_hud', ttlMs: 2000 });
+    const typingTrueEvt = await agentWs.nextMatching(
+      (m) =>
+        m.type === 'user_state' && m.user_typing === true && m.typing_window === 'floating_hud',
+    );
+    assert.equal(typingTrueEvt.user_typing, true);
+    assert.equal(typingTrueEvt.typing_window, 'floating_hud');
+
+    const typingHttpRes = await fetch(`${instinctBase}/user-state`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    const typingHttpJson = (await typingHttpRes.json()) as {
+      ok: boolean;
+      user_typing: boolean;
+      typing_window: string | null;
+    };
+    assert.equal(typingHttpJson.user_typing, true);
+    assert.equal(typingHttpJson.typing_window, 'floating_hud');
+
+    const typingFalseEvt = await agentWs.nextMatching(
+      (m) =>
+        m.type === 'user_state' &&
+        m.user_typing === false &&
+        performance.now() - tTypingStart >= 1800,
+      3500,
+    );
+    const typingResetMs = performance.now() - tTypingStart;
+    assert.equal(typingFalseEvt.user_typing, false);
+    assert.equal(typingFalseEvt.typing_window, null);
+    assert.ok(
+      typingResetMs >= 1900 && typingResetMs <= 2600,
+      `Expected user_typing auto-reset near 2000ms, got ${typingResetMs.toFixed(0)}ms`,
+    );
+
+    const photoId = 'ffff1111-ffff-4fff-8fff-fffffffffff1';
+    const audioId = 'ffff1111-ffff-4fff-8fff-fffffffffff2';
+    const photoSrc = join(fakeHome, 'sample-photo.png');
+    const audioSrc = join(fakeHome, 'sample-voice.webm');
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6p8AAAAASUVORK5CYII=',
+      'base64',
+    );
+    const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01]);
+    await writeFile(photoSrc, pngBytes);
+    await writeFile(audioSrc, webmBytes);
+    fakePool.addArtifact(photoId, 'captura.png', 'image/png', photoSrc);
+    fakePool.addArtifact(audioId, 'nota.webm', 'audio/webm', audioSrc);
+
+    const msgMediaId = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee5';
+    const mediaAttachments = [
+      { id: photoId, name: 'captura.png', mimeType: 'image/png', size: pngBytes.length },
+      { id: audioId, name: 'nota.webm', mimeType: 'audio/webm', size: webmBytes.length },
+    ];
+    fakePool.addUserMessage(msgMediaId, 'Mira foto y audio', null, mediaAttachments);
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId: msgMediaId,
+      text: 'Mira foto y audio',
+      origin: 'floating_hud',
+      attachments: mediaAttachments,
+    });
+    const mediaPush = await agentWs.nextMatching(
+      (m) => m.type === 'message' && m.messageId === msgMediaId,
+    );
+    const pushedAtts = mediaPush.attachments as Array<{
+      id: string;
+      mimeType: string;
+      localPath?: string;
+      url?: string;
+    }>;
+    assert.equal(pushedAtts.length, 2);
+    assert.equal(pushedAtts[0]!.mimeType, 'image/png');
+    assert.equal(pushedAtts[1]!.mimeType, 'audio/webm');
+    assert.ok(pushedAtts[0]!.localPath && (await stat(pushedAtts[0]!.localPath)).isFile());
+    assert.ok(pushedAtts[1]!.localPath && (await stat(pushedAtts[1]!.localPath)).isFile());
+
+    const photoDl = await fetch(`${instinctBase}/attachment/${photoId}`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(photoDl.status, 200);
+    assert.equal(photoDl.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await photoDl.arrayBuffer()), pngBytes);
+
+    const audioDl = await fetch(`${instinctBase}/attachment/${audioId}`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(audioDl.status, 200);
+    assert.equal(audioDl.headers.get('content-type'), 'audio/webm');
+    assert.deepEqual(Buffer.from(await audioDl.arrayBuffer()), webmBytes);
+
+    const httpMsgsRes = await fetch(`${instinctBase}/messages?agentId=nod&limit=10`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    const httpMsgsJson = (await httpMsgsRes.json()) as {
+      ok: boolean;
+      messages: Array<{
+        id: string;
+        origin?: string;
+        windowLabel?: string;
+        attachments?: Array<{ id: string; mimeType: string; localPath?: string }>;
+      }>;
+    };
+    const foundMedia = httpMsgsJson.messages.find((m) => m.id === msgMediaId);
+    assert.equal(foundMedia?.origin, 'floating_hud');
+    assert.equal(foundMedia?.windowLabel, 'ventana_flotante');
+    assert.equal(foundMedia?.attachments?.length, 2);
+    assert.equal(foundMedia?.attachments?.[0]?.mimeType, 'image/png');
+    assert.equal(foundMedia?.attachments?.[1]?.mimeType, 'audio/webm');
+
+    console.log(
+      JSON.stringify({
+        benchmark: 'realtime-ws-acceptance',
+        ttfcMs: Number(ttfcMs.toFixed(2)),
+        totalStreamMs: Number(totalStreamMs.toFixed(2)),
+        nonStreamMs: Number(nonStreamMs.toFixed(2)),
+        interruptMs: Number(interruptMs.toFixed(2)),
+        typingResetMs: Number(typingResetMs.toFixed(1)),
+        photoBytes: pngBytes.length,
+        audioBytes: webmBytes.length,
+      }),
+    );
+  } finally {
+    chatWs?.close();
+    agentWs?.close();
     await mcp.close();
     await serverApp.close();
     await rm(fakeHome, { recursive: true, force: true });

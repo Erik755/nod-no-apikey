@@ -59,6 +59,19 @@ Settings are stored locally in `<profile>/mcp-relay.json` (`mode 0600`) and neve
 | `nod_stop`                | Stops running or queued turns.                                                                                                                                                                                                                                                           |
 | `nod_list_tasks`          | Lists tasks tracked in Nod's active thread.                                                                                                                                                                                                                                              |
 
+## Real-Time WebSocket, Dual Streaming, Interruption & Attachments
+
+- **Persistent WebSocket per session:**
+  - Agents: `ws(s)://<host>/api/instinct/ws` with `Authorization: Bearer <token>` and `X-Agent-Name: <name>` (one active socket per agent profile; reconnect with backoff; `{"type":"ping"}` heartbeat every 20s → `{"type":"pong"}`).
+  - Nod UI & Floating HUD: `ws(s)://<host>/api/chat/ws` (authenticated via desktop token or session cookie; one persistent socket per session with 20s heartbeat and exponential backoff reconnect).
+- **Dual streaming routes:**
+  - **Streaming route (deltas):** Send `{"type":"delta","streamId","replyToMessageId","delta":"..."}` over `/api/instinct/ws` (or `POST /api/instinct/stream/delta`) to paint live partial text with an `"Escribiendo…"` indicator; finalize with `{"type":"done","streamId","replyToMessageId"}` (or `POST /api/instinct/stream/done`).
+  - **Non-streaming route:** If an agent cannot emit partial deltas, Nod shows `"Pensando…"` until the full reply arrives via `{"type":"reply"}`, `POST /api/instinct/reply`, or `nod_post_reply`.
+- **Fast interruption (< 1s):** If the user sends a new message while a stream is active, Nod immediately cancels the stream, notifies the agent with `{"type":"interrupt","streamId","replyToMessageId"}`, rejects late deltas with `error: "stream_interrupted"`, marks any partial text with `_(Respuesta interrumpida)_` (rendered with an `"Interrumpido"` badge), and dispatches the new message.
+- **Typing state (`user_typing` + `typing_window`):** Exposed in `GET /api/instinct/user-state`, `GET /api/instinct/status`, `nod_user_state`, `nod_status`, and pushed live over WebSocket as `{"type":"user_state","user_typing":true|false,"typing_window":"nod_window"|"floating_hud"|null}`. Turns `true` while typing in the main window or Floating HUD and automatically flips to `false` 2 seconds after the last keystroke.
+- **Message origin (all agents):** Every user message carries `origin` (`"nod_window"` | `"floating_hud"`), `windowLabel` (`"ventana_principal"` | `"ventana_flotante"`), and `fromFloatingHud` (`boolean`) across MCP (`nod_get_messages`, `nod_wait_message`), HTTP (`/messages`, `/next`), WebSocket (`/api/instinct/ws`), and relays (`Ventana: ventana_principal` / `ventana_flotante`).
+- **Photos & Audio attachments:** Both the main composer and Floating HUD accept pasted images, attached files, and recorded microphone audio. Nod stores each attachment on disk (`<dataRoot>/inbox-attachments/<id>-<safeName>`) and delivers `attachments: [{ id, name, mimeType, size, localPath, url }]` (downloadable at `GET /api/instinct/attachment/:id` with `Authorization: Bearer`) to every connected agent.
+
 ## HTTP JSON API Routes (`POST` for mutations, `GET` legacy deprecated)
 
 See the complete table with JSON response examples in [`README.md`](../README.md#http-get-agent-api-reference).

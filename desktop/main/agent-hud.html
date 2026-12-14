@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:"
     />
     <title>Nod Agent HUD</title>
     <style>
@@ -399,12 +399,104 @@
         background: var(--accent);
         color: #fff;
       }
+      .bubble.streaming {
+        border: 1px dashed var(--accent);
+      }
+      .bubble-status {
+        font-size: 10.5px;
+        color: var(--muted);
+        margin-top: 4px;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .bubble-badge {
+        display: inline-block;
+        margin-top: 4px;
+        padding: 1px 6px;
+        border-radius: 99px;
+        font-size: 10px;
+        font-weight: 600;
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+      .bubble-media {
+        margin-top: 5px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .bubble-media img {
+        max-width: 100%;
+        max-height: 140px;
+        border-radius: 7px;
+        object-fit: cover;
+      }
+      .bubble-media audio {
+        width: 210px;
+        height: 28px;
+      }
+      .bubble-file-tag {
+        font-size: 10.5px;
+        opacity: 0.88;
+      }
+      .pending-files {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 4px 0 2px;
+      }
+      .pending-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 99px;
+        background: var(--surface);
+        font-size: 10.5px;
+        max-width: 160px;
+      }
+      .pending-chip span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .pending-chip button {
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        cursor: pointer;
+        padding: 0;
+        font-size: 12px;
+      }
       .chat-form {
         display: flex;
-        gap: 6px;
+        gap: 4px;
         align-items: center;
         padding-top: 8px;
         border-top: 1px solid var(--border);
+      }
+      .icon-btn {
+        width: 28px;
+        height: 28px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        flex-shrink: 0;
+      }
+      .icon-btn:hover {
+        background: var(--surface-hover);
+      }
+      .icon-btn.recording {
+        background: var(--danger);
+        color: #fff;
+        animation: pulse 1.2s ease-in-out infinite;
       }
       .chat-send {
         padding: 7px 11px;
@@ -513,18 +605,29 @@
             Sin mensajes todavía. Escribe abajo para hablar con tu agente.
           </div>
         </div>
+        <div class="pending-files" id="pendingFiles" hidden></div>
         <form class="chat-form" id="chatForm">
+          <input id="filePicker" type="file" hidden multiple />
+          <button
+            class="icon-btn"
+            id="attachBtn"
+            type="button"
+            title="Adjuntar foto o archivo (o pega con Cmd+V)"
+          >
+            📎
+          </button>
+          <button class="icon-btn" id="micBtn" type="button" title="Grabar nota de voz">🎤</button>
           <input
             class="input"
             id="chatInput"
             type="text"
-            placeholder="Escribe aquí (el agente no roba el foco)…"
+            placeholder="Escribe, pega foto o graba audio…"
             autocomplete="off"
           />
           <button class="chat-send" id="chatSend" type="submit">Enviar</button>
         </form>
         <div class="chat-hint" id="chatHint">
-          Siempre visible encima · Foco protegido mientras escribes
+          Tiempo real (WebSocket) · Foco protegido mientras escribes
         </div>
       </div>
     </div>
@@ -550,6 +653,10 @@
       const addSubmit = document.getElementById('addSubmit');
       const toastEl = document.getElementById('toast');
       const chatMessagesEl = document.getElementById('chatMessages');
+      const pendingFilesEl = document.getElementById('pendingFiles');
+      const filePicker = document.getElementById('filePicker');
+      const attachBtn = document.getElementById('attachBtn');
+      const micBtn = document.getElementById('micBtn');
       const chatForm = document.getElementById('chatForm');
       const chatInput = document.getElementById('chatInput');
       const chatSend = document.getElementById('chatSend');
@@ -569,6 +676,12 @@
       let initializedMessages = false;
       let unreadCount = 0;
       let typingPingAt = 0;
+      let liveStream = null;
+      let pendingAttachments = [];
+      let attachmentDataCache = new Map();
+      let mediaRecorder = null;
+      let recordedChunks = [];
+      let micStream = null;
 
       function showToast(msg, kind) {
         clearTimeout(toastTimer);
@@ -639,6 +752,130 @@
         }
       }
 
+      function renderPendingAttachments() {
+        pendingFilesEl.innerHTML = '';
+        if (!pendingAttachments.length) {
+          pendingFilesEl.hidden = true;
+          return;
+        }
+        pendingFilesEl.hidden = false;
+        for (const item of pendingAttachments) {
+          const chip = document.createElement('span');
+          chip.className = 'pending-chip';
+          const label = document.createElement('span');
+          label.textContent =
+            (item.mimeType.startsWith('image/')
+              ? '🖼️ '
+              : item.mimeType.startsWith('audio/')
+                ? '🎤 '
+                : '📎 ') + item.name;
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.textContent = '×';
+          rm.addEventListener('click', () => {
+            pendingAttachments = pendingAttachments.filter((a) => a.id !== item.id);
+            renderPendingAttachments();
+          });
+          chip.appendChild(label);
+          chip.appendChild(rm);
+          pendingFilesEl.appendChild(chip);
+        }
+      }
+
+      async function hydrateAttachmentMedia(container, att) {
+        const isImg = att.mimeType.startsWith('image/');
+        const isAudio = att.mimeType.startsWith('audio/');
+        if (!isImg && !isAudio) {
+          const tag = document.createElement('div');
+          tag.className = 'bubble-file-tag';
+          tag.textContent = '📎 ' + att.name;
+          container.appendChild(tag);
+          return;
+        }
+        let dataUrl = attachmentDataCache.get(att.id);
+        if (!dataUrl) {
+          const res = await window.nodHud.getAttachmentDataUrl(att.id).catch(() => null);
+          if (res && res.ok && res.dataUrl) {
+            dataUrl = res.dataUrl;
+            attachmentDataCache.set(att.id, dataUrl);
+          }
+        }
+        if (!dataUrl) {
+          const tag = document.createElement('div');
+          tag.className = 'bubble-file-tag';
+          tag.textContent = (isImg ? '🖼️ ' : '🎤 ') + att.name;
+          container.appendChild(tag);
+          return;
+        }
+        if (isImg) {
+          const img = document.createElement('img');
+          img.src = dataUrl;
+          img.alt = att.name;
+          container.appendChild(img);
+        } else {
+          const audio = document.createElement('audio');
+          audio.controls = true;
+          audio.src = dataUrl;
+          container.appendChild(audio);
+        }
+      }
+
+      function renderChatLog() {
+        chatMessagesEl.innerHTML = '';
+        if (!messages.length && !liveStream) {
+          const empty = document.createElement('div');
+          empty.className = 'chat-empty';
+          empty.textContent = 'Sin mensajes todavía. Escribe abajo para hablar con tu agente.';
+          chatMessagesEl.appendChild(empty);
+          return;
+        }
+        for (const m of messages) {
+          const div = document.createElement('div');
+          div.className = 'bubble ' + (m.role === 'user' ? 'user' : 'assistant');
+          const rawText = String(m.text || '');
+          const isInterrupted =
+            m.role === 'assistant' && rawText.includes('_(Respuesta interrumpida)_');
+          const cleanText = isInterrupted
+            ? rawText.replace(/\n*\s*_\(Respuesta interrumpida\)_\s*$/g, '').trim()
+            : rawText;
+          if (cleanText) {
+            const textNode = document.createElement('div');
+            textNode.textContent = cleanText;
+            div.appendChild(textNode);
+          }
+          if (isInterrupted) {
+            const badge = document.createElement('span');
+            badge.className = 'bubble-badge';
+            badge.textContent = 'Interrumpido';
+            div.appendChild(badge);
+          }
+          if (Array.isArray(m.attachments) && m.attachments.length) {
+            const media = document.createElement('div');
+            media.className = 'bubble-media';
+            div.appendChild(media);
+            for (const att of m.attachments) {
+              void hydrateAttachmentMedia(media, att);
+            }
+          }
+          chatMessagesEl.appendChild(div);
+        }
+        if (liveStream) {
+          const div = document.createElement('div');
+          div.className = 'bubble assistant streaming';
+          if (liveStream.text) {
+            const textNode = document.createElement('div');
+            textNode.textContent = liveStream.text;
+            div.appendChild(textNode);
+          }
+          const st = document.createElement('div');
+          st.className = 'bubble-status';
+          st.textContent = liveStream.state === 'writing' ? 'Escribiendo…' : 'Pensando…';
+          div.appendChild(st);
+          chatMessagesEl.appendChild(div);
+        }
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
+
       function renderMessages(list, mainFocused = false) {
         messages = Array.isArray(list) ? list : [];
         let latestNewAssistant = null;
@@ -664,26 +901,11 @@
                 ? currentState.activeName + ' escribió:'
                 : 'Nuevo mensaje de Nod:';
             previewFromEl.textContent = sender;
-            previewBodyEl.textContent = latestNewAssistant.text;
+            previewBodyEl.textContent = latestNewAssistant.text || '[Adjunto]';
             void setMode('preview');
           }
         }
-
-        chatMessagesEl.innerHTML = '';
-        if (!messages.length) {
-          const empty = document.createElement('div');
-          empty.className = 'chat-empty';
-          empty.textContent = 'Sin mensajes todavía. Escribe abajo para hablar con tu agente.';
-          chatMessagesEl.appendChild(empty);
-          return;
-        }
-        for (const m of messages) {
-          const div = document.createElement('div');
-          div.className = 'bubble ' + (m.role === 'user' ? 'user' : 'assistant');
-          div.textContent = m.text;
-          chatMessagesEl.appendChild(div);
-        }
-        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+        renderChatLog();
       }
 
       async function refreshMessages() {
@@ -877,33 +1099,197 @@
 
       function notifyTyping(active) {
         const now = Date.now();
-        if (active && now - typingPingAt < 1200) return;
+        if (active && now - typingPingAt < 400) return;
         typingPingAt = active ? now : 0;
         void window.nodHud.setTyping(active).catch(() => {});
       }
 
+      async function uploadFileObject(file) {
+        chatHint.textContent = 'Subiendo ' + (file.name || 'archivo') + '…';
+        const arrayBuf = await file.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const base64 = btoa(binary);
+        const res = await window.nodHud.uploadFile({
+          name: file.name || 'imagen-' + Date.now() + '.png',
+          mimeType: file.type || 'application/octet-stream',
+          base64,
+        });
+        if (res && res.ok && res.artifact?.id) {
+          pendingAttachments.push({
+            id: res.artifact.id,
+            name: res.artifact.name || file.name || 'archivo',
+            mimeType: res.artifact.mimeType || file.type || 'application/octet-stream',
+          });
+          renderPendingAttachments();
+          chatHint.textContent = 'Adjunto listo · Pulsa Enviar';
+        } else {
+          chatHint.textContent = res?.error || 'No se pudo adjuntar el archivo';
+        }
+      }
+
+      attachBtn.addEventListener('click', () => {
+        filePicker.value = '';
+        filePicker.click();
+      });
+
+      filePicker.addEventListener('change', async () => {
+        const files = Array.from(filePicker.files || []);
+        for (const f of files) {
+          await uploadFileObject(f);
+        }
+      });
+
+      chatInput.addEventListener('paste', async (event) => {
+        const items = Array.from(event.clipboardData?.items || []);
+        const fileItems = items.filter((item) => item.kind === 'file');
+        if (!fileItems.length) return;
+        event.preventDefault();
+        for (const item of fileItems) {
+          const f = item.getAsFile();
+          if (f) await uploadFileObject(f);
+        }
+      });
+
+      micBtn.addEventListener('click', async () => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+          mediaRecorder.stop();
+          return;
+        }
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          recordedChunks = [];
+          const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+            ? 'audio/webm;codecs=opus'
+            : 'audio/webm';
+          mediaRecorder = new MediaRecorder(micStream, { mimeType });
+          mediaRecorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+          };
+          mediaRecorder.onstop = async () => {
+            micBtn.classList.remove('recording');
+            micBtn.textContent = '🎤';
+            const streamToStop = micStream;
+            micStream = null;
+            streamToStop?.getTracks().forEach((t) => t.stop());
+            const blob = new Blob(recordedChunks, { type: 'audio/webm' });
+            recordedChunks = [];
+            mediaRecorder = null;
+            if (!blob.size) return;
+            chatHint.textContent = 'Enviando nota de voz…';
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            const res = await window.nodHud.sendAudio({
+              name: 'nota-de-voz-' + Date.now() + '.webm',
+              mimeType: 'audio/webm',
+              base64: btoa(binary),
+              text: chatInput.value.trim(),
+            });
+            if (res && res.ok) {
+              chatInput.value = '';
+              if (Array.isArray(res.messages)) renderMessages(res.messages);
+              chatHint.textContent = 'Audio enviado · Foco protegido';
+            } else {
+              chatHint.textContent = res?.error || 'No se pudo enviar el audio';
+            }
+          };
+          mediaRecorder.start();
+          micBtn.classList.add('recording');
+          micBtn.textContent = '⏹';
+          chatHint.textContent = 'Grabando audio… pulsa ⏹ para enviar';
+        } catch (err) {
+          chatHint.textContent = err?.message || 'No se pudo abrir el micrófono';
+        }
+      });
+
       chatInput.addEventListener('focus', () => notifyTyping(true));
       chatInput.addEventListener('input', () => notifyTyping(true));
+      chatInput.addEventListener('keydown', () => notifyTyping(true));
       chatInput.addEventListener('blur', () => notifyTyping(false));
 
       chatForm.addEventListener('submit', async (event) => {
         event.preventDefault();
         const text = chatInput.value.trim();
-        if (!text) return;
+        const attachmentIds = pendingAttachments.map((a) => a.id);
+        if (!text && !attachmentIds.length) return;
         chatSend.disabled = true;
         chatHint.textContent = 'Enviando…';
         try {
-          const res = await window.nodHud.sendMessage(text);
+          const res = await window.nodHud.sendMessage({ text, attachmentIds });
           if (res && res.ok) {
             chatInput.value = '';
+            pendingAttachments = [];
+            renderPendingAttachments();
             if (Array.isArray(res.messages)) renderMessages(res.messages);
-            chatHint.textContent = 'Enviado · Foco protegido mientras escribes';
+            chatHint.textContent = 'Enviado · Tiempo real activo';
           } else {
             chatHint.textContent = res?.error || 'No se pudo enviar';
           }
         } finally {
           chatSend.disabled = false;
           chatInput.focus();
+        }
+      });
+
+      window.nodHud.onStream((ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.type === 'hello') {
+          liveStream = ev.activeStream
+            ? {
+                streamId: ev.activeStream.streamId,
+                state: ev.activeStream.state,
+                text: ev.activeStream.text || '',
+              }
+            : null;
+          renderChatLog();
+          return;
+        }
+        if (ev.type === 'agent_status') {
+          if (ev.status === 'idle') {
+            liveStream = null;
+          } else {
+            liveStream = {
+              streamId: ev.streamId || liveStream?.streamId || 'live',
+              state: ev.status,
+              text: liveStream && liveStream.streamId === ev.streamId ? liveStream.text : '',
+            };
+          }
+          renderChatLog();
+          return;
+        }
+        if (ev.type === 'stream_delta') {
+          liveStream = {
+            streamId: ev.streamId,
+            state: 'writing',
+            text: ev.text || '',
+          };
+          renderChatLog();
+          return;
+        }
+        if (ev.type === 'stream_done') {
+          liveStream = null;
+          renderChatLog();
+          if (!ev.mainFocused && mode !== 'chat' && mode !== 'agents' && ev.text) {
+            const sender =
+              currentState && currentState.connected && currentState.activeName
+                ? currentState.activeName + ' escribió:'
+                : 'Nuevo mensaje de Nod:';
+            previewFromEl.textContent = sender;
+            previewBodyEl.textContent = ev.text;
+            void setMode('preview');
+          }
+          return;
+        }
+        if (ev.type === 'stream_interrupted') {
+          liveStream = null;
+          renderChatLog();
+          chatHint.textContent = 'Respuesta anterior interrumpida';
         }
       });
 

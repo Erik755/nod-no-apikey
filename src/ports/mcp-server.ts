@@ -7,11 +7,22 @@ export type McpMessageOrigin = 'floating_hud' | 'nod_window';
 
 export type McpHudMode = 'collapsed' | 'preview' | 'agents' | 'chat';
 
+export interface McpMessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: number;
+  localPath?: string;
+  url?: string;
+}
+
 export interface McpUserAttentionState {
   status: 'idle' | 'typing' | 'hud_focused' | 'hud_open';
   busy: boolean;
   avoidFocusSteal: boolean;
+  user_typing: boolean;
   typing: boolean;
+  typing_window: McpMessageOrigin | null;
   hudOpen: boolean;
   hudFocused: boolean;
   hudMode: McpHudMode;
@@ -29,7 +40,10 @@ export interface McpMessageSummary {
   agentId: string;
   agentName: string;
   origin?: McpMessageOrigin;
+  windowLabel?: 'ventana_flotante' | 'ventana_principal';
   fromFloatingHud?: boolean;
+  interrupted?: boolean;
+  attachments?: McpMessageAttachment[];
   status?: McpMessageLifecycleState;
   claimedBy?: string | null;
   createdAt: string;

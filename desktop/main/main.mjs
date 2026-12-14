@@ -175,6 +175,10 @@ const agentHud = createAgentHud({
   desktopRoot,
   profileRoot,
   engineRequest,
+  getEngineWsInfo: () => ({
+    origin: engineOrigin,
+    headers: authenticationHeaders(),
+  }),
   onVisibilityChange: () => refreshTray(),
   isMainWindowFocused: () =>
     Boolean(engineWindow && !engineWindow.isDestroyed() && engineWindow.isFocused()),
@@ -2464,9 +2468,28 @@ function configureAppSession() {
       details.frame?.routingId === main.routingId &&
       details.frame?.processId === main.processId &&
       trustedAppURL(main.url);
+    const requestUrl = (() => {
+      try {
+        return new URL(details.url);
+      } catch {
+        return null;
+      }
+    })();
+    const engineUrl = (() => {
+      try {
+        return engineOrigin ? new URL(engineOrigin) : null;
+      } catch {
+        return null;
+      }
+    })();
+    const matchesEngine =
+      Boolean(requestUrl && engineUrl) &&
+      (requestUrl.origin === engineOrigin ||
+        ((requestUrl.protocol === 'ws:' || requestUrl.protocol === 'wss:') &&
+          requestUrl.host === engineUrl.host));
     if (
       engineBound &&
-      new URL(details.url).origin === engineOrigin &&
+      matchesEngine &&
       window &&
       ((details.resourceType === 'mainFrame' && trustedAppURL(details.url)) || trustedFrame)
     )

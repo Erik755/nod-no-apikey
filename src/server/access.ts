@@ -26,6 +26,23 @@ export interface AuthenticatedAgentIdentity {
 
 const cachedAgentTokens = new Map<string, { mtimeMs: number; records: AgentTokenRecord[] }>();
 const authenticatedAgents = new WeakMap<IncomingMessage, AuthenticatedAgentIdentity>();
+const upgradeAuthorizers = new WeakMap<
+  FastifyInstance,
+  (
+    request: IncomingMessage,
+    kind: 'agent' | 'owner',
+  ) => { ok: boolean; owner: boolean; agentId?: string; agentName?: string }
+>();
+
+export function authorizeWebSocketUpgrade(
+  app: FastifyInstance,
+  request: IncomingMessage,
+  kind: 'agent' | 'owner',
+): { ok: boolean; owner: boolean; agentId?: string; agentName?: string } {
+  const fn = upgradeAuthorizers.get(app);
+  if (!fn) return { ok: false, owner: false };
+  return fn(request, kind);
+}
 
 export function getAuthenticatedAgent(
   request: IncomingMessage,
@@ -266,6 +283,66 @@ export function registerLocalAccess(
     return !!actual && actual.length === target.length && timingSafeEqual(actual, target);
   };
   const matches = (value: unknown) => matchesBuffer(value, expected);
+  upgradeAuthorizers.set(app, (request, kind) => {
+    const requestHost = String(request.headers.host ?? '');
+    const extraHost = access.extraAgentHost?.();
+    const isExtraHost = Boolean(extraHost && requestHost.toLowerCase() === extraHost.toLowerCase());
+    if (kind === 'owner' && !hosts.has(requestHost)) return { ok: false, owner: false };
+    if (kind === 'agent' && !hosts.has(requestHost) && !isExtraHost)
+      return { ok: false, owner: false };
+    if (request.headers.origin) {
+      let requested: URL;
+      try {
+        requested = new URL(request.headers.origin);
+      } catch {
+        return { ok: false, owner: false };
+      }
+      if (
+        (origin && !loopbackOrigin
+          ? request.headers.origin !== origin.origin
+          : requested.protocol !== 'http:' ||
+            request.headers.origin !== requested.origin ||
+            !hosts.has(requested.host)) ||
+        (desktop && request.headers.origin !== `http://127.0.0.1:${port}`)
+      )
+        return { ok: false, owner: false };
+    }
+    const authHeader =
+      typeof request.headers.authorization === 'string'
+        ? /^Bearer ([^\s]+)$/i.exec(request.headers.authorization)?.[1]
+        : undefined;
+    const desktopHeader =
+      typeof request.headers['x-nod-desktop-token'] === 'string'
+        ? request.headers['x-nod-desktop-token']
+        : undefined;
+    const cookieVal = request.headers.cookie
+      ?.split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(`${cookie}=`))
+      ?.slice(cookie.length + 1);
+    if (kind === 'owner') {
+      const tokenCandidate = desktop ? desktopHeader : (authHeader ?? cookieVal ?? desktopHeader);
+      if (matches(tokenCandidate)) return { ok: true, owner: true };
+      return { ok: false, owner: false };
+    }
+    const expectedMcp = currentMcpBuffer();
+    const candidate = authHeader ?? (desktop ? desktopHeader : undefined);
+    if (typeof candidate === 'string' && access.dataRoot) {
+      const matchedAgent = matchAgentTokenSync(access.dataRoot, candidate);
+      if (matchedAgent) {
+        authenticatedAgents.set(request, matchedAgent);
+        return {
+          ok: true,
+          owner: false,
+          agentId: matchedAgent.agentId,
+          agentName: matchedAgent.agentName,
+        };
+      }
+    }
+    if (expectedMcp && matchesBuffer(candidate, expectedMcp)) return { ok: true, owner: true };
+    if (matches(candidate)) return { ok: true, owner: true };
+    return { ok: false, owner: false };
+  });
   const bearerToken = (request: FastifyRequest) =>
     typeof request.headers.authorization === 'string'
       ? /^Bearer ([^\s]+)$/i.exec(request.headers.authorization)?.[1]
