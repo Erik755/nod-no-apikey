@@ -39,7 +39,7 @@ jobs:
   plan:
     name: Check release prerequisites
     if: github.ref == 'refs/heads/main'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment:
       name: release
@@ -170,10 +170,6 @@ jobs:
           cache: pnpm
       - name: Install validation dependencies
         run: pnpm install --frozen-lockfile
-      - name: Set up Docker build cache
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
-        with:
-          cache-key: n8n-io/nod/desktop-images-${{ matrix.arch }}
       - name: Build the workspace image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
@@ -440,7 +436,7 @@ jobs:
     name: Build the Windows runtime
     needs: plan
     if: needs.plan.outputs.release_needed == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       NOD_RUNTIME_ASSETS: .local/windows-runtime-assets
@@ -464,11 +460,6 @@ jobs:
         run: node .github/scripts/desktop-release.mjs reuse-windows-runtime
       - if: env.NOD_WINDOWS_RUNTIME_TAG == ''
         run: pnpm install --frozen-lockfile
-      - name: Set up Docker build cache
-        if: env.NOD_WINDOWS_RUNTIME_TAG == ''
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
-        with:
-          cache-key: n8n-io/nod/desktop-images-win32-x64
       - name: Build the workspace image
         if: env.NOD_WINDOWS_RUNTIME_TAG == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
@@ -659,7 +650,7 @@ jobs:
     name: Verify uploaded assets and prepare the release
     needs: [plan, images, mac, mac-checks, windows, windows-checks, linux]
     if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.images.result == 'success' || needs.images.result == 'skipped') && needs.mac.result == 'success' && needs.mac-checks.result == 'success' && needs.windows.result == 'success' && needs.windows-checks.result == 'success' && needs.linux.result == 'success' }}
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
     env:

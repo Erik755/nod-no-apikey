@@ -39,8 +39,8 @@ jobs:
 
   checks:
     name: Checks, tests and build
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     outputs:
       types: ${{ steps.scope.outputs.types }}
       build: ${{ steps.scope.outputs.build }}
@@ -235,8 +235,8 @@ jobs:
     name: Container and self-host checks
     needs: checks
     if: needs.checks.outputs.images == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 25
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -244,10 +244,6 @@ jobs:
           persist-credentials: false
       - name: Install tooling and dependencies
         uses: ./.github/actions/setup-node
-      - name: Set up the Docker layer cache
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
-        with:
-          cache-key: n8n-io/nod/ci
       - name: Build the browser, workspace and server images
         run: |
           docker buildx build --load --platform linux/amd64 --file Dockerfile.browser --tag nod-ci-browser .
@@ -479,7 +475,7 @@ jobs:
 
   secrets:
     name: Secret scanning
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out complete history

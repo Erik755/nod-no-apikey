@@ -55,7 +55,7 @@ concurrency:
 jobs:
   plan:
     name: Plan eval shards
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       run: ${{ steps.plan.outputs.run }}
@@ -219,7 +219,7 @@ jobs:
     name: 'Eval ${{ matrix.side }} (${{ matrix.shard }}/${{ matrix.total }})'
     needs: plan
     if: needs.plan.outputs.run == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: ${{ (inputs.tier || 'full') == 'full' && 180 || 90 }}
     strategy:
       fail-fast: false
@@ -248,10 +248,6 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-      - name: Set up the Docker layer cache
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
-        with:
-          cache-key: n8n-io/nod/evals
       - name: Build the workspace and browser images
         run: |
           docker buildx build --load --file Dockerfile.workspace --tag "$NOD_EVAL_WORKSPACE_IMAGE" .
@@ -299,7 +295,7 @@ jobs:
     name: Capability evals
     needs: [plan, shard]
     if: ${{ !cancelled() && (needs.plan.outputs.noop == 'true' || needs.plan.outputs.run == 'true') }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     outputs:
       verdict: ${{ steps.merge.outputs.verdict }}
@@ -344,11 +340,6 @@ jobs:
             --env POSTGRES_USER=nod --env POSTGRES_PASSWORD=nod-evals --env POSTGRES_DB=nod_evals \
             --publish 127.0.0.1:5432:5432 postgres:17-alpine -c max_connections=300
           timeout 60 sh -c 'until docker exec evals-postgres pg_isready -h 127.0.0.1 -U nod -d nod_evals; do sleep 1; done'
-      - name: Set up Docker layer cache for gate resampling
-        if: needs.plan.outputs.run == 'true' && needs.plan.outputs.baseline_ref != ''
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
-        with:
-          cache-key: n8n-io/nod/evals
       - name: Build images for gate resampling
         if: needs.plan.outputs.run == 'true' && needs.plan.outputs.baseline_ref != ''
         run: |
