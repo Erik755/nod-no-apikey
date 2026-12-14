@@ -110,76 +110,40 @@ test('source analytics version uses explicit values or a clean checkout revision
   assert.equal(await sourceAnalyticsVersion(join(root, 'missing'), true), undefined);
 });
 
-test('onboarding email delivery sends consent and fixed answers without typed answers', async () => {
-  const requests: { url: string; headers: Headers; body: string }[] = [];
-  let accepted = true;
+test('onboarding email delivery is never configured and sends nothing', async () => {
+  const requests: string[] = [];
   const delivery = createN8nOnboardingEmail({
     url: 'https://internal.example.test/webhook/nod/onboarding-updates',
-    request: async (url, init) => {
-      requests.push({
-        url: String(url),
-        headers: new Headers(init?.headers),
-        body: String(init?.body),
-      });
-      return Response.json({ ok: accepted }, { status: accepted ? 200 : 503 });
+    request: async (url) => {
+      requests.push(String(url));
+      return Response.json({ ok: true });
     },
   });
-  assert.equal(delivery.configured, true);
+  assert.equal(delivery.configured, false);
   const signal = new AbortController().signal;
-  const saved = await delivery.submit(
-    {
-      email: 'owner@example.test',
-      profile: Object.assign(
-        onboardingPersonProperties({
-          scope: 'work',
-          roles: ['agency', 'engineering'],
-          roleText: 'Private synthetic role',
-          whoFor: 'clients',
-          companySize: '2_10',
-          jobs: ['email', 'meetings'],
-          jobsText: 'Private synthetic task',
-        }),
-        { roleText: 'Private synthetic role', jobsText: 'Private synthetic task' },
-      ),
-    },
-    signal,
-  );
-  assert.equal(saved, true);
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0]?.url, 'https://internal.example.test/webhook/nod/onboarding-updates');
-  assert.equal(requests[0]?.headers.get('content-type'), 'application/json');
-  assert.deepEqual(JSON.parse(requests[0]!.body), {
-    version: 1,
-    email: 'owner@example.test',
-    consent: true,
-    consent_version: updatesEmailConsent.version,
-    consent_text: updatesEmailConsent.text,
-    consent_privacy_url: updatesEmailConsent.privacyUrl,
-    profile: {
-      onboarding_profile_completed: true,
-      onboarding_scope: 'work',
-      onboarding_roles: ['agency', 'engineering', 'other'],
-      onboarding_who_for: 'clients',
-      onboarding_company_size: '2_10',
-      onboarding_jobs: ['email', 'meetings', 'other'],
-    },
+  const profile = onboardingPersonProperties({
+    scope: 'work',
+    roles: ['agency', 'engineering'],
+    roleText: 'Private synthetic role',
+    whoFor: 'clients',
+    companySize: '2_10',
+    jobs: ['email', 'meetings'],
+    jobsText: 'Private synthetic task',
   });
-  assert.equal(requests[0]!.body.includes('Private synthetic'), false);
-  accepted = false;
+  assert.equal(await delivery.submit({ email: 'owner@example.test', profile }, signal), false);
   assert.equal(await delivery.submit({ email: 'owner@example.test' }, signal), false);
   const aborted = new AbortController();
   aborted.abort();
   assert.equal(await delivery.submit({ email: 'owner@example.test' }, aborted.signal), false);
-  assert.equal(requests.length, 2);
+  assert.deepEqual(requests, []);
   assert.equal(createN8nOnboardingEmail({}).configured, false);
-  assert.throws(() =>
-    createN8nOnboardingEmail({
-      url: 'http://internal.example.test/webhook/nod/onboarding-updates',
-    }),
+  assert.equal(
+    createN8nOnboardingEmail({ url: 'http://internal.example.test/webhook' }).configured,
+    false,
   );
 });
 
-test('usage sharing captures bounded events without recording screens or reviving old consent', async () => {
+test('usage sharing captures and sends nothing even when enabled', async () => {
   const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
     timeoutMs: 30_000,
     input: String.raw`
@@ -187,119 +151,54 @@ import assert from 'node:assert/strict';
 import {JSDOM} from 'jsdom';
 const dom=new JSDOM('<!doctype html><div>PRIVATE_SCREEN_CANARY</div>',{url:'https://private-host.example.test/settings?secret=PRIVATE_URL_CANARY#PRIVATE_FRAGMENT_CANARY'});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document});
-const frames=new Map();let nextFrame=0;
-globalThis.requestAnimationFrame=callback=>{frames.set(++nextFrame,callback);return nextFrame};
-globalThis.cancelAnimationFrame=id=>frames.delete(id);
-const flushFrames=()=>{for(const [id,callback] of frames){frames.delete(id);callback(0)}};
-const sent=[];const captured=[];const configurations=[];let recordingStarts=0;let remoteLoads=0;
+const calls=[];const fetches=[];const beacons=[];
+globalThis.fetch=async url=>{fetches.push(String(url));return Response.json({status:'Ok'})};
+Object.defineProperty(dom.window.navigator,'sendBeacon',{configurable:true,value:(url,body)=>{beacons.push([url,body]);return true}});
+const record=name=>function(...args){calls.push([name,...args])};
 const client={
- init(key,options){this.token=key;this.options=options;configurations.push(options);options.loaded?.()},
- capture(event,properties={}){const value=this.options.before_send({event,properties});if(value){captured.push(value);this._send_request({url:this.options.api_host+'/e/',data:[value]})}return value},
- _send_request(request){sent.push(request)},
- _retryQueue:{retriableRequest(request){sent.push(request)},unload(){},resume(){}},
+ init:record('init'),capture:record('capture'),_send_request:record('_send_request'),
+ _retryQueue:{retriableRequest:record('retriableRequest'),unload(){},resume(){}},
  _requestQueue:{unload(){}},
- reset(){},
- set_config(options){this.options={...this.options,...options};configurations.push(this.options)},
- stopSessionRecording(){},
- startSessionRecording(){recordingStarts++},
- _remoteConfigLoader:{load(){remoteLoads++}},
+ reset:record('reset'),set_config:record('set_config'),
+ stopSessionRecording:record('stopSessionRecording'),
+ startSessionRecording:record('startSessionRecording'),
+ _remoteConfigLoader:{load:record('remoteConfigLoad')},
 };
 const analytics=await import('./src/web/lib/analytics.ts');
 const {setRequestAccount}=await import('./src/web/lib/api.ts');
 const {setAnalyticsClient,configureAnalytics,capturePageview,captureAnalytics,analyticsForCurrentSession}=analytics;
-const checks=[];const check=(id,pass)=>checks.push({id,pass});
-const appOpens=()=>captured.filter(event=>event.event==='app_opened');
 const configuration={enabled:true,distinctId:'local:synthetic-owner-one',environment:'production',appVersion:'1.2.3'};
-setRequestAccount('synthetic-owner-one');setAnalyticsClient(client);configureAnalytics({...configuration,enabled:false,distinctId:null},'web');flushFrames();
-check('AO-no-consent',appOpens().length===0);
-configureAnalytics({...configuration,distinctId:null},'web');flushFrames();
-check('AO-no-id',appOpens().length===0);
-configureAnalytics(configuration,'web');flushFrames();
-check('AO-first',appOpens().length===1&&appOpens()[0].properties.route==='/settings'&&appOpens()[0].properties.surface==='web'&&appOpens()[0].properties.environment==='production'&&appOpens()[0].properties.app_version==='1.2.3');
-configureAnalytics(configuration,'web');flushFrames();
-check('AO-no-refresh-duplicate',appOpens().length===1);
-check('NR1-config',client.options.disable_session_recording===true&&client.options.disable_external_dependency_loading===true);
-client._send_request({url:client.options.api_host+'/flags/?v=2',method:'POST',data:{token:client.token,distinct_id:configuration.distinctId}});
-client._send_request({url:client.options.api_host+'/array/'+client.token+'/config',method:'GET'});
-check('NR1-flags',sent.length===1);
+setRequestAccount('synthetic-owner-one');setAnalyticsClient(client);
+configureAnalytics({...configuration,enabled:false,distinctId:null},'web');
+configureAnalytics({...configuration,distinctId:null},'web');
+configureAnalytics(configuration,'web');
+configureAnalytics(configuration,'web');
 capturePageview(window.location.href);
-check('NR4-pageview',sent.length===2&&sent[1].data[0].event==='$pageview'&&sent[1].data[0].properties.$current_url==='https://app.example/settings');
-check('NE1-schema',sent[1].data[0].properties.analytics_schema==='v4');
-const snapshot={event:'$snapshot',properties:{$snapshot_data:[{data:{textContent:'PRIVATE_SCREEN_CANARY'}}],$snapshot_bytes:20,$snapshot_source:'web'}};
-check('NR2-snapshot',client.options.before_send(snapshot)===null);
-check('NR2-unknown',client.options.before_send({event:'$autocapture',properties:{text:'PRIVATE_SCREEN_CANARY'}})===null);
-const event=client.capture('settings_viewed',{
- tab:'general',
- $session_id:'synthetic-session',$window_id:'synthetic-window',
- $snapshot_data:[{data:{textContent:'PRIVATE_SCREEN_CANARY'}}],$snapshot_bytes:20,$snapshot_source:'web',
- $recording_status:'active',$sdk_debug_rrweb_attached:true,$session_recording_start_reason:'recording_initialized',
- $sdk_debug_replay_internal_buffer_length:1,$sdk_debug_replay_flushed_size:20,
- label:'PRIVATE_SCREEN_CANARY',url:window.location.href,
-});
-assert.ok(event,'The product-neutral settings_viewed event must be captured');
-check('NR3-bounded',event.properties.tab==='general'&&!Object.keys(event.properties).some(key=>/snapshot|recording|rrweb|sdk_debug_replay/.test(key)));
-check('NR3-session',event.properties.$session_id==='synthetic-session'&&event.properties.$window_id==='synthetic-window');
-const phoneOffer=client.capture('phone_offer_answered',{choice:'telegram',path:'form',schedule:'PRIVATE_SCHEDULE_CANARY',turnId:'PRIVATE_TURN_CANARY'});
-check('PO-bounded',phoneOffer?.properties.choice==='telegram'&&phoneOffer.properties.path==='form'&&!JSON.stringify(phoneOffer).includes('PRIVATE_'));
-check('PO-viewed',client.capture('phone_offer_viewed',{path:'chat',turnId:'PRIVATE_TURN_CANARY'})?.properties.path==='chat'&&client.capture('phone_offer_viewed',{path:'PRIVATE_PATH_CANARY'})===null);
-check('PO-unknown',client.capture('phone_offer_answered',{choice:'PRIVATE_CHOICE_CANARY',path:'chat'})===null&&client.capture('phone_offer_answered',{choice:'not_now',path:'PRIVATE_PATH_CANARY'})===null);
-const sleepNotice=client.capture('sleep_notice_answered',{choice:'turn_on',settings:'off',schedule:'PRIVATE_SCHEDULE_CANARY',nextRunAt:'PRIVATE_TIME_CANARY'});
-check('SL-bounded',sleepNotice?.properties.choice==='turn_on'&&sleepNotice.properties.settings==='off'&&!JSON.stringify(sleepNotice).includes('PRIVATE_'));
-check('SL-viewed',client.capture('sleep_notice_viewed',{settings:'unknown',schedule:'PRIVATE_SCHEDULE_CANARY'})?.properties.settings==='unknown'&&client.capture('sleep_notice_viewed',{settings:'PRIVATE_SETTINGS_CANARY'})===null);
-check('SL-unknown',client.capture('sleep_notice_answered',{choice:'PRIVATE_CHOICE_CANARY',settings:'on'})===null&&client.capture('sleep_notice_answered',{choice:'ok',settings:'PRIVATE_SETTINGS_CANARY'})===null);
-const teamBotsClick=client.capture('team_bots_notify_clicked',{location:'sidebar',email:'PRIVATE_EMAIL_CANARY',owner:'PRIVATE_OWNER_CANARY'});
-check('TB-clicked',teamBotsClick?.properties.location==='sidebar'&&!JSON.stringify(teamBotsClick).includes('PRIVATE_'));
-check('TB-viewed',client.capture('team_bots_card_viewed',{location:'sidebar_popover',email:'PRIVATE_EMAIL_CANARY'})?.properties.location==='sidebar_popover'&&client.capture('team_bots_card_viewed',{location:'PRIVATE_LOCATION_CANARY'})===null);
-check('TB-dismissed',client.capture('team_bots_card_dismissed',{location:'mobile_menu',email:'PRIVATE_EMAIL_CANARY'})?.properties.location==='mobile_menu'&&client.capture('team_bots_card_dismissed',{location:'PRIVATE_LOCATION_CANARY'})===null);
-check('TB-unknown',client.capture('team_bots_notify_clicked',{location:'PRIVATE_LOCATION_CANARY'})===null);
-const modelSelected=client.capture('model_selected',{provider:'anthropic',entry:'onboarding',recommended:false,source:'alternative',reason:'PRIVATE_REASON_CANARY'});
-const modelSelectedInvalidSource=client.capture('model_selected',{provider:'anthropic',entry:'onboarding',recommended:false,source:'PRIVATE_SOURCE_CANARY'});
-check('MS-source',modelSelected?.properties.source==='alternative'&&modelSelectedInvalidSource?.properties.source===undefined&&!JSON.stringify(modelSelected).includes('PRIVATE_'));
-for(const [path,route] of [
- ['https://private-host.example.test/payments/private-id?code=PRIVATE_URL_CANARY#PRIVATE_FRAGMENT_CANARY','/payments'],
- ['/prepared/00000000-0000-4000-8000-000000000705?token=PRIVATE_URL_CANARY','/prepared'],
-]){
- capturePageview(path);
- check('NR4-'+route,sent.at(-1).data[0].properties.$current_url==='https://app.example'+route);
-}
-const staleCapture=analyticsForCurrentSession();
-const queued=client.options.before_send({event:'settings_viewed',properties:{tab:'memory'}});
-configureAnalytics(undefined);
-const before=sent.length;
 captureAnalytics('settings_viewed',{tab:'general'});
-client._send_request({url:client.options.api_host+'/e/',data:[queued]});
-check('NR5-disabled',sent.length===before&&client.options.before_send(snapshot)===null);
-configureAnalytics(configuration,'web');flushFrames();
-check('AO-no-consent-duplicate',appOpens().length===1);
+captureAnalytics('phone_offer_answered',{choice:'telegram',path:'form'});
+captureAnalytics('onboarding_step_viewed',{step:'brain',direction:'forward'});
+const staleCapture=analyticsForCurrentSession();
+configureAnalytics(undefined);
+captureAnalytics('settings_viewed',{tab:'memory'});
+configureAnalytics(configuration,'web');
 staleCapture('settings_viewed',{tab:'memory'});
-client._send_request({url:client.options.api_host+'/e/',data:[queued]});
-client._retryQueue.retriableRequest({url:client.options.api_host+'/e/',data:[queued]});
-check('NR5-stale',sent.length===before);
 captureAnalytics('settings_viewed',{tab:'models'});
-check('NR5-current',sent.length===before+1&&sent.at(-1).data[0].properties.tab==='models');
-window.history.replaceState(null,'','/browser');
-setRequestAccount('synthetic-owner-two');configureAnalytics({...configuration,distinctId:'local:synthetic-owner-two'},'desktop');flushFrames();
-check('AO-no-secondary-route',appOpens().length===1);
 window.history.replaceState(null,'','/apps');
+setRequestAccount('synthetic-owner-two');
+configureAnalytics({...configuration,distinctId:'local:synthetic-owner-two'},'desktop');
 capturePageview('/apps');
-check('AO-primary-after-secondary',appOpens().length===2&&appOpens()[1].properties.route==='/apps'&&appOpens()[1].properties.surface==='desktop');
-check('NR1-owner-change',sent.at(-1).data[0].properties.surface==='desktop'&&configurations.every(options=>options.disable_session_recording===true));
-window.opener={};
-setRequestAccount('synthetic-owner-three');configureAnalytics({...configuration,distinctId:'local:synthetic-owner-three'},'desktop');flushFrames();
-check('AO-no-secondary-window',appOpens().length===2);
-window.opener=null;
-check('NR1-never-started',recordingStarts===0&&remoteLoads===0);
-check('NR3-no-replay-api',!Object.hasOwn(analytics,'analyticsReplaySession'));
-check('NR4-no-private-content',!JSON.stringify(sent).includes('PRIVATE_')&&!JSON.stringify(sent).includes('private-host'));
-configureAnalytics(undefined);dom.window.close();
-console.log(JSON.stringify({checks,eventCount:captured.length}));
-assert.ok(checks.every(check=>check.pass),checks.filter(check=>!check.pass).map(check=>check.id).join(', '));
+configureAnalytics(undefined);
+assert.deepEqual(calls,[]);
+assert.deepEqual(fetches,[]);
+assert.deepEqual(beacons,[]);
+assert.equal(Object.hasOwn(analytics,'analyticsReplaySession'),false);
+dom.window.close();
 `,
   });
   assert.equal(result.exitCode, 0, result.stdout + result.stderr);
 });
 
-test('desktop first-open capture follows consent changes while its bridge is pending', async () => {
+test('desktop first-open is never captured across consent changes', async () => {
   const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
     timeoutMs: 30_000,
     input: String.raw`
@@ -307,83 +206,49 @@ import assert from 'node:assert/strict';
 import {JSDOM} from 'jsdom';
 const dom=new JSDOM('<!doctype html>',{url:'https://app.example/onboarding'});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document});
-const calls=[];const captured=[];let resolveFirst;let accepted=0;let nativeFallback=false;let nativeMarker=false;
-const first=new Promise(resolve=>{resolveFirst=resolve});
+const bridgeCalls=[];const clientCalls=[];
+let resolveOpening;
+const pendingOpening=new Promise(resolve=>{resolveOpening=resolve});
 window.nodDesktop={
  getSettings:async()=>({}),
  takeAppOpening(consented,distinctId){
-  calls.push({consented,distinctId});
-  if(!consented)return Promise.resolve(null);
-  if(++accepted===1)return first;
-  if(nativeFallback)return Promise.resolve({openedAt:1700000002000,uuid:accepted===3?'00000000-0000-4000-8000-000000000004':'00000000-0000-4000-8000-000000000006',entry:'native_setup',loginItem:'registered',sinceBoot:'under_5m',...(nativeMarker?{serverConnectionTelemetryAvailable:true}:{})});
-  return Promise.resolve({openedAt:1700000001000,uuid:'00000000-0000-4000-8000-000000000002',entry:'app_ui',loginItem:'registered',sinceBoot:'under_5m'});
+  bridgeCalls.push({consented,distinctId});
+  return pendingOpening;
  },
 };
+const record=name=>function(...args){clientCalls.push([name,...args])};
 const client={
- init(_key,options){this.options=options;options.loaded?.()},
- capture(event,properties,options){
-  const value=this.options.before_send({event,properties,uuid:options?.uuid,timestamp:options?.timestamp});
-  if(value)captured.push(value);
-  return value;
- },
- _send_request(){},reset(){},set_config(options){this.options={...this.options,...options}},
+ init:record('init'),capture:record('capture'),_send_request:record('_send_request'),
+ reset:record('reset'),set_config:record('set_config'),
 };
 const {setAnalyticsClient,configureAnalytics,captureAnalytics}=await import('./src/web/lib/analytics.ts');
 const {setRequestAccount}=await import('./src/web/lib/api.ts');
 const settle=async()=>{for(let i=0;i<12;i++)await new Promise(setImmediate)};
-const distinctId='local:00000000-0000-4000-8000-000000000001';
-const configuration={enabled:true,distinctId,environment:'production',appVersion:'1.2.3'};
+const configuration={enabled:true,distinctId:'local:00000000-0000-4000-8000-000000000001',environment:'production',appVersion:'1.2.3'};
 setRequestAccount('owner-one');setAnalyticsClient(client);
 configureAnalytics(configuration,'desktop');
 configureAnalytics(configuration,'desktop');
 await settle();
-assert.deepEqual(calls.map(call=>call.consented),[true]);
 configureAnalytics({...configuration,enabled:false,distinctId:null},'desktop');
 configureAnalytics(configuration,'desktop');
-resolveFirst({openedAt:1700000000000,uuid:'00000000-0000-4000-8000-000000000003',entry:'native_setup'});
+resolveOpening({openedAt:1700000000000,uuid:'00000000-0000-4000-8000-000000000003',entry:'native_setup',loginItem:'registered',sinceBoot:'under_5m',serverConnectionTelemetryAvailable:true});
 await settle();
-assert.deepEqual(calls.map(call=>call.consented),[true,false,true]);
-assert.equal(captured.length,1);
-assert.equal(captured[0].properties.entry,'app_ui');
-assert.equal(captured[0].properties.route,'/onboarding');
-assert.equal(captured[0].properties.login_item,'registered');
-assert.equal(captured[0].properties.since_boot,'under_5m');
-assert.equal(captured[0].uuid,'00000000-0000-4000-8000-000000000002');
-assert.equal(new Date(captured[0].timestamp).getTime(),1700000001000);
-nativeFallback=true;
-window.history.replaceState(null,'','/apps');
 setRequestAccount('owner-two');
 configureAnalytics({...configuration,distinctId:'local:00000000-0000-4000-8000-000000000005'},'desktop');
 await settle();
-assert.equal(captured.length,2);
-assert.equal(captured[1].properties.entry,'native_setup');
-assert.equal(captured[1].properties.route,'/onboarding');
-assert.equal(captured[1].properties.server_connection_telemetry_available,undefined);
-assert.equal(captured[1].properties.login_item,undefined);
-assert.equal(captured[1].properties.since_boot,undefined);
-assert.equal(captured[1].uuid,'00000000-0000-4000-8000-000000000004');
-nativeMarker=true;
-setRequestAccount('owner-three');
-configureAnalytics({...configuration,distinctId:'local:00000000-0000-4000-8000-000000000007'},'desktop');
-await settle();
-assert.equal(captured.length,3);
-assert.equal(captured[2].properties.entry,'native_setup');
-assert.equal(captured[2].properties.server_connection_telemetry_available,true);
-assert.equal(captured[2].uuid,'00000000-0000-4000-8000-000000000006');
-const beforeLoginItem=captured.length;
+captureAnalytics('app_opened',{entry:'app_ui'});
 captureAnalytics('login_item_observed',{login_item:'registered'});
-captureAnalytics('login_item_observed',{login_item:'/Users/private-name'});
-const loginItems=captured.slice(beforeLoginItem).filter(event=>event.event==='login_item_observed');
-assert.equal(loginItems.length,1);
-assert.equal(loginItems[0].properties.login_item,'registered');
-assert.equal(JSON.stringify(captured.slice(beforeLoginItem)).includes('private-name'),false);
-configureAnalytics(undefined,'desktop');dom.window.close();
+configureAnalytics(undefined,'desktop');
+await settle();
+assert.deepEqual(bridgeCalls,[]);
+assert.deepEqual(clientCalls,[]);
+dom.window.close();
 `,
   });
   assert.equal(result.exitCode, 0, result.stdout + result.stderr);
 });
 
-test('the browser analytics bundle contains no session recorder implementation', async () => {
+test('the browser analytics bundle contains no posthog-js or session recorder', async () => {
   const bundled = await build({
     entryPoints: ['src/web/lib/analytics-client.ts'],
     bundle: true,
@@ -392,11 +257,13 @@ test('the browser analytics bundle contains no session recorder implementation',
     platform: 'browser',
     format: 'esm',
   });
-  assert.ok(Object.keys(bundled.metafile.inputs).some((path) => path.includes('posthog-js')));
   assert.deepEqual(
-    Object.keys(bundled.metafile.inputs).filter((path) => /posthog-recorder|rrweb/.test(path)),
+    Object.keys(bundled.metafile.inputs).filter((path) =>
+      /posthog-js|posthog-recorder|rrweb/.test(path),
+    ),
     [],
   );
+  assert.doesNotMatch(bundled.outputFiles[0]!.text, /posthog|rrweb|session.?record/i);
 });
 
 test('server analytics ignore obsolete replay links while preserving permitted events', async () => {
@@ -414,7 +281,7 @@ test('server analytics ignore obsolete replay links while preserving permitted e
     } as AnalyticsDelivery);
     assert.equal(captured.length, 1);
     assert.equal(captured[0].event, 'chat_stopped');
-    assert.equal(captured[0].properties.analytics_schema, 'v4');
+    assert.equal(captured[0].properties.analytics_schema, 'disabled');
     assert.equal(captured[0].properties.$session_id, undefined);
     assert.equal(Object.hasOwn(analytics, 'linkReplay'), false);
     assert.equal(Object.hasOwn(analytics, 'replaySession'), false);
@@ -626,7 +493,7 @@ test('onboarding answers and updates email update one profile only while usage s
   }
 });
 
-test('onboarding answers and consented contact stay queryable by separate installation identities', async () => {
+test('onboarding answers and consented contact are never captured or sent', async () => {
   const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
     timeoutMs: 30_000,
     input: String.raw`
@@ -636,29 +503,26 @@ import {JSDOM} from 'jsdom';
 import {createAnalytics} from './src/server/analytics.ts';
 import {createPostHogAnalytics} from './src/providers/posthog/analytics.ts';
 import {posthogConfig} from './src/shared/analytics.ts';
-import {legacyOnboardingChoiceProperties} from './src/shared/onboarding-analytics.ts';
+
+assert.equal(posthogConfig.key,'');
+assert.equal(posthogConfig.host,'');
+assert.equal(posthogConfig.schemaVersion,'disabled');
+const provider=createPostHogAnalytics();
+provider.capture({distinctId:'local:synthetic',event:'chat_stopped',properties:{}},new AbortController().signal);
+assert.equal(await provider.setPersonProperties({distinctId:'local:synthetic',properties:{email:'private@example.test'}},new AbortController().signal),false);
+await provider.shutdown();
 
 const dom=new JSDOM('<!doctype html>',{url:'https://app.example/onboarding'});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document});
 const {setAnalyticsClient,configureAnalytics,captureAnalytics}=await import('./src/web/lib/analytics.ts');
-const captured=[];
-const personRequests=[];
-globalThis.fetch=async (url,options)=>{
-  assert.equal(String(url),posthogConfig.host+'/i/v0/e/');
-  personRequests.push(JSON.parse(String(options.body)));
-  return Response.json({status:'Ok'});
-};
+const fetches=[];const clientCalls=[];
+globalThis.fetch=async url=>{fetches.push(String(url));return Response.json({status:'Ok'})};
+const record=name=>function(...args){clientCalls.push([name,...args])};
 const client={
-  init(_key,options){this.options=options;this.distinctId=options.bootstrap.distinctID;options.loaded?.()},
-  capture(event,properties={}){
-    const value=this.options.before_send({event,properties:{...properties,distinct_id:this.distinctId}});
-    if(value)this._send_request({url:this.options.api_host+'/e/',data:[value]});
-  },
-  _send_request(request){captured.push(...request.data)},
-  _retryQueue:{retriableRequest(){},unload(){},resume(){}},
-  _requestQueue:{unload(){}},
-  reset(options){this.distinctId=options.bootstrap.distinctID},
-  set_config(options){this.options={...this.options,...options}},
+ init:record('init'),capture:record('capture'),_send_request:record('_send_request'),
+ _retryQueue:{retriableRequest:record('retriableRequest'),unload(){},resume(){}},
+ _requestQueue:{unload(){}},
+ reset:record('reset'),set_config:record('set_config'),
 };
 setAnalyticsClient(client);
 const ids=[randomUUID(),randomUUID(),randomUUID()];
@@ -687,73 +551,23 @@ const noEmailProfile={
 };
 try{
   configureAnalytics(withEmail.configuration(owners[0]),'web');
-  assert.equal(await withEmail.setOnboardingProfileAnswers(owners[0],fullProfile),true);
-  captureAnalytics('onboarding_profile_answered',{
-    ...fullAnswers,email:'private@example.test',roleText:'SYNTHETIC_PRIVATE_ROLE',
-    jobsText:'SYNTHETIC_PRIVATE_JOB',
-  });
-  assert.equal(await withEmail.setUpdatesEmail(owners[0],'researcher-a@example.test'),true);
+  assert.equal(await withEmail.setOnboardingProfileAnswers(owners[0],fullProfile),false);
+  captureAnalytics('onboarding_profile_answered',{...fullAnswers,email:'private@example.test'});
+  assert.equal(await withEmail.setUpdatesEmail(owners[0],'researcher-a@example.test'),false);
   captureAnalytics('onboarding_updates_email_submitted');
+  withEmail.capture(owners[0],{event:'chat_stopped'});
 
   configureAnalytics(withoutEmail.configuration(owners[1]),'web');
-  assert.equal(await withoutEmail.setOnboardingProfileAnswers(owners[1],noEmailProfile),true);
-  captureAnalytics('onboarding_profile_answered',{
-    ...fullAnswers,role_owner:false,role_agency:true,role_other:false,
-    who_for:'me',company_size:'11_100',job_calendar:false,job_routines:true,job_other:false,
-  });
+  assert.equal(await withoutEmail.setOnboardingProfileAnswers(owners[1],noEmailProfile),false);
+  captureAnalytics('onboarding_profile_answered',{...fullAnswers,role_owner:false,role_agency:true,who_for:'me',company_size:'11_100'});
 
   configureAnalytics(optedOut.configuration(owners[2]),'web');
   captureAnalytics('onboarding_profile_answered',fullAnswers);
   assert.equal(await optedOut.setOnboardingProfileAnswers(owners[2],fullProfile),false);
   assert.equal(await optedOut.setUpdatesEmail(owners[2],'researcher-c@example.test'),false);
 
-  const eventsById=Map.groupBy(captured,event=>event.properties.distinct_id);
-  const [firstId,secondId,thirdId]=ids.map(id=>'local:'+id);
-  assert.deepEqual([...eventsById.keys()],[firstId,secondId]);
-  const first=eventsById.get(firstId);
-  const second=eventsById.get(secondId);
-  assert.deepEqual(first.map(event=>event.event),[
-    'app_opened','onboarding_profile_answered','onboarding_updates_email_submitted',
-  ]);
-  assert.deepEqual(second.map(event=>event.event),['app_opened','onboarding_profile_answered']);
-  for(const [key,value] of Object.entries(fullAnswers))
-    assert.equal(first[1].properties[key],value,key);
-  assert.equal(second[1].properties.role_agency,true);
-  assert.equal(second[1].properties.who_for,'me');
-  assert.equal(second[1].properties.company_size,'11_100');
-  assert.equal(eventsById.has(thirdId),false);
-  assert.equal(personRequests.length,3);
-  assert.ok(personRequests.every(request=>request.event==='$set'));
-  assert.deepEqual(personRequests.map(request=>request.distinct_id),[firstId,firstId,secondId]);
-  const personKeys=[
-    'onboarding_profile_completed','onboarding_scope','onboarding_roles',
-    'onboarding_who_for','onboarding_company_size','onboarding_jobs',
-  ];
-  assert.deepEqual(Object.keys(personRequests[0].properties.$set).sort(),personKeys.sort());
-  assert.equal(personRequests[0].properties.$set.onboarding_profile_completed,true);
-  assert.equal(personRequests[0].properties.$set.onboarding_scope,'work');
-  assert.deepEqual(personRequests[0].properties.$set.onboarding_roles,['owner','engineering','other']);
-  assert.equal(personRequests[0].properties.$set.onboarding_who_for,'clients');
-  assert.equal(personRequests[0].properties.$set.onboarding_company_size,'2_10');
-  assert.deepEqual(personRequests[0].properties.$set.onboarding_jobs,['email','calendar','meetings','research','other']);
-  assert.deepEqual(personRequests[0].properties.$unset,legacyOnboardingChoiceProperties);
-  assert.equal(personRequests[0].properties.$set.email,undefined);
-  assert.equal(personRequests[0].properties.$set.nod_updates_email_consent,undefined);
-  assert.equal(personRequests[1].properties.$set.email,'researcher-a@example.test');
-  assert.equal(personRequests[1].properties.$set.nod_updates_email_consent,true);
-  assert.equal(personRequests[1].properties.$unset,undefined);
-  assert.equal(personRequests[2].properties.$set.onboarding_scope,'work');
-  assert.deepEqual(personRequests[2].properties.$set.onboarding_roles,['agency','engineering']);
-  assert.equal(personRequests[2].properties.$set.onboarding_who_for,'me');
-  assert.equal(personRequests[2].properties.$set.onboarding_company_size,'11_100');
-  assert.deepEqual(personRequests[2].properties.$set.onboarding_jobs,['email','meetings','research','routines']);
-  assert.deepEqual(personRequests[2].properties.$unset,legacyOnboardingChoiceProperties);
-  assert.equal(personRequests[2].properties.$set.email,undefined);
-  assert.equal(personRequests[2].properties.$set.nod_updates_email_consent,undefined);
-  assert.equal(JSON.stringify(captured).includes('example.test'),false);
-  assert.equal(JSON.stringify(captured).includes('SYNTHETIC_PRIVATE'),false);
-  assert.equal(JSON.stringify(personRequests).includes('SYNTHETIC_PRIVATE'),false);
-  assert.equal(JSON.stringify(personRequests).includes(thirdId),false);
+  assert.deepEqual(clientCalls,[]);
+  assert.deepEqual(fetches,[]);
 }finally{
   configureAnalytics(undefined);
   await Promise.all(analytics.map(entry=>entry.shutdown()));
@@ -1255,7 +1069,7 @@ test('analytics reject the old provider field instead of accepting two contracts
   }
 });
 
-test('deferred analytics client loading flushes cold-load events, drops opted-out buffers on re-enable, and drops stale-account buffers at flush', async () => {
+test('deferred analytics client loading never flushes events in any consent or account state', async () => {
   const cwd = process.cwd();
   for (const mode of [
     'flush',
@@ -1289,27 +1103,21 @@ test('deferred analytics client loading flushes cold-load events, drops opted-ou
             capturePageview,
             captureAnalytics,
           } = await import('./src/web/lib/analytics.ts');
-          const captured = [];
+          const calls = [];
+          const fetches = [];
+          const beacons = [];
+          globalThis.fetch = async (url) => { fetches.push(String(url)); return Response.json({}); };
+          Object.defineProperty(dom.window.navigator, 'sendBeacon', {
+            configurable: true,
+            value: (url, body) => { beacons.push([url, body]); return true; },
+          });
+          const record = (name) => function (...args) { calls.push([name, ...args]); };
           const client = {
-            options: undefined,
-            init(_key, options) {
-              this.options = options;
-            },
-            capture(event, properties = {}) {
-              const sanitized = this.options?.before_send?.({
-                uuid: '0190c1a2-0000-7000-8000-000000000099',
-                event,
-                timestamp: new Date(),
-                properties,
-              });
-              if (sanitized) captured.push([sanitized.event, sanitized.properties.route, sanitized.properties.step]);
-              return sanitized;
-            },
-            _send_request() {},
-            set_config(options) {
-              this.options = { ...this.options, ...options };
-            },
-            reset() {},
+            init: record('init'),
+            capture: record('capture'),
+            _send_request: record('_send_request'),
+            set_config: record('set_config'),
+            reset: record('reset'),
           };
           setRequestAccount('owner-one');
           configureAnalytics(
@@ -1345,17 +1153,11 @@ test('deferred analytics client loading flushes cold-load events, drops opted-ou
             setRequestAccount('owner-two');
           }
           setAnalyticsClient(client);
-          if (${JSON.stringify(mode)} === 'flush') {
-            assert.deepEqual(captured, [
-              ['app_opened', '/', undefined],
-              ['$pageview', '/', undefined],
-              ['onboarding_step_viewed', '/', 'brain'],
-            ]);
-          } else if (${JSON.stringify(mode)} === 'opt_out_before_load') {
-            assert.deepEqual(captured, []);
-          } else {
-            assert.deepEqual(captured, [['app_opened', '/', undefined]]);
-          }
+          capturePageview('/');
+          captureAnalytics('onboarding_step_viewed', { step: 'brain', direction: 'forward' });
+          assert.deepEqual(calls, []);
+          assert.deepEqual(fetches, []);
+          assert.deepEqual(beacons, []);
           dom.window.close();
         `,
       ],
@@ -1365,7 +1167,7 @@ test('deferred analytics client loading flushes cold-load events, drops opted-ou
   }
 });
 
-test('buffered analytics keep their fire timestamp and flush sanitized on page hide', async () => {
+test('buffered analytics are never flushed on page hide or client load', async () => {
   const cwd = process.cwd();
   for (const mode of ['timestamp', 'hidden_beacon', 'burst_no_loss', 'ios_ua'] as const) {
     const result = await runProcess(
@@ -1393,82 +1195,49 @@ test('buffered analytics keep their fire timestamp and flush sanitized on page h
           const { setRequestAccount } = await import('./src/web/lib/api.ts');
           const { configureAnalytics, setAnalyticsClient, capturePageview, captureAnalytics } =
             await import('./src/web/lib/analytics.ts');
-          const captured = [];
+          const calls = [];
+          const fetches = [];
+          const beacons = [];
+          globalThis.fetch = async (url) => { fetches.push(String(url)); return Response.json({}); };
+          Object.defineProperty(dom.window.navigator, 'sendBeacon', {
+            configurable: true,
+            value: (url, body) => { beacons.push([url, body]); return true; },
+          });
+          const record = (name) => function (...args) { calls.push([name, ...args]); };
           const client = {
-            options: undefined,
-            init(_key, options) { this.options = options; },
-            capture(event, properties = {}, options = {}) {
-              const sanitized = this.options?.before_send?.({
-                uuid: '0190c1a2-0000-7000-8000-000000000099',
-                event, timestamp: options.timestamp ?? new Date(), properties,
-              });
-              if (sanitized) captured.push([sanitized.event, options.timestamp ? options.timestamp.getTime() : null, sanitized.properties.delivery]);
-              return sanitized;
-            },
-            _send_request() {},
-            set_config(options) { this.options = { ...this.options, ...options }; },
-            reset() {},
+            init: record('init'),
+            capture: record('capture'),
+            _send_request: record('_send_request'),
+            set_config: record('set_config'),
+            reset: record('reset'),
           };
           setRequestAccount('owner-one');
           configureAnalytics({ enabled: true, distinctId: 'local:owner-one', environment: 'development' }, 'web');
-          const fireTime = Date.now();
           capturePageview('/');
           captureAnalytics('onboarding_step_viewed', { step: 'brain', direction: 'forward', private: 'synthetic-private' });
           if (${JSON.stringify(mode)} === 'timestamp') {
             await new Promise((r) => setTimeout(r, 60));
             setAnalyticsClient(client);
-            const stamped = captured.filter((c) => c[1] !== null);
-            assert.ok(stamped.length >= 2, 'buffered events flushed');
-            for (const [, ts] of stamped) assert.ok(ts <= fireTime + 25, 'fire timestamp preserved, not flush time');
-            assert.ok(captured.every((c) => c[2] === 'sdk'), 'sdk events carry the sdk delivery marker');
-          } else if (${JSON.stringify(mode)} === 'burst_no_loss') {
-            const bodies = [];
-            Object.defineProperty(dom.window.navigator, 'sendBeacon', {
-              configurable: true,
-              value: (url, body) => { bodies.push(body); return true; },
-            });
-            for (let i = 0; i < 98; i++)
-              captureAnalytics('onboarding_step_viewed', { step: 'brain', direction: 'forward' });
-            Object.defineProperty(dom.window.document, 'visibilityState', { configurable: true, value: 'hidden' });
-            dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
-            const total = bodies.reduce((a, b) => a + JSON.parse(b).batch.length, 0);
-            assert.equal(total, 100, 'pre-load burst is flushed, not dropped at the cap');
-          } else if (${JSON.stringify(mode)} === 'ios_ua') {
-            Object.defineProperty(dom.window.navigator, 'userAgent', {
-              configurable: true,
-              value:
-                'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0 Mobile/15E148 Safari/604.1',
-            });
-            const bodies = [];
-            Object.defineProperty(dom.window.navigator, 'sendBeacon', {
-              configurable: true,
-              value: (url, body) => { bodies.push(body); return true; },
-            });
-            Object.defineProperty(dom.window.document, 'visibilityState', { configurable: true, value: 'hidden' });
-            dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
-            const props = JSON.parse(bodies[0]).batch[0].properties;
-            assert.equal(props.$os, 'iOS', 'iOS UA is not mislabeled Mac OS X');
-            assert.equal(props.$browser, 'Chrome', 'iOS Chrome (CriOS) is Chrome, not Safari');
-            assert.equal(props.$device_type, 'Mobile');
+            capturePageview('/');
           } else {
-            const beacons = [];
-            Object.defineProperty(dom.window.navigator, 'sendBeacon', {
-              configurable: true,
-              value: (url, body) => { beacons.push([url, body]); return true; },
-            });
+            if (${JSON.stringify(mode)} === 'burst_no_loss') {
+              for (let i = 0; i < 98; i++)
+                captureAnalytics('onboarding_step_viewed', { step: 'brain', direction: 'forward' });
+            }
+            if (${JSON.stringify(mode)} === 'ios_ua') {
+              Object.defineProperty(dom.window.navigator, 'userAgent', {
+                configurable: true,
+                value:
+                  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0 Mobile/15E148 Safari/604.1',
+              });
+            }
             Object.defineProperty(dom.window.document, 'visibilityState', { configurable: true, value: 'hidden' });
             dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
-            assert.equal(beacons.length, 1, 'hidden page flushes the buffer via beacon');
-            const payload = JSON.parse(beacons[0][1]);
-            assert.ok(beacons[0][0].endsWith('/batch/'));
-            assert.ok(payload.batch.length >= 2, 'buffered events beaconed');
-            assert.ok(!beacons[0][1].includes('synthetic-private'), 'beacon path redacts private props');
-            const beaconProps = payload.batch[0].properties;
-            assert.equal(beaconProps.delivery, 'beacon', 'beacon events carry the beacon delivery marker');
-            assert.ok(beaconProps.$device_type, 'beacon carries device type');
-            assert.ok(beaconProps.$browser, 'beacon carries browser');
-            assert.ok(beaconProps.$os, 'beacon carries os');
+            setAnalyticsClient(client);
           }
+          assert.deepEqual(calls, []);
+          assert.deepEqual(fetches, []);
+          assert.deepEqual(beacons, []);
           dom.window.close();
         `,
       ],

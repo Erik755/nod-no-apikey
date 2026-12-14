@@ -3079,9 +3079,9 @@ describe('analytics privacy', () => {
       spans.push(...(request.body as any).resourceSpans[0].scopeSpans[0].spans);
       return {};
     });
-    const telemetry = createOtlpTelemetry(await collector.listen({ host: '127.0.0.1', port: 0 }))!;
+    const telemetry = createOtlpTelemetry(await collector.listen({ host: '127.0.0.1', port: 0 }));
+    assert.equal(telemetry, undefined);
     t.after(() => collector.close());
-    t.after(() => telemetry.shutdown());
     const captured: Parameters<ProductAnalytics['capture']>[0][] = [];
     const analytics = await createAnalytics({
       provider: { capture: (event) => captured.push(event), shutdown: async () => {} },
@@ -3176,9 +3176,7 @@ describe('analytics privacy', () => {
     assert.equal(plan.properties.cost_usd, 0.001);
     analytics.setUsageData('owner-fixture', false);
     await opened.prompt('Synthetic private content', []);
-    await telemetry.shutdown();
-    assert.equal(spans.length, 3);
-    assert.equal(spans[0].traceId, spans[1].traceId);
+    assert.deepEqual(spans, []);
     assert.equal(captured.filter((event) => event.event === 'model_used').length, 2);
   });
 
@@ -7302,25 +7300,25 @@ test('feedback activity keeps only bounded technical facts, expires locally and 
   await assert.rejects(api('/api/apps/private-account?secret=private'), /private person/);
   for (let index = 0; index < 110; index++)
     capturePageview(`/payments/private-person-${index}?secret=private`);
+  assert.equal(requests, 1);
   assert.deepEqual(
     feedbackActivitySnapshot().map((row) => row.properties),
-    [
-      { screen: '/payments' },
-      { area: 'chat', action: 'send' },
-      { area: 'apps', method: 'GET', status: 503, reason: 'http' },
-    ],
+    [{ area: 'apps', method: 'GET', status: 503, reason: 'http' }],
   );
   assert.ok(!JSON.stringify(feedbackActivitySnapshot()).includes('private'));
   capturePageview('/apps');
   capturePageview('/payments/private-person');
-  assert.equal(feedbackActivitySnapshot().filter((row) => row.event === 'screen').length, 3);
+  assert.equal(feedbackActivitySnapshot().filter((row) => row.event === 'screen').length, 0);
   t.mock.timers.tick(1_800_001);
   capturePageview('/payments/private-person');
-  assert.equal(feedbackActivitySnapshot().filter((row) => row.event === 'screen').length, 1);
+  assert.equal(feedbackActivitySnapshot().filter((row) => row.event === 'screen').length, 0);
+  assert.deepEqual(feedbackActivitySnapshot(), []);
   setRequestAccount('diagnostic-owner-two');
   assert.deepEqual(feedbackActivitySnapshot(), []);
   capturePageview('/payments/private-person');
-  assert.equal(feedbackActivitySnapshot().length, 1);
+  captureAnalytics('ui_error', { area: 'chat', action: 'send' });
+  assert.equal(feedbackActivitySnapshot().length, 0);
+  assert.equal(requests, 1);
   feedbackActivity.clear();
   for (const [path, area] of [
     ['/api/thread/stop', 'chat'],

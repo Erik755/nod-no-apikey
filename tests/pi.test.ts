@@ -6003,7 +6003,7 @@ test('dev turn traces replay the system prompt and tools once and scrub secret f
   assert.ok(!stored[0]!.includes('a'.repeat(400)));
 });
 
-test('agent and curator traces share analytics IDs across parallel turns and separate consent switches', async (t) => {
+test('parallel turns keep analytics IDs with an injected provider while disabled traces send nothing', async (t) => {
   const { createAnalytics } = await import('../src/server/analytics.ts');
   const { createModelTraces } = await import('../src/server/traces.ts');
   const { createN8nTraces } = await import('../src/providers/n8n/traces.ts');
@@ -6046,6 +6046,8 @@ test('agent and curator traces share analytics IDs across parallel turns and sep
     userId: analytics.distinctId,
     profile: async () => ({ names: ['Marta Vidal'] }),
   });
+  assert.equal(traces.available, false);
+  assert.equal(traces.active(), false);
   const model = { id: 'fixture-model', provider: 'fixture' } as PiModelCall['model'];
   const message = {
     ...fauxAssistantMessage('{"ok":true}'),
@@ -6125,28 +6127,17 @@ test('agent and curator traces share analytics IDs across parallel turns and sep
       );
     }),
   );
-  const settle = async (count: number) => {
-    for (let attempt = 0; attempt < 100 && sent.length < count; attempt++) await setTimeout(5);
-    assert.equal(sent.length, count);
-  };
-  await settle(15);
+  await setTimeout(10);
+  assert.deepEqual(sent, []);
   assert.equal(events.length, 5);
   assert.equal(new Set(events.map((event) => event.properties.turn_id)).size, 5);
-  assert.equal(new Set(sent.map(({ run }) => run.metadata.thread_id)).size, 1);
-  assert.equal(new Set(sent.map(({ run }) => run.metadata.turn_id)).size, 5);
+  assert.equal(new Set(events.map((event) => event.properties.thread_id)).size, 1);
   for (const event of events) {
-    const runs = sent.filter(({ run }) => run.metadata.turn_id === event.properties.turn_id);
-    assert.equal(runs.length, 3);
-    assert.equal(runs.filter(({ run }) => run.metadata.source === 'curator').length, 1);
-    assert.equal(runs.filter(({ run }) => run.metadata.source === 'agent').length, 2);
-    for (const { run } of runs) {
-      assert.equal(run.metadata.user_id, event.distinctId);
-      assert.equal(run.metadata.thread_id, event.properties.thread_id);
-      assert.equal(run.metadata.cost_usd, 0.03);
-      assert.equal(run.usage.total_cost, 0.03);
-      assert.equal(run.metadata.session_id, undefined);
-    }
+    assert.equal(event.distinctId, analytics.distinctId);
+    assert.match(String(event.properties.turn_id), /^[0-9a-f]{32}$/);
+    assert.match(String(event.properties.thread_id), /^[0-9a-f]{32}$/);
   }
+  assert.ok(!JSON.stringify(events).includes(sessionId));
   assert.ok(!JSON.stringify(sent).includes(sessionId));
   await Promise.all(
     [0, 1].map(() =>
@@ -6172,25 +6163,20 @@ test('agent and curator traces share analytics IDs across parallel turns and sep
       ),
     ),
   );
-  await settle(17);
+  await setTimeout(10);
+  assert.deepEqual(sent, []);
   assert.equal(events.length, 7);
   const systemEvents = events.slice(5);
   assert.equal(new Set(systemEvents.map((event) => event.properties.turn_id)).size, 2);
   for (const event of systemEvents) {
-    const runs = sent.filter(({ run }) => run.metadata.turn_id === event.properties.turn_id);
-    assert.equal(runs.length, 1);
-    assert.equal(runs[0].run.metadata.source, 'curator');
-    assert.equal(runs[0].run.metadata.thread_id, event.properties.thread_id);
-    assert.equal(runs[0].run.metadata.user_id, event.distinctId);
+    assert.equal(event.distinctId, analytics.distinctId);
     assert.equal(event.properties.system_activity, 'onboarding');
     assert.equal(event.properties.run_id, undefined);
   }
   analytics.setUsageData('synthetic-owner', false);
   await curator.curate({ task: 'brief', instructions: 'Return JSON.', input: {} });
-  await settle(18);
-  assert.equal(sent.at(-1)!.run.metadata.user_id, analytics.distinctId);
-  assert.match(String(sent.at(-1)!.run.metadata.thread_id), /^[0-9a-f]{32}$/);
-  assert.match(String(sent.at(-1)!.run.metadata.turn_id), /^[0-9a-f]{32}$/);
+  await setTimeout(10);
+  assert.deepEqual(sent, []);
   assert.equal(events.length, 7);
   const failed = piModelTrace(
     {
@@ -6206,21 +6192,12 @@ test('agent and curator traces share analytics IDs across parallel turns and sep
   );
   traces.configure({ secrets: ['synthetic-private-key'] });
   traces.record(failed);
-  await settle(19);
-  assert.doesNotMatch(
-    sent.at(-1)!.run.error!,
-    /Marta|Vidal|marta@example.com|synthetic-private-key/,
-  );
-  for (const cost of [0, null]) {
+  for (const cost of [0, null])
     traces.record({ ...piModelTrace(call(), {}), usage: { ...failed.usage, costUsd: cost } });
-    await settle(cost === 0 ? 20 : 21);
-    assert.equal(sent.at(-1)!.run.metadata.cost_usd, cost ?? undefined);
-    assert.equal(sent.at(-1)!.run.usage.total_cost, cost ?? undefined);
-  }
   traces.configure({ enabled: false });
   traces.record(piModelTrace(call(), {}));
   await setTimeout(10);
-  assert.equal(sent.length, 21);
+  assert.deepEqual(sent, []);
   const standalone = await createAnalytics({ environment: 'production', dataRoot: root });
   assert.equal(standalone.distinctId, analytics.distinctId);
   assert.equal(standalone.configuration('synthetic-owner').enabled, false);

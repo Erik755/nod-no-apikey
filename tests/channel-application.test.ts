@@ -18,10 +18,8 @@ import type { MessagingAttachment } from '../src/ports/messaging.ts';
 import { createLedger } from '../src/server/ledger.ts';
 import { fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
 import { createPostHogAnalytics } from '../src/providers/posthog/analytics.ts';
-import { posthogConfig } from '../src/shared/analytics.ts';
 import { accessCookie } from '../src/server/access.ts';
 import { analyticsRoutes, createAnalytics } from '../src/server/analytics.ts';
-import { gunzipSync } from 'node:zlib';
 import { createSpeech } from '../src/server/speech.ts';
 import { createOpenAISpeechProvider } from '../src/providers/openai/speech.ts';
 import { createElevenLabsSpeechProvider } from '../src/providers/elevenlabs/speech.ts';
@@ -442,15 +440,12 @@ test('OpenAI previews preserve configured voices and enforce the selected speech
   }
 });
 
-test('analytics drops revoked owner queues while preserving another owner and rechecks dispatch consent', async (t) => {
-  const received: { distinct_id: string; event: string; properties: Record<string, unknown> }[] =
-    [];
-  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
-    const raw =
-      typeof options.body === 'string'
-        ? options.body
-        : gunzipSync(options.body as Uint8Array).toString();
-    received.push(...JSON.parse(raw).batch);
+test('analytics sends nothing with the disabled PostHog provider, even for consented owners', async (t) => {
+  const received: unknown[] = [];
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCalls++;
+    received.push('fetch');
     return Response.json({ status: 1 });
   });
   const installationId = randomUUID();
@@ -470,13 +465,9 @@ test('analytics drops revoked owner queues while preserving another owner and re
   }
   analytics.setUsageData('alex', false);
   await analytics.shutdown();
-  assert.deepEqual(
-    received.map((event) => [event.distinct_id, event.event]),
-    [[local, 'chat_stopped']],
-  );
-  assert.equal(received[0]?.properties.$process_person_profile, false);
+  assert.deepEqual(received, []);
+  assert.equal(fetchCalls, 0);
 
-  received.length = 0;
   const ownerBound = createPostHogAnalytics();
   const signal = new AbortController().signal;
   ownerBound.capture({ distinctId: local, event: 'chat_stopped', properties: {} }, signal);
@@ -485,26 +476,15 @@ test('analytics drops revoked owner queues while preserving another owner and re
     signal,
   );
   await ownerBound.shutdown();
-  assert.deepEqual(
-    received.map((event) => event.distinct_id),
-    [local],
-  );
+  assert.deepEqual(received, []);
+  assert.equal(fetchCalls, 0);
 });
 
-test('person properties use an awaited PostHog update independent of event capture', async (t) => {
-  const requests: { url: string; options: RequestInit }[] = [];
-  let status = 200;
-  let responseBody = '{"status":"Ok"}';
-  let waitForAbort = false;
-  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-    requests.push({ url: String(url), options });
-    if (waitForAbort)
-      return new Promise<Response>((_resolve, reject) => {
-        options.signal?.addEventListener('abort', () => reject(options.signal?.reason), {
-          once: true,
-        });
-      });
-    return new Response(responseBody, { status });
+test('person properties are never sent by the disabled PostHog provider', async (t) => {
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCalls++;
+    return Response.json({ status: 'Ok' });
   });
   const analytics = createPostHogAnalytics();
   t.after(() => analytics.shutdown());
@@ -513,43 +493,19 @@ test('person properties use an awaited PostHog update independent of event captu
     distinctId: 'local:synthetic-installation',
     properties: { email: 'owner@example.test', onboarding_focus: 'mostly_work' },
   };
-  assert.equal(await analytics.setPersonProperties(profile, new AbortController().signal), true);
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0]?.url, `${posthogConfig.host}/i/v0/e/`);
-  assert.equal(requests[0]?.options.method, 'POST');
-  assert.equal(new Headers(requests[0]?.options.headers).get('content-type'), 'application/json');
-  assert.equal(requests[0]?.options.redirect, 'error');
-  assert.deepEqual(JSON.parse(String(requests[0]?.options.body)), {
-    api_key: posthogConfig.key,
-    event: '$set',
-    distinct_id: profile.distinctId,
-    properties: { $set: profile.properties, $geoip_disable: true },
-  });
-
-  status = 503;
   assert.equal(await analytics.setPersonProperties(profile, new AbortController().signal), false);
-  assert.equal(requests.length, 2);
-
-  status = 200;
-  responseBody = '{"status":"Ok","quota_limited":["events"]}';
-  assert.equal(await analytics.setPersonProperties(profile, new AbortController().signal), false);
-  responseBody = '{"status":"Failed"}';
-  assert.equal(await analytics.setPersonProperties(profile, new AbortController().signal), false);
-  responseBody = '{"status":';
-  assert.equal(await analytics.setPersonProperties(profile, new AbortController().signal), false);
-  assert.equal(requests.length, 5);
+  assert.equal(fetchCalls, 0);
 
   const aborted = new AbortController();
   aborted.abort();
   assert.equal(await analytics.setPersonProperties(profile, aborted.signal), false);
-  assert.equal(requests.length, 5);
+  assert.equal(fetchCalls, 0);
 
-  waitForAbort = true;
   const inFlight = new AbortController();
   const update = analytics.setPersonProperties(profile, inFlight.signal);
   inFlight.abort();
   assert.equal(await update, false);
-  assert.equal(requests.length, 6);
+  assert.equal(fetchCalls, 0);
 });
 
 test(

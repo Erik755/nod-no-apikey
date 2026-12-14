@@ -24,6 +24,14 @@ regexTarget = "match"
 regexes = ["^waiting_credentials',waiting_reason='$"]
 
 [[allowlists]]
+description = "The public PostHog ingestion token is intentionally bundled with the client."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['^src/shared/analytics\.ts$', '^src/shared/posthog-host\.json$', '^deployment/n8n/desktop-releases\.mjs$']
+regexTarget = "secret"
+regexes = ['^phc_tLmmvBasQMKWVJ2BiwhEzVVDD3Rh9qDq2VTmw3qTm6EV$']
+
+[[allowlists]]
 description = "Tests, fixtures and eval worlds hold synthetic values. Only the keyword and entropy rule is skipped there; provider key formats still fail."
 targetRules = ["generic-api-key"]
 paths = [
