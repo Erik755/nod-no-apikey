@@ -12,8 +12,11 @@ export interface McpMessageAttachment {
   name: string;
   mimeType: string;
   size?: number;
-  localPath?: string;
+  path?: string;
   url?: string;
+  downloadUrl?: string;
+  base64Url?: string;
+  localPath?: string;
 }
 
 export interface McpUserAttentionState {
@@ -338,6 +341,8 @@ export interface McpPostReplyResult {
   alreadyAnswered?: boolean;
   reason?: 'already_answered';
   textDiscarded?: boolean;
+  pushedToClients?: number;
+  createdAt?: string;
 }
 
 export type McpLocalFileOp = 'write' | 'mkdir' | 'list' | 'read' | 'delete';

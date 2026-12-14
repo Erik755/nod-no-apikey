@@ -1274,6 +1274,21 @@
         }
         if (ev.type === 'stream_done') {
           liveStream = null;
+          if (ev.messageId && ev.text && !messages.some((m) => m.id === ev.messageId)) {
+            messages = [
+              ...messages.slice(-15),
+              {
+                id: ev.messageId,
+                role: 'assistant',
+                text: ev.text,
+                attachments: [],
+                createdAt: ev.createdAt || new Date().toISOString(),
+              },
+            ];
+            if (mode === 'chat') {
+              seenAssistantIds.add(ev.messageId);
+            }
+          }
           renderChatLog();
           if (!ev.mainFocused && mode !== 'chat' && mode !== 'agents' && ev.text) {
             const sender =

@@ -2651,6 +2651,87 @@ test('Real-time WebSocket chat: streaming, non-streaming, <1s interrupt, 2s user
     assert.equal(audioDl.headers.get('content-type'), 'audio/webm');
     assert.deepEqual(Buffer.from(await audioDl.arrayBuffer()), webmBytes);
 
+    const photoB64Res = await fetch(`${instinctBase}/attachments/${photoId}?format=base64`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    assert.equal(photoB64Res.status, 200);
+    const photoB64Json = (await photoB64Res.json()) as {
+      ok: boolean;
+      id: string;
+      mimeType: string;
+      size: number;
+      base64: string;
+      dataUrl: string;
+    };
+    assert.equal(photoB64Json.ok, true);
+    assert.equal(photoB64Json.id, photoId);
+    assert.equal(photoB64Json.mimeType, 'image/png');
+    assert.equal(photoB64Json.size, pngBytes.length);
+    assert.equal(photoB64Json.base64, pngBytes.toString('base64'));
+    assert.ok(photoB64Json.dataUrl.startsWith('data:image/png;base64,'));
+
+    const listAttsRes = await fetch(`${instinctBase}/attachments?limit=10`, {
+      headers: { Authorization: `Bearer ${mcpSecret}` },
+    });
+    const listAttsJson = (await listAttsRes.json()) as {
+      ok: boolean;
+      attachments: Array<{ id: string; url?: string; downloadUrl?: string; base64Url?: string }>;
+    };
+    assert.equal(listAttsJson.ok, true);
+    const listedPhoto = listAttsJson.attachments.find((a) => a.id === photoId);
+    assert.ok(listedPhoto?.url?.startsWith(`http://127.0.0.1:${port}/api/instinct/attachment/`));
+    assert.ok(listedPhoto?.base64Url?.endsWith('?format=base64'));
+
+    const issueInstinctTokRes = await fetch(
+      `http://127.0.0.1:${port}/api/mcp/agent-tokens/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          cookie: `nod-access-${port}=${accessSecret}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ agentId: 'instinct', agentName: 'Instinct' }),
+      },
+    );
+    assert.equal(issueInstinctTokRes.status, 200);
+    const issuedTok = (await issueInstinctTokRes.json()) as { ok: boolean; token: string };
+    assert.equal(issuedTok.ok, true);
+    assert.ok(issuedTok.token.length >= 32);
+
+    const directMsgId = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee6';
+    fakePool.addUserMessage(directMsgId, 'Respuesta directa sin intermediario');
+    const tDirectStart = performance.now();
+    const directReplyRes = await fetch(`${instinctBase}/reply`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${issuedTok.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        text: 'Respuesta directa al instante vía socket',
+        replyToMessageId: directMsgId,
+      }),
+    });
+    assert.equal(directReplyRes.status, 200);
+    const directReplyJson = (await directReplyRes.json()) as {
+      ok: boolean;
+      published?: boolean;
+      pushedToClients?: number;
+      messageId: string;
+    };
+    assert.equal(directReplyJson.ok, true);
+    assert.equal(directReplyJson.published, true);
+    assert.ok((directReplyJson.pushedToClients ?? 0) >= 1);
+    const directPushedEvt = await chatWs.nextMatching(
+      (m) => m.type === 'stream_done' && m.messageId === directReplyJson.messageId,
+    );
+    const directPushMs = performance.now() - tDirectStart;
+    assert.equal(directPushedEvt.text, 'Respuesta directa al instante vía socket');
+    assert.ok(
+      directPushMs < 500,
+      `Expected direct reply push < 500ms, got ${directPushMs.toFixed(1)}ms`,
+    );
+
     const httpMsgsRes = await fetch(`${instinctBase}/messages?agentId=nod&limit=10`, {
       headers: { Authorization: `Bearer ${mcpSecret}` },
     });

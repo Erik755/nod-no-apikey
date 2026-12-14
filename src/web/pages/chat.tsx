@@ -1595,6 +1595,8 @@ export function Chat({
       }).catch(() => {});
     }
   }, []);
+  const chatIdRef = useRef(chat?.id);
+  chatIdRef.current = chat?.id;
   useEffect(() => {
     return subscribeChatWs((event) => {
       if (event.type === 'hello') {
@@ -1634,6 +1636,33 @@ export function Chat({
       }
       if (event.type === 'stream_done') {
         setExternalStream(null);
+        const matchesChat = (event.botId ?? undefined) === chatIdRef.current;
+        if (matchesChat && event.messageId && event.text) {
+          const activeTid = threadRef.current;
+          setOptimistic((current) => {
+            if (
+              acknowledgedIds.current.has(event.messageId) ||
+              current.some((item) => item.message.id === event.messageId)
+            ) {
+              return current;
+            }
+            return [
+              ...current,
+              {
+                threadId: activeTid,
+                message: {
+                  id: event.messageId,
+                  turnId: null,
+                  role: 'assistant',
+                  text: event.text,
+                  attachments: [],
+                  ...(event.replyToMessageId ? { replyToMessageId: event.replyToMessageId } : {}),
+                  createdAt: event.createdAt ?? new Date().toISOString(),
+                },
+              },
+            ];
+          });
+        }
         return;
       }
       if (event.type === 'stream_interrupted') {

@@ -1550,8 +1550,37 @@ export function createMcpServer(dependencies: McpServerDependencies) {
 
   const inboxAttachmentsDir = join(seqRootDir, 'inbox-attachments');
 
+  async function resolveExternalOrigin(): Promise<string> {
+    const savedRaw = await readFile(publicUrlFile, 'utf8').catch(() => '');
+    if (savedRaw) {
+      try {
+        const parsed = JSON.parse(savedRaw) as { publicUrl?: unknown };
+        if (typeof parsed.publicUrl === 'string' && parsed.publicUrl.trim()) {
+          return parsed.publicUrl
+            .trim()
+            .replace(/\/api\/mcp\/?$/, '')
+            .replace(/\/+$/, '');
+        }
+      } catch {}
+    }
+    const tunnelRaw = await readFile(tunnelStateFile, 'utf8').catch(() => '');
+    if (tunnelRaw) {
+      try {
+        const parsed = JSON.parse(tunnelRaw) as { publicUrl?: unknown };
+        if (typeof parsed.publicUrl === 'string' && parsed.publicUrl.trim()) {
+          return parsed.publicUrl
+            .trim()
+            .replace(/\/api\/mcp\/?$/, '')
+            .replace(/\/+$/, '');
+        }
+      } catch {}
+    }
+    return localOrigin.replace(/\/+$/, '');
+  }
+
   async function resolveAttachmentsWithPaths(rawList: unknown): Promise<McpMessageAttachment[]> {
     if (!Array.isArray(rawList) || !rawList.length) return [];
+    const externalOrigin = await resolveExternalOrigin();
     const results: McpMessageAttachment[] = [];
     for (const item of rawList) {
       if (!item || typeof item !== 'object') continue;
@@ -1594,13 +1623,26 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           }
         }
       }
+      const relativePath = id ? `/api/instinct/attachment/${id}` : undefined;
+      const fullUrl = relativePath
+        ? externalOrigin
+          ? `${externalOrigin}${relativePath}`
+          : relativePath
+        : undefined;
       results.push({
         id: id || randomUUID(),
         name,
         mimeType,
         ...(size !== undefined ? { size } : {}),
+        ...(relativePath ? { path: relativePath } : {}),
+        ...(fullUrl
+          ? {
+              url: fullUrl,
+              downloadUrl: fullUrl,
+              base64Url: `${fullUrl}?format=base64`,
+            }
+          : {}),
         ...(localPath ? { localPath } : {}),
-        ...(id ? { url: `/api/instinct/attachment/${id}` } : {}),
       });
     }
     return results;
@@ -2744,6 +2786,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           type: 'stream_done',
           messageId,
           threadId: resolvedThreadId,
+          botId: target.botId,
           agentId: target.agentId,
           agentName: target.agentName,
           ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
@@ -2759,6 +2802,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         return {
           ok: true,
           published: true,
+          pushedToClients: chatWsClients.size,
+          createdAt: doneAt,
           threadId: resolvedThreadId,
           messageId,
           agentId: target.agentId,
@@ -4799,16 +4844,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     const info = await buildInfo();
     const originUrl = info.activeEndpoint.replace(/\/api\/mcp\/?$/, '');
     const apiBase = originUrl ? `${originUrl}/api/instinct` : '';
-    const attachmentLines = attachments.map(
-      (item) => `- ${item.name} (${item.mimeType})${item.localPath ? ` -> ${item.localPath}` : ''}`,
-    );
+    const attachmentLines = attachments.map((item) => {
+      const remoteRef = item.url || item.downloadUrl || item.path || '';
+      const base64Ref = item.base64Url ? ` | base64: ${item.base64Url}` : '';
+      return `- ${item.name} (${item.mimeType}${item.size !== undefined ? `, ${item.size} B` : ''})${remoteRef ? ` -> ${remoteRef}${base64Ref}` : ''}`;
+    });
     const lines = [
       'Origen: nod_app',
       `Ventana: ${windowLabel}`,
       `Agente: ${agent.agentName} (${agent.agentId})`,
+      `Mensaje ID: ${input.messageId}`,
       `Hora: ${nowIso}`,
-      ...(apiBase ? [`URL base: ${apiBase}`] : []),
-      ...(attachmentLines.length ? ['', 'Adjuntos:', ...attachmentLines] : []),
+      ...(apiBase ? [`URL base: ${apiBase}`, `Responder directo: POST ${apiBase}/reply`] : []),
+      ...(attachmentLines.length
+        ? ['', 'Adjuntos (Authorization: Bearer):', ...attachmentLines]
+        : []),
       '',
       'Mensaje:',
       text || '[Adjunto enviado]',
@@ -5568,32 +5618,34 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       { methods: ['POST'], requireConnected: true, mutating: true },
     );
 
-    registerInstinctRoute(
-      '/reply',
-      async (request) => {
-        try {
-          const parsed = z
-            .object({
-              text: z.string().trim().min(1).max(32_000),
-              agentId: z.string().max(100).optional(),
-              botId: z.uuid().optional(),
-              replyToMessageId: z.uuid().optional(),
-            })
-            .safeParse(routeInput(request));
-          if (!parsed.success)
-            return {
-              ok: false,
-              error: 'invalid_request',
-              message: 'Provide a non-empty text parameter.',
-            };
-          const result = await handlers.postReply(parsed.data);
-          return result;
-        } catch (error) {
-          return toStructuredError(error, 'Could not post reply.');
-        }
-      },
-      { requireConnected: true, mutating: true },
-    );
+    const handleDirectReply = async (request: FastifyRequest) => {
+      try {
+        const parsed = z
+          .object({
+            text: z.string().trim().min(1).max(32_000),
+            agentId: z.string().max(100).optional(),
+            botId: z.uuid().optional(),
+            replyToMessageId: z.uuid().optional(),
+          })
+          .safeParse(routeInput(request));
+        if (!parsed.success)
+          return {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Provide a non-empty text parameter.',
+          };
+        return await handlers.postReply(parsed.data);
+      } catch (error) {
+        return toStructuredError(error, 'Could not post reply.');
+      }
+    };
+
+    registerInstinctRoute('/reply', handleDirectReply, { requireConnected: true, mutating: true });
+    registerInstinctRoute('/messages/reply', handleDirectReply, {
+      methods: ['POST'],
+      requireConnected: true,
+      mutating: true,
+    });
 
     registerInstinctRoute(
       '/stream/start',
@@ -5676,7 +5728,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       { methods: ['POST'], requireConnected: true, mutating: true },
     );
 
-    registerInstinctGet('/attachment/:id', async (request, reply) => {
+    const handleReadAttachment = async (request: FastifyRequest, reply: FastifyReply) => {
       try {
         const params = z.object({ id: z.uuid() }).safeParse(request.params);
         if (!params.success) {
@@ -5686,34 +5738,101 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             message: 'Invalid attachment id.',
           });
         }
+        const query = z
+          .object({
+            format: z.enum(['raw', 'base64']).optional(),
+            encoding: z.enum(['raw', 'base64']).optional(),
+          })
+          .safeParse(request.query ?? {});
+        const wantBase64 =
+          query.success && (query.data.format === 'base64' || query.data.encoding === 'base64');
         const row = await db.query<{ name: string; mime_type: string; storage_path: string }>(
           'SELECT name,mime_type,storage_path FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NULL LIMIT 1',
           [params.data.id, owner],
         );
         const artifact = row.rows[0];
-        if (!artifact) {
+        let name = artifact?.name ?? 'attachment';
+        let mimeType = artifact?.mime_type || 'application/octet-stream';
+        let data = artifact
+          ? await readFile(artifact.storage_path).catch(() => undefined)
+          : undefined;
+        if (!data) {
+          const mirrored = await readdir(inboxAttachmentsDir).catch(() => []);
+          const hit = mirrored.find((entry) => entry.startsWith(`${params.data.id}-`));
+          if (hit) {
+            data = await readFile(join(inboxAttachmentsDir, hit)).catch(() => undefined);
+            if (!artifact) name = hit.slice(params.data.id.length + 1) || name;
+          }
+        }
+        if (!data) {
           return reply.code(404).send({
             ok: false,
             error: 'not_found',
             message: 'Attachment not found.',
           });
         }
-        const data = await readFile(artifact.storage_path).catch(() => undefined);
-        if (!data) {
-          return reply.code(404).send({
-            ok: false,
-            error: 'not_found',
-            message: 'Attachment file is missing on disk.',
-          });
+        if (wantBase64) {
+          if (data.length > 15 * 1024 * 1024) {
+            return reply.code(413).send({
+              ok: false,
+              error: 'file_too_large',
+              message:
+                'Attachment exceeds 15 MB base64 JSON limit; download raw bytes without format=base64.',
+            });
+          }
+          const base64 = data.toString('base64');
+          return {
+            ok: true,
+            id: params.data.id,
+            name,
+            mimeType,
+            size: data.length,
+            base64,
+            dataUrl: `data:${mimeType};base64,${base64}`,
+          };
         }
-        const safeName = artifact.name.replace(/["\\\r\n]+/g, '_');
+        const safeName = name.replace(/["\\\r\n]+/g, '_');
         reply
-          .header('content-type', artifact.mime_type || 'application/octet-stream')
+          .header('content-type', mimeType)
+          .header('content-length', String(data.length))
           .header('content-disposition', `inline; filename="${safeName}"`)
           .header('cache-control', 'private, no-store');
         return reply.send(data);
       } catch (error) {
         return toStructuredError(error, 'Could not read attachment.');
+      }
+    };
+
+    registerInstinctGet('/attachment/:id', handleReadAttachment);
+    registerInstinctGet('/attachments/:id', handleReadAttachment);
+
+    registerInstinctGet('/attachments', async (request) => {
+      try {
+        const parsed = z
+          .object({
+            limit: z.coerce.number().int().min(1).max(100).default(20),
+            agentId: z.string().max(100).optional(),
+          })
+          .safeParse(request.query ?? {});
+        const limit = parsed.success ? parsed.data.limit : 20;
+        const result = await handlers.getMessages({
+          limit: Math.min(100, limit * 2),
+          ...(parsed.success && parsed.data.agentId ? { agentId: parsed.data.agentId } : {}),
+        });
+        const items = result.messages
+          .flatMap((msg) =>
+            (msg.attachments ?? []).map((att) => ({
+              ...att,
+              messageId: msg.id,
+              role: msg.role,
+              origin: msg.origin,
+              createdAt: msg.createdAt,
+            })),
+          )
+          .slice(-limit);
+        return { ok: true, count: items.length, attachments: items };
+      } catch (error) {
+        return toStructuredError(error, 'Could not list attachments.');
       }
     });
 

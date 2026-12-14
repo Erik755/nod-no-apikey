@@ -36,6 +36,7 @@ export type ChatWsEvent =
       type: 'stream_done';
       messageId: string;
       threadId?: string;
+      botId?: string | null;
       agentId?: string;
       replyToMessageId?: string;
       text: string;

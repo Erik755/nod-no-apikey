@@ -297,13 +297,19 @@ export function registerLocalAccess(
       } catch {
         return { ok: false, owner: false };
       }
+      const allowedExtraOrigin =
+        kind === 'agent' &&
+        isExtraHost &&
+        requested.protocol === 'https:' &&
+        requested.host.toLowerCase() === extraHost?.toLowerCase();
       if (
-        (origin && !loopbackOrigin
+        !allowedExtraOrigin &&
+        ((origin && !loopbackOrigin
           ? request.headers.origin !== origin.origin
           : requested.protocol !== 'http:' ||
             request.headers.origin !== requested.origin ||
             !hosts.has(requested.host)) ||
-        (desktop && request.headers.origin !== `http://127.0.0.1:${port}`)
+          (desktop && request.headers.origin !== `http://127.0.0.1:${port}`))
       )
         return { ok: false, owner: false };
     }
@@ -445,13 +451,19 @@ export function registerLocalAccess(
       } catch {
         return reply.code(403).send({ error: 'Invalid origin.' });
       }
+      const allowedExtraOrigin =
+        isExtraHost &&
+        allowedExtraPath &&
+        requested.protocol === 'https:' &&
+        requested.host.toLowerCase() === extraHost?.toLowerCase();
       if (
-        (origin && !loopbackOrigin
+        !allowedExtraOrigin &&
+        ((origin && !loopbackOrigin
           ? request.headers.origin !== origin.origin
           : requested.protocol !== 'http:' ||
             request.headers.origin !== requested.origin ||
             !hosts.has(requested.host)) ||
-        (desktop && request.headers.origin !== `http://127.0.0.1:${port}`)
+          (desktop && request.headers.origin !== `http://127.0.0.1:${port}`))
       )
         return reply.code(403).send({ error: 'This origin is not permitted.' });
     }
