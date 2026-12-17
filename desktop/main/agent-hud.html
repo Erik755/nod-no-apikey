@@ -402,6 +402,15 @@
       .bubble.streaming {
         border: 1px dashed var(--accent);
       }
+      .bubble-reaction {
+        align-self: flex-end;
+        margin-top: -2px;
+        padding: 1px 7px;
+        border-radius: 99px;
+        background: var(--surface);
+        font-size: 12px;
+        line-height: 1.5;
+      }
       .bubble-status {
         font-size: 10.5px;
         color: var(--muted);
@@ -546,7 +555,7 @@
         <button class="toggle-btn" id="toggleBtn" title="Cambiar agente o reconectar túnel">
           ▾
         </button>
-        <button class="toggle-btn" id="hideBtn" title="Ocultar ventana flotante">−</button>
+        <button class="toggle-btn" id="hideBtn" title="Minimizar ventana flotante">−</button>
       </div>
 
       <div class="panel panel-preview" id="panelPreview">
@@ -559,6 +568,12 @@
         <div class="preview-body" id="previewBody" title="Clic para responder"></div>
         <div class="preview-actions">
           <button class="btn btn-ghost" id="previewIgnoreBtn" type="button">Cerrar</button>
+          <button class="btn btn-danger" id="previewDeclineBtn" type="button" hidden>
+            Rechazar
+          </button>
+          <button class="btn btn-primary" id="previewApproveBtn" type="button" hidden>
+            Aprobar
+          </button>
           <button class="btn btn-primary" id="previewReplyBtn" type="button">Responder</button>
         </div>
       </div>
@@ -666,6 +681,8 @@
       const previewReplyBtn = document.getElementById('previewReplyBtn');
       const previewCloseBtn = document.getElementById('previewCloseBtn');
       const previewIgnoreBtn = document.getElementById('previewIgnoreBtn');
+      const previewApproveBtn = document.getElementById('previewApproveBtn');
+      const previewDeclineBtn = document.getElementById('previewDeclineBtn');
 
       let currentState = null;
       let mode = 'collapsed';
@@ -675,6 +692,8 @@
       let seenAssistantIds = new Set();
       let dismissedPreviewIds = new Set();
       let activePreviewMessageId = null;
+      let activeApproval = null;
+      let pendingApprovals = [];
       let initializedMessages = false;
       try {
         const savedDismissed = JSON.parse(
@@ -772,10 +791,11 @@
         tunnelDot.className = 'dot warn';
         try {
           const info = await window.nodHud.tunnelHealth();
-          if (info && info.publicOk) {
+          if (info && (info.connected || info.publicOk || info.controllerConnected)) {
             tunnelDot.className = 'dot live';
             const ms = typeof info.latencyMs === 'number' ? ' (' + info.latencyMs + ' ms)' : '';
-            tunnelStatusText.textContent = 'Túnel HTTPS activo' + ms;
+            tunnelStatusText.textContent =
+              (info.publicOk ? 'Túnel HTTPS activo' : 'Conexión activa') + ms;
           } else if (info && info.mode === 'local_only') {
             tunnelDot.className = 'dot warn';
             tunnelStatusText.textContent = 'Solo local (sin túnel público)';
@@ -886,6 +906,12 @@
             badge.textContent = 'Interrumpido';
             div.appendChild(badge);
           }
+          if (m.reaction) {
+            const pin = document.createElement('span');
+            pin.className = 'bubble-reaction';
+            pin.textContent = m.reaction;
+            div.appendChild(pin);
+          }
           if (Array.isArray(m.attachments) && m.attachments.length) {
             const media = document.createElement('div');
             media.className = 'bubble-media';
@@ -911,6 +937,54 @@
           chatMessagesEl.appendChild(div);
         }
         chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
+
+      function showApprovalPreview(approval) {
+        if (!approval || !approval.id) return;
+        activeApproval = approval;
+        activePreviewMessageId = null;
+        previewFromEl.textContent = 'Aprobación requerida';
+        previewBodyEl.textContent =
+          (approval.title || approval.action || 'Acción') +
+          (approval.detail ? '\n' + approval.detail : '');
+        previewApproveBtn.hidden = false;
+        previewDeclineBtn.hidden = false;
+        previewReplyBtn.hidden = true;
+        previewIgnoreBtn.textContent = 'Después';
+        void setMode('preview');
+      }
+
+      function clearApprovalPreview() {
+        activeApproval = null;
+        previewApproveBtn.hidden = true;
+        previewDeclineBtn.hidden = true;
+        previewReplyBtn.hidden = false;
+        previewIgnoreBtn.textContent = 'Cerrar';
+      }
+
+      async function respondActiveApproval(approved) {
+        if (!activeApproval || busy) return;
+        busy = true;
+        previewApproveBtn.disabled = true;
+        previewDeclineBtn.disabled = true;
+        try {
+          const res = await window.nodHud.respondApproval({ id: activeApproval.id, approved });
+          if (res && res.ok) {
+            pendingApprovals = pendingApprovals.filter((a) => a.id !== activeApproval.id);
+            clearApprovalPreview();
+            if (pendingApprovals.length) {
+              showApprovalPreview(pendingApprovals[0]);
+            } else {
+              void setMode('collapsed');
+            }
+          } else {
+            previewBodyEl.textContent = (res && res.error) || 'No se pudo responder la aprobación.';
+          }
+        } finally {
+          busy = false;
+          previewApproveBtn.disabled = false;
+          previewDeclineBtn.disabled = false;
+        }
       }
 
       function renderMessages(list, mainFocused = false) {
@@ -950,6 +1024,7 @@
               currentState && currentState.connected && currentState.activeName
                 ? currentState.activeName + ' escribió:'
                 : 'Nuevo mensaje de Nod:';
+            clearApprovalPreview();
             previewFromEl.textContent = sender;
             previewBodyEl.textContent = latestNewAssistant.text || '[Adjunto]';
             void setMode('preview');
@@ -1073,7 +1148,7 @@
       });
 
       previewBodyEl.addEventListener('click', () => {
-        void setMode('chat');
+        if (!activeApproval) void setMode('chat');
       });
 
       previewCloseBtn.addEventListener('click', () => {
@@ -1084,6 +1159,14 @@
       previewIgnoreBtn.addEventListener('click', () => {
         dismissPreviewAlert();
         void setMode('collapsed');
+      });
+
+      previewApproveBtn.addEventListener('click', () => {
+        void respondActiveApproval(true);
+      });
+
+      previewDeclineBtn.addEventListener('click', () => {
+        void respondActiveApproval(false);
       });
 
       reconnectBtn.addEventListener('click', async () => {
@@ -1354,6 +1437,7 @@
               currentState && currentState.connected && currentState.activeName
                 ? currentState.activeName + ' escribió:'
                 : 'Nuevo mensaje de Nod:';
+            clearApprovalPreview();
             previewFromEl.textContent = sender;
             previewBodyEl.textContent = ev.text;
             void setMode('preview');
@@ -1384,12 +1468,28 @@
           toggleBtn.textContent = '▾';
           chatBtn.classList.remove('active');
         }
+        if (state && state._showApprovalPreview) {
+          showApprovalPreview(state._showApprovalPreview);
+        }
         if (state && state._dismissPreview && mode === 'preview') {
           mode = 'collapsed';
           dismissPreviewAlert();
           shell.classList.remove('expanded', 'mode-agents', 'mode-chat', 'mode-preview');
         }
         render(state);
+      });
+
+      window.nodHud.onApprovals((payload) => {
+        if (payload && Array.isArray(payload.approvals)) {
+          pendingApprovals = payload.approvals;
+          if (pendingApprovals.length && !activeApproval && mode !== 'chat' && mode !== 'agents') {
+            showApprovalPreview(pendingApprovals[0]);
+          }
+          if (!pendingApprovals.length && activeApproval) {
+            clearApprovalPreview();
+            if (mode === 'preview') void setMode('collapsed');
+          }
+        }
       });
 
       window.nodHud.onMessages((payload) => {
@@ -1406,6 +1506,15 @@
         })
         .catch(() => {});
       void refreshMessages();
+      window.nodHud
+        .getApprovals()
+        .then((res) => {
+          if (res && res.ok && Array.isArray(res.approvals) && res.approvals.length) {
+            pendingApprovals = res.approvals;
+            showApprovalPreview(pendingApprovals[0]);
+          }
+        })
+        .catch(() => {});
     </script>
   </body>
 </html>

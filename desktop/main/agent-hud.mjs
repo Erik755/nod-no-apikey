@@ -174,6 +174,10 @@ export function createAgentHud({
   let hudWsHeartbeatTimer;
   let hudWsReconnectAttempt = 0;
   let hudWsLastTrafficMs = 0;
+  let announcedApprovalIds = new Set();
+  let announcedMessageIds = new Set();
+  let approvalsInitialized = false;
+  let announcementReturnHidden = false;
 
   function cleanRecipient(value) {
     return String(value || '')
@@ -443,6 +447,12 @@ export function createAgentHud({
                 }))
             : [],
           createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
+          reaction:
+            typeof item.assistantReaction === 'string'
+              ? item.assistantReaction
+              : Array.isArray(item.reactions)
+                ? item.reactions.find((r) => r && r.actor === 'assistant')?.reaction || null
+                : null,
         }))
         .filter((item) => item.text.length > 0 || item.attachments.length > 0);
     } catch {
@@ -454,7 +464,7 @@ export function createAgentHud({
     if (disposed || !win || win.isDestroyed()) return;
     const messages = await fetchRecentMessages();
     const key = messages
-      .map((m) => `${m.id}:${m.text.length}:${m.attachments?.length ?? 0}`)
+      .map((m) => `${m.id}:${m.text.length}:${m.attachments?.length ?? 0}:${m.reaction || ''}`)
       .join('|');
     if (key !== lastMessagesKey) {
       lastMessagesKey = key;
@@ -463,7 +473,62 @@ export function createAgentHud({
           messages,
           mainFocused: Boolean(isMainWindowFocused?.()),
         });
+        const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant' && m.id);
+        if (
+          latestAssistant &&
+          !announcedMessageIds.has(latestAssistant.id) &&
+          lastMessagesKey &&
+          !win.isVisible()
+        ) {
+          announcedMessageIds.add(latestAssistant.id);
+          announceInHud({});
+        } else if (latestAssistant) {
+          announcedMessageIds.add(latestAssistant.id);
+        }
       }
+    }
+  }
+
+  async function fetchPendingApprovals() {
+    if (typeof engineRequest !== 'function') return [];
+    try {
+      const response = await engineRequest('/api/mcp/control-approvals', {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!response.ok) return [];
+      const data = await response.json();
+      return Array.isArray(data?.approvals)
+        ? data.approvals.filter((item) => item && item.status === 'pending' && item.id)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function announceInHud(extra) {
+    if (!win || win.isDestroyed()) return;
+    if (!win.isVisible()) {
+      announcementReturnHidden = userHidden;
+      applyFloatingBehavior(win);
+      win.showInactive();
+      applyFloatingBehavior(win);
+      win.moveTop();
+    }
+    void pushState(extra);
+  }
+
+  async function refreshAndPushApprovals() {
+    if (disposed || !win || win.isDestroyed()) return;
+    const approvals = await fetchPendingApprovals();
+    win.webContents.send('nod:hud:approvals', { approvals });
+    const fresh = approvals.filter((item) => !announcedApprovalIds.has(item.id));
+    for (const item of approvals) announcedApprovalIds.add(item.id);
+    if (!approvalsInitialized) {
+      approvalsInitialized = true;
+      if (!fresh.length) return;
+    }
+    if (fresh.length && hudMode !== 'chat' && hudMode !== 'agents') {
+      announceInHud({ _showApprovalPreview: fresh[fresh.length - 1] });
     }
   }
 
@@ -845,6 +910,10 @@ export function createAgentHud({
       const clean = mode === 'chat' || mode === 'agents' || mode === 'preview' ? mode : 'collapsed';
       if (clean === 'collapsed') startupPicker = false;
       applyWindowSize(clean !== 'collapsed', clean);
+      if (clean === 'collapsed' && announcementReturnHidden) {
+        announcementReturnHidden = false;
+        hide({ byUser: true });
+      }
       return { expanded, mode: hudMode };
     });
 
@@ -888,6 +957,33 @@ export function createAgentHud({
       assertHudSender(event);
       const messages = await fetchRecentMessages();
       return { ok: true, messages };
+    });
+
+    ipcMain.handle('nod:hud:get-approvals', async (event) => {
+      assertHudSender(event);
+      const approvals = await fetchPendingApprovals();
+      return { ok: true, approvals };
+    });
+
+    ipcMain.handle('nod:hud:respond-approval', async (event, input) => {
+      assertHudSender(event);
+      const id = String(input?.id || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(id) || typeof engineRequest !== 'function') {
+        return { ok: false, error: 'Aprobación no válida.' };
+      }
+      try {
+        const res = await engineRequest(`/api/mcp/control-approvals/${id}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ approved: Boolean(input?.approved) }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const data = await res.json().catch(() => ({}));
+        await refreshAndPushApprovals();
+        return { ok: res.ok && data?.ok !== false, ...data };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'No se pudo responder la aprobación.' };
+      }
     });
 
     ipcMain.handle('nod:hud:send-message', async (event, input) => {
@@ -1288,6 +1384,7 @@ export function createAgentHud({
     onVisibilityChange?.();
 
     ensureHudWs();
+    void refreshAndPushApprovals();
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       if (disposed || !win || win.isDestroyed()) return;
@@ -1300,6 +1397,7 @@ export function createAgentHud({
         lastRaw = raw;
         await pushState();
       }
+      await refreshAndPushApprovals();
       if (!hudWsOpen) {
         await refreshAndPushMessages();
       }

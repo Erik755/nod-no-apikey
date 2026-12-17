@@ -51,6 +51,8 @@ import type {
   McpUserAttentionState,
   McpPostReplyInput,
   McpPostReplyResult,
+  McpReactMessageInput,
+  McpReactMessageResult,
   McpServerHandlers,
   McpSkillDetail,
   McpSkillSummary,
@@ -95,6 +97,7 @@ import {
 } from './config.ts';
 import { pool as defaultPool } from './db.ts';
 import { events, refresh } from './events.ts';
+import { isMessageReaction, reactionEmoji } from '../shared/emoji.ts';
 import { activeThread, resetThread, stopSignal, stopThread, submitUserMessage } from './thread.ts';
 
 export type McpRelayChannel = 'email' | 'imessage';
@@ -1141,6 +1144,7 @@ const exposedMcpTools = [
   'nod_get_messages',
   'nod_wait_message',
   'nod_post_reply',
+  'nod_react_message',
   'nod_list_approvals',
   'nod_respond_approval',
   'nod_stop',
@@ -2118,6 +2122,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     };
   }
 
+  function controlPendingApprovals(): McpPendingApproval[] {
+    return [...controlApprovals.values()]
+      .filter((item) => item.status === 'pending')
+      .map((item) => ({
+        id: item.id,
+        turnId: 'control-approval',
+        confirmationMessageId: item.confirmationMessageId,
+        action: item.action,
+        title: item.title,
+        question: item.detail,
+        args: item.args,
+        createdAt: item.createdAt,
+      }));
+  }
+
   function listControlApprovals(includeResolved = false) {
     return [...controlApprovals.values()]
       .filter((item) => includeResolved || item.status === 'pending')
@@ -2416,7 +2435,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           createdAt: iso(row.created_at),
           finishedAt: row.finished_at ? iso(row.finished_at) : null,
         })),
-        pendingApprovals,
+        pendingApprovals: [...pendingApprovals, ...controlPendingApprovals()],
         bots: bots.map((bot): McpBotSummary => ({
           id: bot.id,
           name: bot.name,
@@ -2936,22 +2955,30 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       return execute();
     },
 
+    async reactMessage(input: McpReactMessageInput): Promise<McpReactMessageResult> {
+      if (input.reaction !== null && !isMessageReaction(input.reaction)) {
+        throw new McpApiError('invalid_request', 'Choose one emoji reaction.');
+      }
+      const shown = input.reaction === null ? null : reactionEmoji(input.reaction);
+      const result = await db.query(
+        `UPDATE messages
+         SET assistant_reaction=$2,
+             assistant_reacted_at=CASE WHEN $2 IS NULL THEN NULL ELSE clock_timestamp() END
+         WHERE id=$1 AND owner_id=$3 AND role='user' AND hidden_at IS NULL
+         RETURNING id`,
+        [input.messageId, shown, owner],
+      );
+      if (!result.rowCount) {
+        throw new McpApiError('not_found', 'The message cannot receive this reaction.');
+      }
+      refresh();
+      return { ok: true, messageId: input.messageId, reaction: shown };
+    },
+
     async listPendingApprovals(): Promise<McpPendingApproval[]> {
       const thread = await activeThread(db, owner);
       const dbApprovals = await readPendingApprovals(thread.id);
-      const controlPending: McpPendingApproval[] = [...controlApprovals.values()]
-        .filter((item) => item.status === 'pending')
-        .map((item) => ({
-          id: item.id,
-          turnId: 'control-approval',
-          confirmationMessageId: item.confirmationMessageId,
-          action: item.action,
-          title: item.title,
-          question: item.detail,
-          args: item.args,
-          createdAt: item.createdAt,
-        }));
-      return [...dbApprovals, ...controlPending];
+      return [...dbApprovals, ...controlPendingApprovals()];
     },
 
     async respondApproval(input: McpApprovalDecisionInput): Promise<McpApprovalDecisionResult> {
@@ -5590,7 +5617,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     });
     app.get('/api/mcp/tunnel-health', async () => {
       const info = await buildInfo();
-      const publicUrl = (info.publicUrl ?? '').trim().replace(/\/+$/, '');
+      const controller = await readControllerState();
+      const controllerConnected = controller.connected && Boolean(controller.activeId);
+      const publicUrl = (info.publicUrl || info.tunnelUrl || '').trim().replace(/\/+$/, '');
       const isPrivateOrLocalUrl = (raw: string) => {
         try {
           const parsed = new URL(raw);
@@ -5620,7 +5649,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           localOk: true,
           publicUrl: '',
           publicOk: false,
-          mode: 'local_only',
+          connected: controllerConnected,
+          controllerConnected,
+          mode: controllerConnected ? 'connected' : 'local_only',
           checkedAt: new Date(nowFn()).toISOString(),
         };
       }
@@ -5631,11 +5662,15 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           signal: AbortSignal.timeout(4500),
         });
         const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+        const publicOk = res.ok && data.ok === true;
         return {
           ok: true,
           localOk: true,
           publicUrl,
-          publicOk: res.ok && data.ok === true,
+          publicOk,
+          connected: publicOk || controllerConnected,
+          controllerConnected,
+          mode: publicOk || controllerConnected ? 'connected' : 'unreachable',
           latencyMs: Math.max(0, nowFn() - started),
           checkedAt: new Date(nowFn()).toISOString(),
         };
@@ -5645,6 +5680,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           localOk: true,
           publicUrl,
           publicOk: false,
+          connected: controllerConnected,
+          controllerConnected,
+          mode: controllerConnected ? 'connected' : 'unreachable',
           latencyMs: Math.max(0, nowFn() - started),
           error: error instanceof Error ? error.message : 'Unreachable',
           checkedAt: new Date(nowFn()).toISOString(),
@@ -6208,6 +6246,31 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       requireConnected: true,
       mutating: true,
     });
+
+    registerInstinctRoute(
+      '/react',
+      async (request) => {
+        try {
+          const parsed = z
+            .object({
+              messageId: z.uuid(),
+              reaction: z.string().trim().min(1).max(64).nullable(),
+            })
+            .safeParse(routeInput(request));
+          if (!parsed.success) {
+            return {
+              ok: false,
+              error: 'invalid_request',
+              message: 'Provide messageId (UUID) and one emoji reaction or null.',
+            };
+          }
+          return await handlers.reactMessage(parsed.data);
+        } catch (error) {
+          return toStructuredError(error, 'Could not react to message.');
+        }
+      },
+      { methods: ['POST'], requireConnected: true, mutating: true },
+    );
 
     registerInstinctRoute(
       '/stream/start',

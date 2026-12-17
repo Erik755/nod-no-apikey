@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const listeners = new Set();
 const messageListeners = new Set();
 const streamListeners = new Set();
+const approvalListeners = new Set();
 ipcRenderer.on('nod:hud:state', (_event, state) => {
   for (const listener of listeners) listener(state);
 });
@@ -11,6 +12,9 @@ ipcRenderer.on('nod:hud:messages', (_event, payload) => {
 });
 ipcRenderer.on('nod:hud:stream', (_event, payload) => {
   for (const listener of streamListeners) listener(payload);
+});
+ipcRenderer.on('nod:hud:approvals', (_event, payload) => {
+  for (const listener of approvalListeners) listener(payload);
 });
 
 contextBridge.exposeInMainWorld('nodHud', {
@@ -25,6 +29,8 @@ contextBridge.exposeInMainWorld('nodHud', {
   tunnelHealth: () => ipcRenderer.invoke('nod:hud:tunnel-health'),
   reconnectTunnel: () => ipcRenderer.invoke('nod:hud:reconnect-tunnel'),
   getMessages: () => ipcRenderer.invoke('nod:hud:get-messages'),
+  getApprovals: () => ipcRenderer.invoke('nod:hud:get-approvals'),
+  respondApproval: (payload) => ipcRenderer.invoke('nod:hud:respond-approval', payload),
   sendMessage: (payload) => ipcRenderer.invoke('nod:hud:send-message', payload),
   uploadFile: (payload) => ipcRenderer.invoke('nod:hud:upload-file', payload),
   sendAudio: (payload) => ipcRenderer.invoke('nod:hud:send-audio', payload),
@@ -41,5 +47,9 @@ contextBridge.exposeInMainWorld('nodHud', {
   onStream: (listener) => {
     streamListeners.add(listener);
     return () => streamListeners.delete(listener);
+  },
+  onApprovals: (listener) => {
+    approvalListeners.add(listener);
+    return () => approvalListeners.delete(listener);
   },
 });

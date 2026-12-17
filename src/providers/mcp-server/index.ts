@@ -211,6 +211,26 @@ export function createNodMcpServer(handlers: McpServerHandlers) {
   );
 
   server.registerTool(
+    'nod_react_message',
+    {
+      title: 'React to Owner Message in Nod',
+      description:
+        'Adds or updates one emoji reaction on an owner message instead of posting an acknowledgement bubble. Use 👀 when reading, 📝 when taking note, 👍 for ok and ✅ when done; pass null to remove. Reserve text replies for substantive status, questions or results.',
+      inputSchema: {
+        messageId: z.uuid(),
+        reaction: z.string().trim().min(1).max(64).nullable(),
+      },
+    },
+    async ({ messageId, reaction }) => {
+      try {
+        return jsonResult(await handlers.reactMessage({ messageId, reaction }));
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
     'nod_list_approvals',
     {
       title: 'List Pending Nod Approvals',

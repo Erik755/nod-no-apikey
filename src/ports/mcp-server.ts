@@ -48,6 +48,7 @@ export interface McpMessageSummary {
   interrupted?: boolean;
   attachments?: McpMessageAttachment[];
   status?: McpMessageLifecycleState;
+  reaction?: string | null;
   claimedBy?: string | null;
   createdAt: string;
 }
@@ -194,6 +195,17 @@ export interface McpWaitMessageResult {
     id: string | null;
     name: string | null;
   };
+}
+
+export interface McpReactMessageInput {
+  messageId: string;
+  reaction: string | null;
+}
+
+export interface McpReactMessageResult {
+  ok: true;
+  messageId: string;
+  reaction: string | null;
 }
 
 export interface McpApprovalDecisionInput {
@@ -401,6 +413,7 @@ export interface McpServerHandlers {
   waitMessage(input: McpWaitMessageInput): Promise<McpWaitMessageResult>;
   listAgents(): Promise<{ threadId: string; agents: McpAgentSummary[] }>;
   postReply(input: McpPostReplyInput): Promise<McpPostReplyResult>;
+  reactMessage(input: McpReactMessageInput): Promise<McpReactMessageResult>;
   listPendingApprovals(): Promise<McpPendingApproval[]>;
   respondApproval(input: McpApprovalDecisionInput): Promise<McpApprovalDecisionResult>;
   stopExecution(input: McpStopInput): Promise<{ ok: boolean }>;

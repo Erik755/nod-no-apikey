@@ -43,6 +43,7 @@ function createFakePool() {
     reply_to_message_id?: string | null;
     bot_id: string | null;
     bot_name?: string | null;
+    assistant_reaction?: string | null;
     created_at: string;
   }> = [];
 
@@ -222,6 +223,12 @@ function createFakePool() {
           rowCount: 1,
         };
       }
+      if (normalized.includes('UPDATE messages SET assistant_reaction=$2')) {
+        const target = replies.find((row) => row.id === String(params[0]) && row.role === 'user');
+        if (!target) return { rows: [], rowCount: 0 };
+        target.assistant_reaction = (params[1] as string | null) ?? null;
+        return { rows: [{ id: target.id }], rowCount: 1 };
+      }
       if (normalized.includes('FROM artifacts WHERE id=$1 AND owner_id=$2')) {
         const hit = artifacts.get(String(params[0]));
         return { rows: hit ? [hit] : [], rowCount: hit ? 1 : 0 };
@@ -272,6 +279,9 @@ function createFakePool() {
         created_at: new Date().toISOString(),
       });
       events.emit('event', { type: 'refresh' });
+    },
+    reactionOf(id: string) {
+      return replies.find((row) => row.id === id)?.assistant_reaction ?? null;
     },
     assistantReplies() {
       return replies.filter((row) => row.role === 'assistant');
@@ -415,6 +425,7 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
       'nod_local_file',
       'nod_open_native_browser',
       'nod_post_reply',
+      'nod_react_message',
       'nod_respond_approval',
       'nod_send_instruction',
       'nod_status',
@@ -428,6 +439,7 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     const userStateToolPayload = JSON.parse(
       (userStateToolCall.content as Array<{ type: string; text: string }>)[0]!.text,
     ) as { status: string; busy: boolean; avoidFocusSteal: boolean };
+
     assert.equal(userStateToolPayload.status, 'idle');
     assert.equal(userStateToolPayload.busy, false);
     assert.equal(userStateToolPayload.avoidFocusSteal, false);
@@ -1161,6 +1173,25 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     assert.equal(nextTimeoutRes.status, 200);
     const nextTimeoutJson = (await nextTimeoutRes.json()) as { ok: boolean; timeout: boolean };
     assert.deepEqual(nextTimeoutJson, { ok: true, timeout: true });
+
+    const reactTargetId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+    fakePool.addUserMessage(reactTargetId, 'Mensaje para reaccionar');
+    const reactCall = await client.callTool({
+      name: 'nod_react_message',
+      arguments: { messageId: reactTargetId, reaction: '👀' },
+    });
+    const reactPayload = JSON.parse(
+      (reactCall.content as Array<{ type: string; text: string }>)[0]!.text,
+    ) as { ok: boolean; reaction: string | null };
+    assert.equal(reactPayload.ok, true);
+    assert.equal(reactPayload.reaction, '👀');
+    assert.equal(fakePool.reactionOf(reactTargetId), '👀');
+    const reactDoneCall = await client.callTool({
+      name: 'nod_react_message',
+      arguments: { messageId: reactTargetId, reaction: '✅' },
+    });
+    assert.equal(reactDoneCall.isError, undefined);
+    assert.equal(fakePool.reactionOf(reactTargetId), '✅');
 
     const rotateRes = await fetch(`http://127.0.0.1:${port}/api/mcp/rotate-token`, {
       method: 'POST',
@@ -1997,6 +2028,30 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
         (item) => item.id === deleteNeedsApprovalJson.approvalId && item.action === 'file_delete',
       ),
     );
+
+    const statusWithControlApprovalRes = await fetch(`${instinctBase}/status`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const statusWithControlApprovalJson = (await statusWithControlApprovalRes.json()) as {
+      pendingApprovals: Array<{ id: string; action: string }>;
+    };
+    assert.ok(
+      statusWithControlApprovalJson.pendingApprovals.some(
+        (item) => item.id === deleteNeedsApprovalJson.approvalId && item.action === 'file_delete',
+      ),
+    );
+
+    const tunnelHealthRes = await fetch(`http://127.0.0.1:${port}/api/mcp/tunnel-health`, {
+      headers: ownerHeaders,
+    });
+    const tunnelHealthJson = (await tunnelHealthRes.json()) as {
+      connected: boolean;
+      controllerConnected: boolean;
+      mode: string;
+    };
+    assert.equal(tunnelHealthJson.controllerConnected, true);
+    assert.equal(tunnelHealthJson.connected, true);
+    assert.equal(tunnelHealthJson.mode, 'connected');
 
     const selfApproveBlockedRes = await fetch(`${instinctBase}/approve`, {
       method: 'POST',
