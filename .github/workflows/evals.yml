@@ -2,8 +2,6 @@ name: Evals
 run-name: "Evals · ${{ github.ref_name }}${{ inputs.baseline && format(' vs {0}', inputs.baseline) || '' }}"
 
 on:
-  schedule:
-    - cron: '23 1 * * *'
   workflow_dispatch:
     inputs:
       baseline:

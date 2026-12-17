@@ -73,6 +73,23 @@ Settings are stored locally in `<profile>/mcp-relay.json` (`mode 0600`) and neve
 - **Direct authenticated reply with instant WebSocket push:** Any external agent (e.g. Instinct) can call `POST /api/instinct/reply` (or `POST /api/instinct/messages/reply`) directly with its own per-agent credential (`Authorization: Bearer <agent-token>`, issued via `POST /api/mcp/agent-tokens/rotate`) and JSON `{ "text": "...", "replyToMessageId": "<uuid>" }`. Nod persists the reply and pushes it immediately over `/api/chat/ws` to the main window and Floating HUD (`pushedToClients` returned in the response) with zero intermediate relay lag.
 - **Photos & Audio attachments readable from outside:** Both the main composer and Floating HUD accept pasted images, attached files, and recorded microphone audio. Every attachment delivered in `/messages`, `/next`, WS `message`, and relays includes its **full external HTTPS URL** (`url`, `downloadUrl`, and `base64Url` = `${url}?format=base64`) alongside `mimeType`, `size`, and `localPath`. External agents read attachments from anywhere with `Authorization: Bearer <token>` via `GET /api/instinct/attachment/:id` (or `/attachments/:id`, raw binary or `?format=base64` JSON) and `GET /api/instinct/attachments`.
 
+## Instinct's Own Credential: Where It Lives and How It Is Delivered
+
+- **Where it is stored:** `<dataRoot>/mcp-agent-tokens.json` (macOS: `~/Library/Application Support/nod/profiles/local/`), `mode 0600`, one record per agent (`agentId: "instinct"`). It is never written to `/log`, relay messages, chat or the repository.
+- **How it is delivered (owner action, once):** copy it straight to the clipboard without printing it, then paste it into Instinct's secret store as `NOD_TOKEN` (or the header field of its HTTP tool). Never send it by email, iMessage or chat.
+  ```bash
+  node -e "const d=JSON.parse(require('fs').readFileSync(process.env.HOME+'/Library/Application Support/nod/profiles/local/mcp-agent-tokens.json','utf8'));process.stdout.write((d.tokens||[]).find(t=>t.agentId==='instinct').current)" | pbcopy
+  ```
+- **How Instinct uses it:** `POST <public-url>/api/instinct/reply` with `Authorization: Bearer $NOD_TOKEN` and `{ "text", "replyToMessageId" }`. The reply is pushed instantly over `/api/chat/ws` to the main window and the Floating HUD. If Instinct keeps a persistent `wss://<public-url>/api/instinct/ws` connection open, Nod stops forwarding each message by iMessage/email (set `NOD_RELAY_ALWAYS=true` to force the relay anyway).
+- **Rotation:** `POST /api/mcp/agent-tokens/rotate` with `{ "agentId": "instinct" }` keeps the previous token valid for a 10-minute grace window, so Instinct's live connection does not drop.
+
+## `/computer`: Waits, Batches, Strict Targets, Stable Refs and Bounds
+
+- **Strict app resolution:** when `app`, `bundle` or `pid` is given for coordinate click, move, hover, scroll, type or key and no running app matches, the call fails with `{ ok:false, error:"app_not_found" }` and **nothing is sent to any window**. When it resolves, the target process is brought to the front and verified before any input; if it cannot be focused the call aborts with `APP_FOCUS_FAILED`.
+- **Stable refs:** every element in `snapshot` carries `ref` (`@s12`), `stableId` (`el_…`), `rawRef`, `x`, `y`, `w`, `h`, `center` and `fingerprint`. `ref`/`stableId` survive across snapshots while the element exists; clicking a ref that is no longer in the latest snapshot returns `stale_ref`. `captureMetadata` reports `windowOrigin`, `windowBounds`, `scale` and `coordinateSpace: "screen_points"` (screenshots add `imageWidth` / `imageHeight`).
+- **`waitUntil`:** `{ "op":"waitUntil", "app":"Ajedrez", "condition":"appear|disappear|change", "contains":"peon", "timeoutMs":5000, "pollMs":100 }` returns `{ satisfied, elapsedMs, polls, match }` or `wait_timeout`.
+- **`batch`:** `{ "op":"batch", "app":"Ajedrez", "ops":[{"op":"click","ref":"@s3"},{"op":"click","ref":"@s9"}], "includeSnapshot":true }` runs up to 25 steps in order, fuses consecutive coordinate/keyboard steps into one native call, stops on the first error (`stopOnError:false` to continue) and returns the per-step results plus `finalState` (a fresh snapshot).
+
 ## HTTP JSON API Routes (`POST` for mutations, `GET` legacy deprecated)
 
 See the complete table with JSON response examples in [`README.md`](../README.md#http-get-agent-api-reference).

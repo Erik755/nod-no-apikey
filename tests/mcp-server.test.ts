@@ -2159,6 +2159,36 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     assert.equal(foundMainMsg?.origin, 'nod_window');
     assert.equal(foundMainMsg?.fromFloatingHud, false);
 
+    const setPreviewRes = await fetch(`http://127.0.0.1:${port}/api/mcp/typing`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        hudOpen: false,
+        hudFocused: true,
+        hudMode: 'preview',
+        typing: false,
+      }),
+    });
+    assert.equal(setPreviewRes.status, 200);
+    const previewStateJson = (await (
+      await fetch(`${instinctBase}/user-state`, {
+        headers: { Authorization: `Bearer ${instinctTok2}` },
+      })
+    ).json()) as {
+      ok: boolean;
+      status: string;
+      busy: boolean;
+      hudFocused: boolean;
+      hudOpen: boolean;
+      hudMode: string;
+    };
+    assert.equal(previewStateJson.ok, true);
+    assert.equal(previewStateJson.status, 'idle');
+    assert.equal(previewStateJson.busy, false);
+    assert.equal(previewStateJson.hudFocused, false);
+    assert.equal(previewStateJson.hudOpen, false);
+    assert.equal(previewStateJson.hudMode, 'preview');
+
     const setHudBusyRes = await fetch(`http://127.0.0.1:${port}/api/mcp/typing`, {
       method: 'POST',
       headers: { ...ownerHeaders, 'content-type': 'application/json' },
@@ -2349,6 +2379,7 @@ async function openTestWs(url: string, headers: Record<string, string>) {
         },
         close() {
           socket.destroy();
+          req.destroy();
         },
       });
     });
@@ -2364,8 +2395,9 @@ async function openTestWs(url: string, headers: Record<string, string>) {
 test('Real-time WebSocket chat: streaming, non-streaming, <1s interrupt, 2s user_typing, origin & photo/audio attachments', async () => {
   const fakePool = createFakePool();
   const fakeHome = await mkdtemp(join(tmpdir(), 'nod-realtime-ws-'));
+  const relaySent: string[] = [];
   const port = 4720 + Math.floor(Math.random() * 150);
-  const serverApp = Fastify({ logger: false });
+  const serverApp = Fastify({ logger: false, forceCloseConnections: true });
   registerLocalAccess(serverApp, port, {
     key: accessSecret,
     dataRoot: fakeHome,
@@ -2406,9 +2438,24 @@ test('Real-time WebSocket chat: streaming, non-streaming, <1s interrupt, 2s user
       }),
     listBots: async () => [],
     listTasks: async () => [],
+    sendRelay: async (input) => {
+      relaySent.push(input.channel);
+    },
   });
   mcp.registerRoutes(serverApp);
   await serverApp.listen({ host: '127.0.0.1', port });
+
+  await writeFile(
+    join(fakeHome, 'mcp-relay.json'),
+    `${JSON.stringify({
+      enabled: true,
+      channel: 'email',
+      recipient: 'erik@example.com',
+      emailRecipient: 'erik@example.com',
+      imessageRecipient: '',
+    })}\n`,
+    { mode: 0o600 },
+  );
 
   const wsBase = `http://127.0.0.1:${port}`;
   const instinctBase = `http://127.0.0.1:${port}/api/instinct`;
@@ -2751,6 +2798,20 @@ test('Real-time WebSocket chat: streaming, non-streaming, <1s interrupt, 2s user
     assert.equal(foundMedia?.attachments?.[0]?.mimeType, 'image/png');
     assert.equal(foundMedia?.attachments?.[1]?.mimeType, 'audio/webm');
 
+    assert.equal(relaySent.length, 0);
+    agentWs.close();
+    agentWs = undefined;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const msgRelayId = 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee7';
+    fakePool.addUserMessage(msgRelayId, 'Sin socket abierto');
+    await mcp.forwardOwnerMessage({
+      threadId,
+      messageId: msgRelayId,
+      text: 'Sin socket abierto',
+      origin: 'nod_window',
+    });
+    assert.equal(relaySent.length, 1);
+
     console.log(
       JSON.stringify({
         benchmark: 'realtime-ws-acceptance',
@@ -2767,7 +2828,227 @@ test('Real-time WebSocket chat: streaming, non-streaming, <1s interrupt, 2s user
     chatWs?.close();
     agentWs?.close();
     await mcp.close();
-    await serverApp.close();
+    const closing = serverApp.close();
+    serverApp.server.closeIdleConnections?.();
+    serverApp.server.closeAllConnections?.();
+    await Promise.race([closing, new Promise((resolve) => setTimeout(resolve, 1000))]);
     await rm(fakeHome, { recursive: true, force: true });
   }
 });
+
+test(
+  'computer ops: strict app resolution, stable refs with bounds, batch fusion, waitUntil',
+  { skip: process.platform !== 'darwin' },
+  async () => {
+    const fakePool = createFakePool();
+    const fakeHome = await mkdtemp(join(tmpdir(), 'nod-computer-ops-'));
+    let snapshots = 0;
+    let board: 'start' | 'moved' = 'start';
+    const pressed: string[] = [];
+    const batchCalls: Array<{ targetPid?: number; actions: Array<Record<string, unknown>> }> = [];
+    const mcp = createMcpServer({
+      pool: fakePool as unknown as Pool,
+      ownerId: testOwner,
+      dataRoot: fakeHome,
+      localFilesHome: fakeHome,
+      publicOrigin: 'http://127.0.0.1:1',
+      token: async () => mcpSecret,
+      desktop: {
+        async request(payload) {
+          if (payload.op === 'apps') {
+            return { apps: [{ pid: 4242, bundle: 'com.apple.Chess', name: 'Ajedrez' }] };
+          }
+          if (payload.op === 'snapshot') {
+            snapshots += 1;
+            const id = `@snap${snapshots}`;
+            return {
+              ok: true,
+              tree: {
+                role: 'window',
+                name: 'Partida',
+                bounds: { x: 100, y: 50, width: 600, height: 500 },
+                children: [
+                  {
+                    role: 'button',
+                    name: 'torre blanca, a1',
+                    ref_id: `${id}:e1`,
+                    bounds: { x: 110, y: 60, width: 40, height: 40 },
+                  },
+                  ...(board === 'moved'
+                    ? [
+                        {
+                          role: 'button',
+                          name: 'peon blanco, e4',
+                          ref_id: `${id}:e2`,
+                          bounds: { x: 200, y: 100, width: 40, height: 40 },
+                        },
+                      ]
+                    : []),
+                ],
+              },
+              captureMetadata: { scale: 2 },
+            };
+          }
+          if (payload.op === 'press') {
+            pressed.push(String(payload.ref));
+            return { ok: true };
+          }
+          return {};
+        },
+      },
+      inputBatch: async (input) => {
+        batchCalls.push(input as unknown as (typeof batchCalls)[number]);
+        return {
+          focusedApp: 'Ajedrez',
+          results: input.actions.map((action) => ({ op: action.op })),
+        };
+      },
+      createAdapter: createMcpHttpAdapter,
+      configuration: () =>
+        configuration({ provider: '', model: '', llmReady: false, integrationsReady: true }),
+      listBots: async () => [],
+      listTasks: async () => [],
+    });
+
+    type SnapData = {
+      elements: Array<{
+        ref: string;
+        stableId: string;
+        rawRef?: string;
+        name: string;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+      }>;
+      elementCount: number;
+      captureMetadata: {
+        scale: number;
+        windowOrigin: { x: number; y: number };
+        coordinateSpace: string;
+      };
+    };
+
+    try {
+      await assert.rejects(
+        () => mcp.handlers.computerAction({ op: 'key', app: 'NoSuchApp', keys: 'cmd+w' }),
+        (error: unknown) => (error as { code?: string }).code === 'app_not_found',
+      );
+      assert.equal(batchCalls.length, 0);
+
+      const s1 = (await mcp.handlers.computerAction({ op: 'snapshot', app: 'Ajedrez' }))
+        .data as unknown as SnapData;
+      assert.equal(s1.elementCount, 2);
+      const a1 = s1.elements.find((item) => item.name.startsWith('torre'))!;
+      assert.deepEqual([a1.x, a1.y, a1.w, a1.h], [110, 60, 40, 40]);
+      assert.equal(s1.captureMetadata.scale, 2);
+      assert.deepEqual(s1.captureMetadata.windowOrigin, { x: 100, y: 50 });
+      assert.equal(s1.captureMetadata.coordinateSpace, 'screen_points');
+
+      board = 'moved';
+      const s2 = (await mcp.handlers.computerAction({ op: 'snapshot', app: 'Ajedrez' }))
+        .data as unknown as SnapData;
+      assert.equal(s2.elementCount, 3);
+      const a1Again = s2.elements.find((item) => item.name.startsWith('torre'))!;
+      assert.equal(a1Again.ref, a1.ref);
+      assert.equal(a1Again.stableId, a1.stableId);
+      assert.notEqual(a1Again.rawRef, a1.rawRef);
+      const e4 = s2.elements.find((item) => item.name.startsWith('peon'))!;
+
+      await mcp.handlers.computerAction({ op: 'click', app: 'Ajedrez', ref: a1.ref });
+      assert.equal(pressed.at(-1), a1Again.rawRef);
+
+      const batch = (
+        await mcp.handlers.computerAction({
+          op: 'batch',
+          app: 'Ajedrez',
+          ops: [
+            { op: 'click', x: 130, y: 80 },
+            { op: 'click', x: 220, y: 120 },
+          ],
+        })
+      ).data as {
+        ok: boolean;
+        completed: number;
+        results: Array<{ ok: boolean }>;
+        finalState?: SnapData;
+      };
+      assert.equal(batch.ok, true);
+      assert.equal(batch.completed, 2);
+      assert.equal(batchCalls.length, 1);
+      assert.equal(batchCalls[0]!.targetPid, 4242);
+      assert.equal(batchCalls[0]!.actions.length, 2);
+      assert.ok(batch.finalState && batch.finalState.elementCount === 3);
+
+      const failing = (
+        await mcp.handlers.computerAction({
+          op: 'batch',
+          ops: [
+            { op: 'click', x: 1, y: 1, app: 'Ghost' },
+            { op: 'click', x: 2, y: 2, app: 'Ajedrez' },
+          ],
+        })
+      ).data as { ok: boolean; results: Array<{ ok: boolean; error?: string }> };
+      assert.equal(failing.ok, false);
+      assert.equal(failing.results.length, 1);
+      assert.equal(failing.results[0]!.error, 'app_not_found');
+      assert.equal(batchCalls.length, 1);
+
+      board = 'start';
+      const s3 = (await mcp.handlers.computerAction({ op: 'snapshot', app: 'Ajedrez' }))
+        .data as unknown as SnapData;
+      assert.equal(s3.elementCount, 2);
+      await assert.rejects(
+        () => mcp.handlers.computerAction({ op: 'click', app: 'Ajedrez', ref: e4.ref }),
+        (error: unknown) => (error as { code?: string }).code === 'stale_ref',
+      );
+
+      setTimeout(() => {
+        board = 'moved';
+      }, 250);
+      const appeared = (
+        await mcp.handlers.computerAction({
+          op: 'waitUntil',
+          app: 'Ajedrez',
+          condition: 'appear',
+          contains: 'peon blanco',
+          timeoutMs: 3000,
+          pollMs: 50,
+        })
+      ).data as { satisfied: boolean; polls: number; elapsedMs: number };
+      assert.equal(appeared.satisfied, true);
+      assert.ok(appeared.polls >= 2);
+
+      setTimeout(() => {
+        board = 'start';
+      }, 200);
+      const gone = (
+        await mcp.handlers.computerAction({
+          op: 'waitUntil',
+          app: 'Ajedrez',
+          condition: 'disappear',
+          contains: 'peon blanco',
+          timeoutMs: 3000,
+          pollMs: 50,
+        })
+      ).data as { satisfied: boolean };
+      assert.equal(gone.satisfied, true);
+
+      await assert.rejects(
+        () =>
+          mcp.handlers.computerAction({
+            op: 'waitUntil',
+            app: 'Ajedrez',
+            condition: 'appear',
+            contains: 'dama negra',
+            timeoutMs: 300,
+            pollMs: 50,
+          }),
+        (error: unknown) => (error as { code?: string }).code === 'wait_timeout',
+      );
+    } finally {
+      await mcp.close();
+      await rm(fakeHome, { recursive: true, force: true });
+    }
+  },
+);

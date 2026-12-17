@@ -569,13 +569,105 @@ export function createComputerHelper({
     };
   }
   let surfaces;
+  let cachedDisplays;
+  let cachedDisplaysAt = 0;
+
+  async function listDisplaysCached() {
+    if (cachedDisplays && Date.now() - cachedDisplaysAt < 30_000) return cachedDisplays;
+    try {
+      const data = await run(['list-displays']);
+      if (Array.isArray(data)) {
+        cachedDisplays = data;
+        cachedDisplaysAt = Date.now();
+        return data;
+      }
+    } catch {}
+    return cachedDisplays ?? [];
+  }
+
+  function scaleForBounds(displays, bounds) {
+    if (!Array.isArray(displays) || !displays.length) return 1;
+    if (bounds && typeof bounds.x === 'number' && typeof bounds.y === 'number') {
+      const cx = bounds.x + (Number(bounds.width ?? bounds.w) || 0) / 2;
+      const cy = bounds.y + (Number(bounds.height ?? bounds.h) || 0) / 2;
+      const hit = displays.find((d) => {
+        const b = d?.bounds;
+        return (
+          b &&
+          cx >= Number(b.x) &&
+          cx <= Number(b.x) + Number(b.width) &&
+          cy >= Number(b.y) &&
+          cy <= Number(b.y) + Number(b.height)
+        );
+      });
+      if (hit && typeof hit.scale === 'number' && hit.scale > 0) return hit.scale;
+    }
+    const primary = displays.find((d) => d?.is_primary) ?? displays[0];
+    return typeof primary?.scale === 'number' && primary.scale > 0 ? primary.scale : 1;
+  }
+
+  function pngDimensions(buf) {
+    if (
+      buf.length >= 24 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      return {
+        imageWidth: buf.readUInt32BE(16),
+        imageHeight: buf.readUInt32BE(20),
+      };
+    }
+    return undefined;
+  }
 
   async function screenshot(request) {
     await mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 });
     const path = join(home, 'tmp', `window-${process.pid}-${Date.now()}.png`);
     try {
+      const [displays, winList] = await Promise.all([
+        listDisplaysCached(),
+        run(['list-windows', '--app', appArg(request)]).catch(() => []),
+      ]);
       await guarded(request, ['screenshot', ...scope(request), path]);
-      return { image: (await readFile(path)).toString('base64') };
+      const raw = await readFile(path);
+      const matchedWin = Array.isArray(winList)
+        ? ((request.window ? winList.find((w) => w.id === request.window) : undefined) ??
+          winList.find((w) => w.visible !== false && w.bounds) ??
+          winList[0])
+        : undefined;
+      const b = matchedWin?.bounds;
+      const windowBounds =
+        b && typeof b.x === 'number'
+          ? {
+              x: Math.round(b.x),
+              y: Math.round(b.y),
+              w: Math.round(b.width),
+              h: Math.round(b.height),
+            }
+          : undefined;
+      const dims = pngDimensions(raw);
+      const displayScale = scaleForBounds(displays, b);
+      const scale =
+        dims && windowBounds && windowBounds.w > 0
+          ? Number((dims.imageWidth / windowBounds.w).toFixed(2))
+          : displayScale;
+      return {
+        image: raw.toString('base64'),
+        captureMetadata: {
+          ...(windowBounds
+            ? {
+                windowOrigin: { x: windowBounds.x, y: windowBounds.y },
+                windowBounds,
+              }
+            : {}),
+          scale,
+          displayScale,
+          ...(dims ?? {}),
+          coordinateSpace: 'screen_points',
+        },
+      };
     } finally {
       await rm(path, { force: true });
     }
@@ -944,6 +1036,16 @@ export function createComputerHelper({
             title: window.title ?? '',
             ...(!hasApp && window.app_name ? { app: window.app_name } : {}),
             ...(!hasApp && typeof window.pid === 'number' ? { pid: window.pid } : {}),
+            ...(window.bounds && typeof window.bounds.x === 'number'
+              ? {
+                  bounds: {
+                    x: Math.round(window.bounds.x),
+                    y: Math.round(window.bounds.y),
+                    w: Math.round(window.bounds.width),
+                    h: Math.round(window.bounds.height),
+                  },
+                }
+              : {}),
             ...(window.visible === false ? { hidden: true } : {}),
           })),
       };
@@ -973,6 +1075,7 @@ export function createComputerHelper({
         `ACTION_FAILED: ${found.name} was started but its window didn't appear within 10 seconds. List apps to find it.`,
       );
     },
+    displays: async () => ({ displays: await listDisplaysCached() }),
     snapshot: (request) =>
       observe(request, async () => {
         const args = request.ref
@@ -983,8 +1086,41 @@ export function createComputerHelper({
               ...(request.menu ? ['--surface', await menuBar()] : []),
               ...(request.skeleton ? ['--skeleton'] : []),
             ];
-        const data = await run([...args, '-i', '--compact', ...deadline]);
-        return { tree: data.tree };
+        const [data, displays] = await Promise.all([
+          run([
+            ...args,
+            '-i',
+            '--compact',
+            ...(request.includeBounds === false ? [] : ['--include-bounds']),
+            ...deadline,
+          ]),
+          listDisplaysCached(),
+        ]);
+        const b = data?.tree?.bounds;
+        const windowBounds =
+          b && typeof b.x === 'number'
+            ? {
+                x: Math.round(b.x),
+                y: Math.round(b.y),
+                w: Math.round(b.width),
+                h: Math.round(b.height),
+              }
+            : undefined;
+        const scale = scaleForBounds(displays, b);
+        return {
+          tree: data.tree,
+          captureMetadata: {
+            ...(windowBounds
+              ? {
+                  windowOrigin: { x: windowBounds.x, y: windowBounds.y },
+                  windowBounds,
+                }
+              : {}),
+            scale,
+            displayScale: scale,
+            coordinateSpace: 'screen_points',
+          },
+        };
       }),
     inspect: async (request) => {
       const read = async () =>

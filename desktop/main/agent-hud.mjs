@@ -675,14 +675,20 @@ export function createAgentHud({
   }
 
   async function syncUserAttention(extra = {}) {
+    const interactiveMode = hudMode === 'chat' || hudMode === 'agents';
+    const effectiveHudFocused = interactiveMode && hudFocused;
     const payload = {
-      hudOpen: hudMode === 'chat' || hudMode === 'agents',
-      hudFocused,
+      hudOpen: interactiveMode,
+      hudFocused: effectiveHudFocused,
       hudMode,
       window: 'floating_hud',
       ttlMs: typeof extra.typing === 'boolean' ? 2000 : 90_000,
       ...extra,
     };
+    if (!interactiveMode) {
+      payload.hudOpen = false;
+      payload.hudFocused = false;
+    }
     if (sendHudWs({ type: 'typing', ...payload })) return;
     if (typeof engineRequest !== 'function') return;
     try {
@@ -699,6 +705,15 @@ export function createAgentHud({
     if (!win || win.isDestroyed()) return;
     hudMode = nextMode || (nextExpanded ? 'agents' : 'collapsed');
     expanded = hudMode !== 'collapsed';
+    const interactiveMode = hudMode === 'chat' || hudMode === 'agents';
+    if (!interactiveMode) {
+      hudFocused = false;
+    }
+    if (typeof win.setFocusable === 'function') {
+      try {
+        win.setFocusable(interactiveMode);
+      } catch {}
+    }
     const bounds = win.getBounds();
     const target =
       hudMode === 'chat'
@@ -716,6 +731,11 @@ export function createAgentHud({
     );
     win.setBounds({ x: Math.round(nextX), y: Math.round(nextY), ...target }, false);
     applyFloatingBehavior(win);
+    if (interactiveMode) {
+      win.focus();
+    } else if (win.isFocused()) {
+      win.blur();
+    }
     void syncUserAttention();
   }
 
@@ -1207,6 +1227,7 @@ export function createAgentHud({
     win = new BrowserWindow({
       ...bounds,
       show: false,
+      focusable: false,
       frame: false,
       transparent: true,
       hasShadow: false,
@@ -1241,6 +1262,10 @@ export function createAgentHud({
       void savePosition();
     });
     win.on('focus', () => {
+      if (hudMode !== 'chat' && hudMode !== 'agents') {
+        hudFocused = false;
+        return;
+      }
       hudFocused = true;
       void syncUserAttention();
     });

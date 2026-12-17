@@ -78,6 +78,17 @@ import {
 import { acceptWebSocketUpgrade, type RealtimeWsClient } from './realtime-ws.ts';
 import { systemShortcut } from './computer-use.ts';
 import {
+  createSnapshotRefRegistry,
+  extractRunningApps,
+  matchRunningApp,
+  matchSnapshotElement,
+  runMacStrictInputBatch,
+  type CaptureMetadata,
+  type MacBatchInputAction,
+  type RunningAppInfo,
+  type StableSnapshotElement,
+} from './computer-helpers.ts';
+import {
   dataRoot as defaultDataRoot,
   ownerId,
   publicOrigin as defaultPublicOrigin,
@@ -102,7 +113,9 @@ export type McpErrorCode =
   | 'blocked_app'
   | 'user_busy'
   | 'stream_interrupted'
-  | 'too_many_uploads'
+  | 'app_not_found'
+  | 'wait_timeout'
+  | 'stale_ref'
   | 'invalid_request'
   | 'internal_error';
 
@@ -189,12 +202,113 @@ export interface McpServerDependencies {
   stopExecution?: (scope: { botId?: string; all?: true }) => Promise<void>;
   listBots?: () => Promise<Bot[]>;
   listTasks?: (threadId?: string) => Promise<Task[]>;
+  inputBatch?: (input: { targetPid?: number; actions: MacBatchInputAction[] }) => Promise<{
+    focusedApp: string | null;
+    results: Array<Record<string, unknown>>;
+  }>;
   sendRelay?: (input: {
     channel: McpRelayChannel;
     recipient: string;
     subject: string;
     text: string;
   }) => Promise<void>;
+}
+
+const computerStepSchema = z.object({
+  op: z.enum([
+    'permissions',
+    'apps',
+    'windows',
+    'open',
+    'activate',
+    'snapshot',
+    'find',
+    'screenshot',
+    'press',
+    'click',
+    'move',
+    'hover',
+    'scroll',
+    'focus',
+    'select',
+    'set_value',
+    'type',
+    'key',
+    'sleep',
+    'waitUntil',
+    'wait_until',
+    'open_native_browser',
+  ]),
+  url: z.string().max(4000).optional(),
+  app: z.string().max(255).optional(),
+  bundle: z.string().max(255).optional(),
+  pid: z.coerce.number().int().positive().optional(),
+  window: z.string().max(200).optional(),
+  ref: z.string().max(80).optional(),
+  stableId: z.string().max(80).optional(),
+  role: z.string().max(40).optional(),
+  label: z.string().max(200).optional(),
+  contains: z.string().max(200).optional(),
+  text: z.string().max(100_000).optional(),
+  option: z.string().max(200).optional(),
+  keys: z.string().max(40).optional(),
+  menu: z.boolean().optional(),
+  x: z.coerce.number().min(0).max(20_000).optional(),
+  y: z.coerce.number().min(0).max(20_000).optional(),
+  path: z.string().max(4000).optional(),
+  durationMs: z.coerce.number().int().min(0).max(15_000).optional(),
+  steps: z.coerce.number().int().min(1).max(200).optional(),
+  clicks: z.coerce.number().int().min(1).max(3).optional(),
+  button: z.enum(['left', 'right']).optional(),
+  direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+  amount: z.coerce.number().int().min(1).max(100).optional(),
+  condition: z.enum(['appear', 'disappear', 'change']).optional(),
+  timeoutMs: z.coerce.number().int().min(100).max(60_000).optional(),
+  pollMs: z.coerce.number().int().min(50).max(2000).optional(),
+  includeSnapshot: z.boolean().optional(),
+  includeBounds: z.boolean().optional(),
+  waitAfterMs: z.coerce.number().int().min(0).max(5000).optional(),
+});
+
+function assertAllowedAppTarget(appName?: string, bundleId?: string) {
+  const blockedPatterns: Array<[RegExp, string]> = [
+    [/^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/i, 'Nod itself'],
+    [
+      /^(com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp.*|com\.mitchellh\.ghostty|net\.kovidgoyal\.kitty|(io|org)\.alacritty|co\.zeit\.hyper|com\.github\.wez\.wezterm|org\.wezfurlong\.wezterm|terminal|iterm2?|warp|ghostty|kitty|alacritty|hyper|wezterm|wt|windowsterminal|cmd|powershell(_ise)?|pwsh|conhost|wsl|bash|zsh|sh)$/i,
+      'a terminal or shell',
+    ],
+    [
+      /^(com\.apple\.scripteditor2|com\.apple\.automator|com\.apple\.shortcuts|script editor|automator|shortcuts|wscript|cscript|mshta|rundll32|regsvr32)$/i,
+      'a script runner',
+    ],
+    [
+      /^(com\.apple\.systempreferences|com\.apple\.settings|com\.apple\.keychainaccess|com\.apple\.securityagent|com\.apple\.diskutility|com\.apple\.installer|system settings|system preferences|keychain access|securityagent|control|mmc|regedit|regedt32|taskmgr|gpedit|msconfig|secpol|certutil|msiexec)$/i,
+      'system settings or security',
+    ],
+    [
+      /(^com\.apple\.passwords$)|^passwords$|1password|onepassword|bitwarden|dashlane|lastpass|keepass|nordpass|enpass|proton\.?pass|keeper/i,
+      'a password manager',
+    ],
+    [/ledger\.?live|exodus|electrum|trezor|metamask|phantom|wallet/i, 'a crypto wallet'],
+  ];
+  for (const raw of [appName, bundleId]) {
+    if (!raw) continue;
+    const clean = raw.trim();
+    if (!clean || clean.startsWith('-') || /[/\\\r\n\u0000-\u001f\u007f]/.test(clean)) {
+      throw new McpApiError(
+        'invalid_request',
+        'App or bundle name contains disallowed characters.',
+      );
+    }
+    for (const [pattern, reason] of blockedPatterns) {
+      if (pattern.test(clean)) {
+        throw new McpApiError(
+          'blocked_app',
+          `Computer use is not allowed on "${clean}" (${reason}).`,
+        );
+      }
+    }
+  }
 }
 
 const execFileAsync = promisify(execFile);
@@ -743,11 +857,8 @@ async function runMacType(input: { text: string; app?: string }) {
   );
 }
 
-async function runMacKey(input: { keys: string; app?: string }) {
-  if (process.platform === 'win32') return runWindowsKey(input.keys);
-  if (process.platform !== 'darwin')
-    throw new Error('Desktop key combos are only available on macOS and Windows.');
-  const parts = input.keys
+function parseMacKeyCombo(keys: string) {
+  const parts = keys
     .toLowerCase()
     .split('+')
     .map((part) => part.trim())
@@ -764,6 +875,14 @@ async function runMacKey(input: { keys: string; app?: string }) {
   }
   const code = macKeyCodes[mainKey];
   if (code === undefined) throw new Error(`Unsupported key: ${mainKey}`);
+  return { code, mods };
+}
+
+async function runMacKey(input: { keys: string; app?: string }) {
+  if (process.platform === 'win32') return runWindowsKey(input.keys);
+  if (process.platform !== 'darwin')
+    throw new Error('Desktop key combos are only available on macOS and Windows.');
+  const { code, mods } = parseMacKeyCombo(input.keys);
   await execFileAsync(
     '/usr/bin/osascript',
     ['-l', 'JavaScript', '-e', jxaKeyScript, '--', String(code), mods.join(','), input.app ?? ''],
@@ -1374,8 +1493,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     const now = nowFn();
     const typing = now < humanTypingUntilMs;
     const typingWindow = typing ? typingWindowState : null;
-    const hudFocused = hudFocusedState && now < hudFocusedUntilMs;
-    const hudOpen = hudModeState === 'chat' || hudModeState === 'agents';
+    const interactiveHud = hudModeState === 'chat' || hudModeState === 'agents';
+    const hudFocused = interactiveHud && hudFocusedState && now < hudFocusedUntilMs;
+    const hudOpen = interactiveHud;
     const busy = typing || hudFocused || hudModeState === 'chat';
     const status = typing ? 'typing' : hudFocused ? 'hud_focused' : hudOpen ? 'hud_open' : 'idle';
     return {
@@ -1450,12 +1570,12 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           : hudModeState
         : 'collapsed';
     }
-    if (typeof input.hudFocused === 'boolean') {
-      hudFocusedState = input.hudFocused;
-      hudFocusedUntilMs = input.hudFocused ? now + (input.ttlMs ?? 90_000) : 0;
-    } else if (hudModeState === 'collapsed') {
+    if (hudModeState === 'collapsed' || hudModeState === 'preview') {
       hudFocusedState = false;
       hudFocusedUntilMs = 0;
+    } else if (typeof input.hudFocused === 'boolean') {
+      hudFocusedState = input.hudFocused;
+      hudFocusedUntilMs = input.hudFocused ? now + (input.ttlMs ?? 90_000) : 0;
     }
     hudStateUpdatedAt = new Date(now).toISOString();
     broadcastUserAttentionState();
@@ -2949,47 +3069,114 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       ) {
         await waitForHumanTypingToFinish();
       }
-      const assertAllowedComputerTarget = (appName?: string, bundleId?: string) => {
-        const blockedPatterns: Array<[RegExp, string]> = [
-          [/^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/i, 'Nod itself'],
-          [
-            /^(com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp.*|com\.mitchellh\.ghostty|net\.kovidgoyal\.kitty|(io|org)\.alacritty|co\.zeit\.hyper|com\.github\.wez\.wezterm|org\.wezfurlong\.wezterm|terminal|iterm2?|warp|ghostty|kitty|alacritty|hyper|wezterm|wt|windowsterminal|cmd|powershell(_ise)?|pwsh|conhost|wsl|bash|zsh|sh)$/i,
-            'a terminal or shell',
-          ],
-          [
-            /^(com\.apple\.scripteditor2|com\.apple\.automator|com\.apple\.shortcuts|script editor|automator|shortcuts|wscript|cscript|mshta|rundll32|regsvr32)$/i,
-            'a script runner',
-          ],
-          [
-            /^(com\.apple\.systempreferences|com\.apple\.settings|com\.apple\.keychainaccess|com\.apple\.securityagent|com\.apple\.diskutility|com\.apple\.installer|system settings|system preferences|keychain access|securityagent|control|mmc|regedit|regedt32|taskmgr|gpedit|msconfig|secpol|certutil|msiexec)$/i,
-            'system settings or security',
-          ],
-          [
-            /(^com\.apple\.passwords$)|^passwords$|1password|onepassword|bitwarden|dashlane|lastpass|keepass|nordpass|enpass|proton\.?pass|keeper/i,
-            'a password manager',
-          ],
-          [/ledger\.?live|exodus|electrum|trezor|metamask|phantom|wallet/i, 'a crypto wallet'],
-        ];
-        for (const raw of [appName, bundleId]) {
-          if (!raw) continue;
-          const clean = raw.trim();
-          if (!clean || clean.startsWith('-') || /[/\\\r\n\u0000-\u001f\u007f]/.test(clean)) {
+      assertAllowedAppTarget(input.app, input.bundle);
+      if (input.op === 'sleep') {
+        const ms = Math.max(0, Math.min(10_000, input.durationMs ?? 0));
+        if (ms) await sleepMs(ms);
+        return { data: { op: 'sleep', ms } };
+      }
+      if (input.op === 'waitUntil' || input.op === 'wait_until') {
+        return { data: await runComputerWaitUntil(input) };
+      }
+      if (input.op === 'batch') {
+        return { data: await runComputerBatch(input) };
+      }
+      const stableKey =
+        input.stableId ??
+        (input.ref && (/^@s\d+$/.test(input.ref) || input.ref.startsWith('el_'))
+          ? input.ref
+          : undefined);
+      if (stableKey) {
+        const element = snapshotRegistry.resolveRef(input.app ?? input.bundle, stableKey);
+        if (!element) {
+          throw new McpApiError(
+            'stale_ref',
+            `Reference ${stableKey} is unknown. Take a new snapshot and use its refs.`,
+          );
+        }
+        const fresh = snapshotRegistry.isCurrent(element);
+        if (input.op === 'click') {
+          if (!fresh) {
             throw new McpApiError(
-              'invalid_request',
-              'App or bundle name contains disallowed characters.',
+              'stale_ref',
+              `Element ${element.ref} is no longer in the latest snapshot. Take a new snapshot.`,
             );
           }
-          for (const [pattern, reason] of blockedPatterns) {
-            if (pattern.test(clean)) {
-              throw new McpApiError(
-                'blocked_app',
-                `Computer use is not allowed on "${clean}" (${reason}).`,
+          if (element.rawRef) {
+            try {
+              const pressed = await dependencies.desktop.request(
+                {
+                  op: 'press',
+                  ref: element.rawRef,
+                  ...(input.app !== undefined ? { app: input.app } : {}),
+                  ...(input.bundle !== undefined ? { bundle: input.bundle } : {}),
+                  ...(input.pid !== undefined ? { pid: input.pid } : {}),
+                  ...(input.window !== undefined ? { window: input.window } : {}),
+                },
+                AbortSignal.timeout(45_000),
               );
+              return {
+                data: { op: 'click', ref: element.ref, stableId: element.stableId, ...pressed },
+              };
+            } catch (error) {
+              if (!element.center || process.platform !== 'darwin') throw error;
             }
           }
+          if (!element.center || process.platform !== 'darwin') {
+            throw new McpApiError(
+              'stale_ref',
+              `Element ${element.ref} is no longer in the latest snapshot. Take a new snapshot.`,
+            );
+          }
+          const clickTarget = await resolveStrictTarget(input);
+          await runInputBatch({
+            targetPid: clickTarget?.pid,
+            actions: [
+              {
+                op: 'click',
+                x: element.center.x,
+                y: element.center.y,
+                clicks: input.clicks ?? 1,
+                button: input.button ?? 'left',
+              },
+            ],
+          });
+          return {
+            data: {
+              op: 'click',
+              ref: element.ref,
+              stableId: element.stableId,
+              x: element.center.x,
+              y: element.center.y,
+              via: 'bounds_center',
+            },
+          };
         }
-      };
-      assertAllowedComputerTarget(input.app, input.bundle);
+        if (!element.rawRef || !fresh) {
+          throw new McpApiError(
+            'stale_ref',
+            `Element ${element.ref} is no longer in the latest snapshot. Take a new snapshot.`,
+          );
+        }
+        input = { ...input, ref: element.rawRef, stableId: undefined };
+      }
+      if (process.platform === 'darwin') {
+        const localAction = toBatchAction(input);
+        if (localAction) {
+          const localTarget = await resolveStrictTarget(input);
+          const localBatch = await runInputBatch({
+            targetPid: localTarget?.pid,
+            actions: [localAction],
+          });
+          return {
+            data: {
+              ...(localBatch.results[0] ?? {}),
+              op: input.op,
+              ...(localTarget ? { app: localTarget.name } : {}),
+            },
+          };
+        }
+      }
       if (input.op === 'activate') {
         if (!input.app && !input.bundle)
           throw new Error('Provide app name or bundle id for op=activate.');
@@ -3136,11 +3323,31 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         ...(input.keys !== undefined ? { keys: input.keys } : {}),
         ...(input.menu !== undefined ? { menu: input.menu } : {}),
         ...(input.op === 'screenshot' || input.op === 'key' ? { noSecureFocus: true } : {}),
+        ...(input.includeBounds !== undefined ? { includeBounds: input.includeBounds } : {}),
       };
       const result = await dependencies.desktop.request(payload, AbortSignal.timeout(45_000));
       if (input.op === 'screenshot' && typeof result.image === 'string') {
         const { image, ...rest } = result;
         return { data: rest, imageBase64: image };
+      }
+      if (input.op === 'snapshot') {
+        const enriched = snapshotRegistry.enrich(
+          input.app ?? input.bundle ?? String(input.pid ?? 'default'),
+          result,
+        );
+        const restResult = Object.fromEntries(
+          Object.entries(result).filter(([key]) => key !== 'tree' && key !== 'captureMetadata'),
+        );
+        return {
+          data: {
+            ...restResult,
+            tree: enriched.tree,
+            elements: enriched.elements,
+            elementCount: enriched.elementCount,
+            treeHash: enriched.treeHash,
+            captureMetadata: enriched.captureMetadata,
+          },
+        };
       }
       return { data: result };
     },
@@ -4768,6 +4975,346 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     });
   }
 
+  const snapshotRegistry = createSnapshotRefRegistry();
+  const runInputBatch = dependencies.inputBatch ?? runMacStrictInputBatch;
+  const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  let runningAppsCache: { at: number; apps: RunningAppInfo[] } | undefined;
+
+  async function listRunningAppsCached(force = false): Promise<RunningAppInfo[]> {
+    if (!dependencies.desktop) return [];
+    if (!force && runningAppsCache && Date.now() - runningAppsCache.at < 1500) {
+      return runningAppsCache.apps;
+    }
+    const raw = await dependencies.desktop.request({ op: 'apps' }, AbortSignal.timeout(10_000));
+    const apps = extractRunningApps(raw);
+    runningAppsCache = { at: Date.now(), apps };
+    return apps;
+  }
+
+  async function resolveStrictTarget(input: {
+    app?: string;
+    bundle?: string;
+    pid?: number;
+  }): Promise<RunningAppInfo | undefined> {
+    if (!input.app && !input.bundle && input.pid === undefined) return undefined;
+    let hit = matchRunningApp(await listRunningAppsCached(), input);
+    if (!hit) hit = matchRunningApp(await listRunningAppsCached(true), input);
+    if (!hit) {
+      throw new McpApiError(
+        'app_not_found',
+        `No running app matches "${input.app ?? input.bundle ?? input.pid}". Nothing was sent to any window. Use op="apps" for exact names or op="open" first.`,
+      );
+    }
+    return hit;
+  }
+
+  function toBatchAction(step: McpComputerInput): MacBatchInputAction | undefined {
+    if (step.op === 'sleep') {
+      return { op: 'sleep', ms: Math.max(0, Math.min(10_000, step.durationMs ?? 0)) };
+    }
+    if (step.op === 'click' && !step.ref && !step.stableId) {
+      if (step.x === undefined || step.y === undefined) {
+        throw new Error('Provide ref (e.g. @e12) or numeric x and y coordinates for op=click.');
+      }
+      return {
+        op: 'click',
+        x: step.x,
+        y: step.y,
+        clicks: step.clicks ?? 1,
+        button: step.button ?? 'left',
+      };
+    }
+    if (step.op === 'move' || (step.op === 'hover' && !step.ref && !step.stableId)) {
+      const points = parsePointerWaypoints({ x: step.x, y: step.y, path: step.path });
+      if (!points.length) {
+        throw new Error('Provide numeric x and y coordinates or path="x1,y1:x2,y2" for op=move.');
+      }
+      const durationMs = Math.max(
+        0,
+        Math.min(15_000, step.durationMs ?? (points.length > 1 ? 1000 : 0)),
+      );
+      const steps = Math.max(
+        1,
+        Math.min(
+          200,
+          step.steps ??
+            (durationMs > 0
+              ? Math.min(40, Math.max(8, Math.round(durationMs / 40 / points.length)))
+              : 1),
+        ),
+      );
+      return { op: 'move', points, durationMs, steps };
+    }
+    if (step.op === 'scroll') {
+      return {
+        op: 'scroll',
+        direction: step.direction ?? 'down',
+        amount: step.amount ?? 5,
+        ...(step.x !== undefined ? { x: step.x } : {}),
+        ...(step.y !== undefined ? { y: step.y } : {}),
+      };
+    }
+    if (step.op === 'type' && !step.ref && !step.stableId) {
+      if (!step.text) throw new Error('Provide text to type.');
+      return { op: 'type', text: step.text };
+    }
+    if (step.op === 'key' && !step.bundle && step.pid === undefined && !step.window) {
+      if (!step.keys) throw new Error('Provide keys such as cmd+s or enter.');
+      const combo = parseMacKeyCombo(step.keys);
+      return { op: 'key', code: combo.code, mods: combo.mods };
+    }
+    return undefined;
+  }
+
+  async function takeStableSnapshot(target: McpComputerInput) {
+    if (!target.app && !target.bundle && target.pid === undefined) {
+      throw new McpApiError(
+        'invalid_request',
+        'Provide app, bundle or pid so Nod knows which window to read.',
+      );
+    }
+    const snap = await handlers.computerAction({
+      op: 'snapshot',
+      ...(target.app !== undefined ? { app: target.app } : {}),
+      ...(target.bundle !== undefined ? { bundle: target.bundle } : {}),
+      ...(target.pid !== undefined ? { pid: target.pid } : {}),
+      ...(target.window !== undefined ? { window: target.window } : {}),
+      ...(target.menu !== undefined ? { menu: target.menu } : {}),
+    });
+    return snap.data as unknown as {
+      tree: unknown;
+      elements: StableSnapshotElement[];
+      elementCount: number;
+      treeHash: string;
+      captureMetadata: CaptureMetadata;
+    };
+  }
+
+  async function runComputerWaitUntil(input: McpComputerInput): Promise<Record<string, unknown>> {
+    const condition = input.condition ?? 'appear';
+    const timeoutMs = Math.max(100, Math.min(60_000, input.timeoutMs ?? 5000));
+    const pollMs = Math.max(50, Math.min(2000, input.pollMs ?? 100));
+    const matcher = {
+      ...(input.ref ? { ref: input.ref } : {}),
+      ...(input.stableId ? { stableId: input.stableId } : {}),
+      ...(input.role ? { role: input.role } : {}),
+      ...(input.label ? { label: input.label } : {}),
+      ...((input.contains ?? input.text) ? { contains: input.contains ?? input.text } : {}),
+    };
+    const hasMatcher = Object.keys(matcher).length > 0;
+    if (!hasMatcher && condition !== 'change') {
+      throw new McpApiError(
+        'invalid_request',
+        'Provide ref, stableId, role, label or contains to wait on an element.',
+      );
+    }
+    const started = Date.now();
+    let polls = 0;
+    let baseline: { hash: string; fingerprint?: string } | undefined;
+    for (;;) {
+      const snap = await takeStableSnapshot(input);
+      polls += 1;
+      const match = hasMatcher ? matchSnapshotElement(snap.elements, matcher) : undefined;
+      let satisfied = false;
+      if (condition === 'appear') satisfied = Boolean(match);
+      else if (condition === 'disappear') satisfied = !match;
+      else {
+        const current = { hash: snap.treeHash, fingerprint: match?.fingerprint };
+        if (!baseline) baseline = current;
+        else
+          satisfied = hasMatcher
+            ? current.fingerprint !== baseline.fingerprint
+            : current.hash !== baseline.hash;
+      }
+      if (satisfied) {
+        return {
+          op: 'waitUntil',
+          satisfied: true,
+          condition,
+          elapsedMs: Date.now() - started,
+          polls,
+          treeHash: snap.treeHash,
+          captureMetadata: snap.captureMetadata,
+          ...(match ? { match } : {}),
+          ...(input.includeSnapshot
+            ? { tree: snap.tree, elements: snap.elements, elementCount: snap.elementCount }
+            : {}),
+        };
+      }
+      if (Date.now() - started >= timeoutMs) {
+        throw new McpApiError(
+          'wait_timeout',
+          `Condition "${condition}" was not met within ${timeoutMs} ms.`,
+          { condition, elapsedMs: Date.now() - started, polls },
+        );
+      }
+      await sleepMs(pollMs);
+    }
+  }
+
+  async function prepareFusable(step: McpComputerInput) {
+    if (process.platform !== 'darwin') return undefined;
+    assertAllowedAppTarget(step.app, step.bundle);
+    if (step.op === 'key' && step.keys && systemShortcut(step.keys)) {
+      throw new Error('System shortcuts are blocked for safety.');
+    }
+    const stableKey =
+      step.stableId ??
+      (step.ref && (/^@s\d+$/.test(step.ref) || step.ref.startsWith('el_')) ? step.ref : undefined);
+    if (stableKey && step.op === 'click') {
+      const element = snapshotRegistry.resolveRef(step.app ?? step.bundle, stableKey);
+      if (!element || !element.center || !snapshotRegistry.isCurrent(element)) return undefined;
+      const target = await resolveStrictTarget(step);
+      return {
+        action: {
+          op: 'click',
+          x: element.center.x,
+          y: element.center.y,
+          clicks: step.clicks ?? 1,
+          button: step.button ?? 'left',
+        } as MacBatchInputAction,
+        pid: target?.pid,
+      };
+    }
+    const action = toBatchAction(step);
+    if (!action) return undefined;
+    const target = await resolveStrictTarget(step);
+    return { action, pid: target?.pid };
+  }
+
+  async function runComputerBatch(input: McpComputerInput): Promise<Record<string, unknown>> {
+    const steps = input.ops ?? [];
+    if (!steps.length) {
+      throw new McpApiError('invalid_request', 'Provide ops: [...] with at least one step.');
+    }
+    if (steps.length > 25) {
+      throw new McpApiError('invalid_request', 'A batch can hold at most 25 steps.');
+    }
+    if (steps.some((step) => (step.op as string) === 'batch')) {
+      throw new McpApiError('invalid_request', 'Nested batches are not allowed.');
+    }
+    const stopOnError = input.stopOnError !== false;
+    const started = Date.now();
+    const focusOps = new Set([
+      'activate',
+      'open',
+      'click',
+      'press',
+      'type',
+      'key',
+      'focus',
+      'select',
+      'set_value',
+      'move',
+      'hover',
+      'scroll',
+    ]);
+    if (steps.some((step) => focusOps.has(step.op))) await waitForHumanTypingToFinish();
+    const merged: McpComputerInput[] = steps.map((step) => {
+      const hasTarget = Boolean(step.app || step.bundle || step.pid !== undefined);
+      return {
+        ...step,
+        ...(hasTarget
+          ? {}
+          : {
+              ...(input.app !== undefined ? { app: input.app } : {}),
+              ...(input.bundle !== undefined ? { bundle: input.bundle } : {}),
+              ...(input.pid !== undefined ? { pid: input.pid } : {}),
+            }),
+        ...(step.window === undefined && input.window !== undefined
+          ? { window: input.window }
+          : {}),
+      };
+    });
+    const results: Array<Record<string, unknown>> = [];
+    let failed = false;
+    let index = 0;
+    const describe = (error: unknown) => ({
+      error: error instanceof McpApiError ? error.code : 'action_failed',
+      message: error instanceof Error ? error.message : 'Step failed.',
+    });
+    while (index < merged.length) {
+      const step = merged[index]!;
+      let advanceTo = index + 1;
+      try {
+        const first = await prepareFusable(step);
+        if (!first) {
+          const res = await handlers.computerAction(step);
+          results.push({
+            ...res.data,
+            index,
+            op: step.op,
+            ok: true,
+            ...(res.imageBase64 ? { imageOmitted: true } : {}),
+          });
+          if (step.waitAfterMs) await sleepMs(Math.min(5000, step.waitAfterMs));
+        } else {
+          const group = [{ at: index, step, action: first.action }];
+          let cursor = index + 1;
+          while (cursor < merged.length) {
+            let next: Awaited<ReturnType<typeof prepareFusable>>;
+            try {
+              next = await prepareFusable(merged[cursor]!);
+            } catch {
+              break;
+            }
+            if (!next || next.pid !== first.pid) break;
+            group.push({ at: cursor, step: merged[cursor]!, action: next.action });
+            cursor += 1;
+          }
+          advanceTo = cursor;
+          const actions: MacBatchInputAction[] = [];
+          for (const member of group) {
+            actions.push(member.action);
+            if (member.step.waitAfterMs) {
+              actions.push({ op: 'sleep', ms: Math.min(5000, member.step.waitAfterMs) });
+            }
+          }
+          const batch = await runInputBatch({ targetPid: first.pid, actions });
+          let resultCursor = 0;
+          for (const member of group) {
+            const row = batch.results[resultCursor] ?? {};
+            resultCursor += member.step.waitAfterMs ? 2 : 1;
+            results.push({ ...row, index: member.at, op: member.step.op, ok: true });
+          }
+        }
+      } catch (error) {
+        failed = true;
+        results.push({ index, op: step.op, ok: false, ...describe(error) });
+        if (stopOnError) break;
+      }
+      index = advanceTo;
+    }
+    const snapTarget = [...merged]
+      .reverse()
+      .find((step) => step.app || step.bundle || step.pid !== undefined);
+    let finalState: Record<string, unknown> | undefined;
+    if (input.includeSnapshot !== false && snapTarget) {
+      try {
+        finalState = (
+          await handlers.computerAction({
+            op: 'snapshot',
+            ...(snapTarget.app !== undefined ? { app: snapTarget.app } : {}),
+            ...(snapTarget.bundle !== undefined ? { bundle: snapTarget.bundle } : {}),
+            ...(snapTarget.pid !== undefined ? { pid: snapTarget.pid } : {}),
+            ...(snapTarget.window !== undefined ? { window: snapTarget.window } : {}),
+          })
+        ).data;
+      } catch (error) {
+        finalState = { ok: false, ...describe(error) };
+      }
+    }
+    return {
+      op: 'batch',
+      ok: !failed,
+      completed: results.filter((row) => row.ok === true).length,
+      total: steps.length,
+      elapsedMs: Date.now() - started,
+      results,
+      ...(finalState ? { finalState } : {}),
+    };
+  }
+
   async function forwardOwnerMessage(input: {
     threadId: string;
     messageId: string;
@@ -4837,6 +5384,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       ...(attachments.length ? { attachments } : {}),
       createdAt: nowIso,
     });
+    const liveCtrl = await readControllerState().catch(() => undefined);
+    const liveSlug =
+      liveCtrl?.connected && liveCtrl.activeId ? controllerSlug(liveCtrl.activeId) : '';
+    const liveEntry = liveSlug ? agentWsClients.get(liveSlug) : undefined;
+    if (liveEntry?.client.isOpen && process.env.NOD_RELAY_ALWAYS !== 'true') {
+      recordRequestLog({
+        method: 'INTERNAL',
+        route: '/relay/skipped_ws_live',
+        statusCode: 200,
+        ok: true,
+        durationMs: 0,
+        summary: JSON.stringify({ skipped: true, reason: 'agent_ws_connected' }),
+      });
+      return;
+    }
     const relay = await readRelaySettings();
     const targets = resolveRelayTargets(relay);
     if (!relay.enabled || !targets.length) return;
@@ -6104,6 +6666,10 @@ export function createMcpServer(dependencies: McpServerDependencies) {
                 'set_value',
                 'type',
                 'key',
+                'sleep',
+                'waitUntil',
+                'wait_until',
+                'batch',
                 'open_native_browser',
               ]),
               url: z.string().max(4000).optional(),
@@ -6129,6 +6695,17 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               inline: boolInput.optional(),
               async: boolInput.optional(),
               waitMs: z.coerce.number().int().min(500).max(60_000).optional(),
+              stableId: z.string().max(80).optional(),
+              label: z.string().max(200).optional(),
+              contains: z.string().max(200).optional(),
+              condition: z.enum(['appear', 'disappear', 'change']).optional(),
+              timeoutMs: z.coerce.number().int().min(100).max(60_000).optional(),
+              pollMs: z.coerce.number().int().min(50).max(2000).optional(),
+              includeSnapshot: boolInput.optional(),
+              includeBounds: boolInput.optional(),
+              waitAfterMs: z.coerce.number().int().min(0).max(5000).optional(),
+              stopOnError: boolInput.optional(),
+              ops: z.array(computerStepSchema).max(25).optional(),
             })
             .safeParse(routeInput(request));
           if (!parsed.success)
@@ -6521,6 +7098,17 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               cmd: z.string().min(1).max(20_000),
               async: boolInput.optional(),
               waitMs: z.coerce.number().int().min(500).max(60_000).optional(),
+              stableId: z.string().max(80).optional(),
+              label: z.string().max(200).optional(),
+              contains: z.string().max(200).optional(),
+              condition: z.enum(['appear', 'disappear', 'change']).optional(),
+              timeoutMs: z.coerce.number().int().min(100).max(60_000).optional(),
+              pollMs: z.coerce.number().int().min(50).max(2000).optional(),
+              includeSnapshot: boolInput.optional(),
+              includeBounds: boolInput.optional(),
+              waitAfterMs: z.coerce.number().int().min(0).max(5000).optional(),
+              stopOnError: boolInput.optional(),
+              ops: z.array(computerStepSchema).max(25).optional(),
             })
             .safeParse(routeInput(request));
           if (!parsed.success)

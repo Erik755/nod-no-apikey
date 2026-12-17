@@ -32,6 +32,7 @@ How Nod works is in the docs site, whose pages live in `docs/src/content/docs` (
 - Leave the page to Pi and agent-browser: no page-parsing scripts, snapshot regexes or field checks around the browser beyond the two server reads in [Sandbox and browser](docs/src/content/docs/how-it-works/sandbox-and-browser.md).
 - Provider keys never enter the sandbox or the browser. The browser and web tools reach only public addresses. See [Sandbox and browser](docs/src/content/docs/how-it-works/sandbox-and-browser.md).
 - [Local files](docs/src/content/docs/connect/local-files.md) and [computer use](docs/src/content/docs/connect/computer-use.md) run only in the desktop app and only in work the owner started.
+- When an agent operates the owner's Mac, keep what it is touching visible: only the window in use at the front, other windows minimized or hidden, and the floating Nod window visible when no other app is being touched. Never act on a hidden window; this is a safety rule so the owner can always see what is being touched.
 - Pi never writes memory notes. See [Memory](docs/src/content/docs/how-it-works/memory.md).
 - Every query and route is owner-scoped. Every local `/api` request needs the owner key, except those listed in [Security model](docs/src/content/docs/trust/security-model.md#client-access); never mount the data root or pass the key to a container or prompt.
 - Artifact HTML renders only as `srcdoc` in a sandboxed iframe without same-origin, behind a no-network CSP, never in the app's DOM.

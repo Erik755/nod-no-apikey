@@ -673,7 +673,44 @@
       let toastTimer = null;
       let messages = [];
       let seenAssistantIds = new Set();
+      let dismissedPreviewIds = new Set();
+      let activePreviewMessageId = null;
       let initializedMessages = false;
+      try {
+        const savedDismissed = JSON.parse(
+          localStorage.getItem('nod.hud.dismissedPreviewIds') || '[]',
+        );
+        if (Array.isArray(savedDismissed)) {
+          for (const id of savedDismissed) {
+            if (typeof id === 'string' && id) {
+              dismissedPreviewIds.add(id);
+              seenAssistantIds.add(id);
+            }
+          }
+        }
+      } catch {}
+      function persistDismissedIds() {
+        try {
+          const tail = Array.from(dismissedPreviewIds).slice(-200);
+          localStorage.setItem('nod.hud.dismissedPreviewIds', JSON.stringify(tail));
+        } catch {}
+      }
+      function dismissPreviewAlert() {
+        if (activePreviewMessageId) {
+          dismissedPreviewIds.add(activePreviewMessageId);
+          seenAssistantIds.add(activePreviewMessageId);
+          activePreviewMessageId = null;
+        }
+        for (const m of messages) {
+          if (m.role === 'assistant' && m.id) {
+            dismissedPreviewIds.add(m.id);
+            seenAssistantIds.add(m.id);
+          }
+        }
+        persistDismissedIds();
+        unreadCount = 0;
+        updateUnreadBadge();
+      }
       let unreadCount = 0;
       let typingPingAt = 0;
       let liveStream = null;
@@ -886,7 +923,12 @@
           }
         } else {
           for (const m of messages) {
-            if (m.role === 'assistant' && m.id && !seenAssistantIds.has(m.id)) {
+            if (
+              m.role === 'assistant' &&
+              m.id &&
+              !seenAssistantIds.has(m.id) &&
+              !dismissedPreviewIds.has(m.id)
+            ) {
               seenAssistantIds.add(m.id);
               if (mode !== 'chat') {
                 unreadCount += 1;
@@ -895,7 +937,15 @@
             }
           }
           updateUnreadBadge();
-          if (latestNewAssistant && !mainFocused && mode !== 'chat' && mode !== 'agents') {
+          if (
+            latestNewAssistant &&
+            latestNewAssistant.id &&
+            !dismissedPreviewIds.has(latestNewAssistant.id) &&
+            !mainFocused &&
+            mode !== 'chat' &&
+            mode !== 'agents'
+          ) {
+            activePreviewMessageId = latestNewAssistant.id;
             const sender =
               currentState && currentState.connected && currentState.activeName
                 ? currentState.activeName + ' escribió:'
@@ -1027,14 +1077,12 @@
       });
 
       previewCloseBtn.addEventListener('click', () => {
-        unreadCount = 0;
-        updateUnreadBadge();
+        dismissPreviewAlert();
         void setMode('collapsed');
       });
 
       previewIgnoreBtn.addEventListener('click', () => {
-        unreadCount = 0;
-        updateUnreadBadge();
+        dismissPreviewAlert();
         void setMode('collapsed');
       });
 
@@ -1274,6 +1322,13 @@
         }
         if (ev.type === 'stream_done') {
           liveStream = null;
+          const isNewAssistant =
+            Boolean(ev.messageId) &&
+            !seenAssistantIds.has(ev.messageId) &&
+            !dismissedPreviewIds.has(ev.messageId);
+          if (ev.messageId) {
+            seenAssistantIds.add(ev.messageId);
+          }
           if (ev.messageId && ev.text && !messages.some((m) => m.id === ev.messageId)) {
             messages = [
               ...messages.slice(-15),
@@ -1285,12 +1340,16 @@
                 createdAt: ev.createdAt || new Date().toISOString(),
               },
             ];
-            if (mode === 'chat') {
-              seenAssistantIds.add(ev.messageId);
-            }
           }
           renderChatLog();
-          if (!ev.mainFocused && mode !== 'chat' && mode !== 'agents' && ev.text) {
+          if (
+            isNewAssistant &&
+            !ev.mainFocused &&
+            mode !== 'chat' &&
+            mode !== 'agents' &&
+            ev.text
+          ) {
+            activePreviewMessageId = ev.messageId;
             const sender =
               currentState && currentState.connected && currentState.activeName
                 ? currentState.activeName + ' escribió:'
@@ -1309,7 +1368,10 @@
       });
 
       window.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && mode !== 'collapsed') void setMode('collapsed');
+        if (event.key === 'Escape' && mode !== 'collapsed') {
+          if (mode === 'preview') dismissPreviewAlert();
+          void setMode('collapsed');
+        }
       });
 
       window.nodHud.onState((state) => {
@@ -1324,8 +1386,7 @@
         }
         if (state && state._dismissPreview && mode === 'preview') {
           mode = 'collapsed';
-          unreadCount = 0;
-          updateUnreadBadge();
+          dismissPreviewAlert();
           shell.classList.remove('expanded', 'mode-agents', 'mode-chat', 'mode-preview');
         }
         render(state);

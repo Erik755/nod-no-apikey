@@ -234,7 +234,13 @@ export type McpComputerOp =
   | 'set_value'
   | 'type'
   | 'key'
+  | 'waitUntil'
+  | 'wait_until'
+  | 'batch'
+  | 'sleep'
   | 'open_native_browser';
+
+export type McpComputerCondition = 'appear' | 'disappear' | 'change';
 
 export interface McpComputerInput {
   op: McpComputerOp;
@@ -244,7 +250,10 @@ export interface McpComputerInput {
   pid?: number;
   window?: string;
   ref?: string;
+  stableId?: string;
   role?: string;
+  label?: string;
+  contains?: string;
   text?: string;
   option?: string;
   keys?: string;
@@ -258,6 +267,14 @@ export interface McpComputerInput {
   button?: 'left' | 'right';
   direction?: 'up' | 'down' | 'left' | 'right';
   amount?: number;
+  condition?: McpComputerCondition;
+  timeoutMs?: number;
+  pollMs?: number;
+  includeSnapshot?: boolean;
+  includeBounds?: boolean;
+  waitAfterMs?: number;
+  stopOnError?: boolean;
+  ops?: McpComputerInput[];
 }
 
 export interface McpComputerResult {

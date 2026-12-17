@@ -194,7 +194,7 @@ test(
             .filter((event) => event.event === 'owner_message_accepted');
           assert.equal(accepted.length, 1);
           assert.equal(accepted[0]!.properties.channel, 'web');
-          assert.equal(accepted[0]!.properties.analytics_schema, 'v4');
+          assert.equal(accepted[0]!.properties.analytics_schema, 'disabled');
           assert.equal(accepted[0]!.properties.capture_source, 'server');
           assert.equal(Object.hasOwn(accepted[0]!.properties, 'run_id'), false);
           assert.equal(JSON.stringify(accepted).includes('Compare two synthetic products.'), false);

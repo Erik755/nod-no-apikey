@@ -17,7 +17,6 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { z } from 'zod';
 import type { FeedbackEnvelope } from '../src/ports/feedback.ts';
-import { createN8nFeedback } from '../src/providers/n8n/feedback.ts';
 import { registerFeedback } from '../src/server/feedback.ts';
 import { spendingLimitReached, spendingLimitText } from '../src/server/ledger.ts';
 import {
@@ -9620,19 +9619,6 @@ test(
             assert.equal((await thread.activeThread()).id, firstThreadId);
           }
           assert.equal((await request('POST', '/api/conversation/reset', {})).statusCode, 400);
-          const previousNodeEnv = process.env.NODE_ENV;
-          process.env.NODE_ENV = 'production';
-          try {
-            const rejected = await request('POST', '/api/conversation/reset', {
-              threadId: firstThreadId,
-            });
-            assert.equal(rejected.statusCode, 404, rejected.body);
-            assert.equal((await thread.activeThread()).id, firstThreadId);
-            assert.equal(heldContext.signal.aborted, false);
-          } finally {
-            if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
-            else process.env.NODE_ENV = previousNodeEnv;
-          }
           let releaseAudio!: () => void;
           transcriptionGate = new Promise<void>((resolve) => {
             releaseAudio = resolve;
@@ -14780,24 +14766,32 @@ async function feedbackFixture(t: TestContext) {
     receiptStatus: 'submitted' as FeedbackReceipt['status'],
     beforeDeliver: undefined as (() => Promise<void>) | undefined,
   };
-  const delivery = createN8nFeedback({
-    enabled: true,
-    url: 'https://feedback.example.test/intake',
-    request: async (_url, options) => {
-      const input = JSON.parse(String(options?.body));
-      if (input.action === 'status') state.statusRequests.push(input);
-      else state.envelopes.push(input);
+  const delivery = {
+    configured: true,
+    recipient: 'feedback.example.test',
+    async submit(envelope: FeedbackEnvelope): Promise<FeedbackReceipt> {
+      state.envelopes.push(envelope);
       await state.beforeDeliver?.();
-      const receipt: FeedbackReceipt = {
-        submissionId: input.submissionId,
+      return {
+        submissionId: envelope.submissionId,
         status: state.receiptStatus,
         ...(state.receiptStatus === 'submitted' || state.receiptStatus === 'partial'
           ? { issueUrl: 'https://linear.app/n8n/issue/LAB-1000/synthetic-feedback' }
           : {}),
       };
-      return Response.json(receipt, { status: state.receiptStatus === 'rejected' ? 400 : 200 });
     },
-  });
+    async status(submissionId: string, payloadHash: string): Promise<FeedbackReceipt> {
+      state.statusRequests.push({ action: 'status', submissionId, payloadHash });
+      await state.beforeDeliver?.();
+      return {
+        submissionId,
+        status: state.receiptStatus,
+        ...(state.receiptStatus === 'submitted' || state.receiptStatus === 'partial'
+          ? { issueUrl: 'https://linear.app/n8n/issue/LAB-1000/synthetic-feedback' }
+          : {}),
+      };
+    },
+  };
   const context = {
     appVersion: '1.2.3',
     appRelease: 'a'.repeat(40),

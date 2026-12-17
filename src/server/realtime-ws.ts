@@ -105,6 +105,7 @@ export function acceptWebSocketUpgrade(
     writeRaw(encodeFrame(0x8, payload));
     finishClose();
     socket.end();
+    socket.destroy();
   };
 
   const processBuffer = () => {
