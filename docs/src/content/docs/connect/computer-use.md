@@ -92,6 +92,10 @@ The checks and refusals on Windows and Linux are the same as on macOS. What diff
 - **Linux on Wayland:** Nod can't bring a window to the front, so steps that need it don't run, and it shows only the pill, without the glow. The Ctrl+Alt+Shift+Esc shortcut may not work there; select **Stop** on the pill instead.
 - **Linux Flatpak:** computer use doesn't work in the Flatpak app yet. agent-desktop identifies the desktop's accessibility service through the host's process list, which the Flatpak sandbox hides, so it can't reach other apps ([agent-desktop issue #593](https://github.com/vercel-labs/agent-desktop/issues/593)). Settings shows this when you turn computer use on.
 
+## Terminals and full-screen pictures
+
+A connected external agent cannot use a terminal such as Warp or Terminal until you approve that exact terminal in the floating HUD. Approving stores only that terminal name or bundle ID on your computer; other terminals and shells stay refused, and the approved terminal is used visibly in front. On macOS, a screenshot without a specific window captures the full display, including the menu bar, Dock and minimized apps, with screen-point coordinates.
+
 ## Keep Nod out of an app
 
 Tell Nod, for example "never use Messages", in a chat or a task you started. Nod adds the app to a list of up to 100 apps it always refuses. Only you can take an app off the list again, in **Settings**, **Computer use**. Nod can't remove one.

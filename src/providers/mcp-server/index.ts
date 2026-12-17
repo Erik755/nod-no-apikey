@@ -364,6 +364,7 @@ export function createNodMcpServer(handlers: McpServerHandlers) {
         pollMs: z.number().int().min(50).max(2000).optional(),
         includeSnapshot: z.boolean().optional(),
         includeBounds: z.boolean().optional(),
+        fullScreen: z.boolean().optional(),
         waitAfterMs: z.number().int().min(0).max(5000).optional(),
         stopOnError: z.boolean().optional(),
         ops: z

@@ -626,10 +626,38 @@ export function createComputerHelper({
     await mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 });
     const path = join(home, 'tmp', `window-${process.pid}-${Date.now()}.png`);
     try {
-      const [displays, winList] = await Promise.all([
-        listDisplaysCached(),
-        run(['list-windows', '--app', appArg(request)]).catch(() => []),
-      ]);
+      const displays = await listDisplaysCached();
+      if (platform === 'darwin' && (request.fullScreen || !request.window)) {
+        await output('/usr/sbin/screencapture', ['-x', '-t', 'png', path]);
+        const rawFull = await readFile(path);
+        const dimsFull = pngDimensions(rawFull);
+        const primary = displays.find((d) => d?.is_primary) ?? displays[0];
+        const bFull = primary?.bounds;
+        const displayScaleFull = scaleForBounds(displays, bFull);
+        return {
+          image: rawFull.toString('base64'),
+          captureMetadata: {
+            ...(bFull
+              ? {
+                  windowOrigin: { x: Math.round(bFull.x), y: Math.round(bFull.y) },
+                  windowBounds: {
+                    x: Math.round(bFull.x),
+                    y: Math.round(bFull.y),
+                    w: Math.round(bFull.width),
+                    h: Math.round(bFull.height),
+                  },
+                }
+              : {}),
+            scale: displayScaleFull,
+            displayScale: displayScaleFull,
+            ...(dimsFull ?? {}),
+            coordinateSpace: 'screen_points',
+            fullScreen: true,
+            includesDockAndMenuBar: true,
+          },
+        };
+      }
+      const winList = await run(['list-windows', '--app', appArg(request)]).catch(() => []);
       await guarded(request, ['screenshot', ...scope(request), path]);
       const raw = await readFile(path);
       const matchedWin = Array.isArray(winList)

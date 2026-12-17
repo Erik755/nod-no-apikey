@@ -270,16 +270,21 @@ const computerStepSchema = z.object({
   pollMs: z.coerce.number().int().min(50).max(2000).optional(),
   includeSnapshot: z.boolean().optional(),
   includeBounds: z.boolean().optional(),
+  fullScreen: z.boolean().optional(),
   waitAfterMs: z.coerce.number().int().min(0).max(5000).optional(),
 });
 
-function assertAllowedAppTarget(appName?: string, bundleId?: string) {
+const terminalTargetPattern =
+  /^(com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp.*|com\.mitchellh\.ghostty|net\.kovidgoyal\.kitty|(io|org)\.alacritty|co\.zeit\.hyper|com\.github\.wez\.wezterm|org\.wezfurlong\.wezterm|terminal|iterm2?|warp|ghostty|kitty|alacritty|hyper|wezterm|wt|windowsterminal|cmd|powershell(_ise)?|pwsh|conhost|wsl|bash|zsh|sh)$/i;
+
+function assertAllowedAppTarget(
+  appName?: string,
+  bundleId?: string,
+  ownerApprovedTerminals: ReadonlySet<string> = new Set(),
+) {
   const blockedPatterns: Array<[RegExp, string]> = [
     [/^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/i, 'Nod itself'],
-    [
-      /^(com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp.*|com\.mitchellh\.ghostty|net\.kovidgoyal\.kitty|(io|org)\.alacritty|co\.zeit\.hyper|com\.github\.wez\.wezterm|org\.wezfurlong\.wezterm|terminal|iterm2?|warp|ghostty|kitty|alacritty|hyper|wezterm|wt|windowsterminal|cmd|powershell(_ise)?|pwsh|conhost|wsl|bash|zsh|sh)$/i,
-      'a terminal or shell',
-    ],
+    [terminalTargetPattern, 'a terminal or shell'],
     [
       /^(com\.apple\.scripteditor2|com\.apple\.automator|com\.apple\.shortcuts|script editor|automator|shortcuts|wscript|cscript|mshta|rundll32|regsvr32)$/i,
       'a script runner',
@@ -304,6 +309,9 @@ function assertAllowedAppTarget(appName?: string, bundleId?: string) {
       );
     }
     for (const [pattern, reason] of blockedPatterns) {
+      if (pattern === terminalTargetPattern && ownerApprovedTerminals.has(clean.toLowerCase())) {
+        continue;
+      }
       if (pattern.test(clean)) {
         throw new McpApiError(
           'blocked_app',
@@ -1856,6 +1864,69 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     execute?: () => Promise<Record<string, unknown>>;
   };
   const controlApprovals = new Map<string, ControlApprovalRecord>();
+  const controlStateRoot = dependencies.dataRoot ?? defaultDataRoot;
+  const controlApprovalsFile = join(controlStateRoot, 'control-approvals.json');
+  const ownerApprovedTerminalsFile = join(controlStateRoot, 'owner-approved-terminals.json');
+  const ownerApprovedTerminals = new Set<string>();
+  try {
+    const parsed = JSON.parse(readFileSync(ownerApprovedTerminalsFile, 'utf8')) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === 'string' && terminalTargetPattern.test(item)) {
+          ownerApprovedTerminals.add(item.toLowerCase());
+        }
+      }
+    }
+  } catch {}
+  function persistOwnerApprovedTerminals() {
+    void mkdir(controlStateRoot, { recursive: true })
+      .then(() =>
+        writeFile(ownerApprovedTerminalsFile, JSON.stringify([...ownerApprovedTerminals]), {
+          mode: 0o600,
+        }),
+      )
+      .catch(() => {});
+  }
+  function persistControlApprovals() {
+    const pending = [...controlApprovals.values()]
+      .filter((item) => item.status === 'pending')
+      .map(({ execute: _execute, ...rest }) => rest);
+    void mkdir(controlStateRoot, { recursive: true })
+      .then(() => writeFile(controlApprovalsFile, JSON.stringify(pending), { mode: 0o600 }))
+      .catch(() => {});
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(controlApprovalsFile, 'utf8')) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed as Array<Partial<ControlApprovalRecord>>) {
+        if (
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.action === 'string' &&
+          typeof item.title === 'string' &&
+          item.status === 'pending'
+        ) {
+          controlApprovals.set(item.id, {
+            id: item.id,
+            action: item.action,
+            title: item.title,
+            detail: typeof item.detail === 'string' ? item.detail : '',
+            args:
+              item.args && typeof item.args === 'object'
+                ? (item.args as Record<string, unknown>)
+                : {},
+            agentId: typeof item.agentId === 'string' ? item.agentId : 'nod',
+            controllerName: typeof item.controllerName === 'string' ? item.controllerName : 'MCP',
+            status: 'pending',
+            createdAt:
+              typeof item.createdAt === 'string' ? item.createdAt : new Date(nowFn()).toISOString(),
+            confirmationMessageId:
+              typeof item.confirmationMessageId === 'string' ? item.confirmationMessageId : null,
+          });
+        }
+      }
+    }
+  } catch {}
 
   type UploadSession = {
     sessionId: string;
@@ -2037,6 +2108,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       execute: input.execute,
     };
     controlApprovals.set(id, record);
+    persistControlApprovals();
     if (controlApprovals.size > 200) {
       const oldest = controlApprovals.keys().next().value;
       if (oldest) controlApprovals.delete(oldest);
@@ -2045,8 +2117,61 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     if (ctx) {
       ctx.approvalCreated = { approvalId: id, action: input.action };
     }
+    broadcastChatWs({
+      type: 'approval_required',
+      approval: {
+        id: record.id,
+        action: record.action,
+        title: record.title,
+        detail: record.detail,
+        status: record.status,
+        createdAt: record.createdAt,
+      },
+      at: record.createdAt,
+    });
     refresh();
     return record;
+  }
+
+  function restoredControlApprovalExecute(
+    record: ControlApprovalRecord,
+  ): (() => Promise<Record<string, unknown>>) | undefined {
+    const homeDir = dependencies.localFilesHome ?? homedir();
+    if (record.action === 'terminal_access') {
+      const target = typeof record.args.target === 'string' ? record.args.target : '';
+      if (!target || !terminalTargetPattern.test(target)) return undefined;
+      return async () => {
+        ownerApprovedTerminals.add(target.toLowerCase());
+        persistOwnerApprovedTerminals();
+        return { op: 'terminal_access', target };
+      };
+    }
+    if (record.action === 'file_delete' && typeof record.args.path === 'string') {
+      const path = record.args.path;
+      return async () => {
+        const target = await resolveSafeLocalPath(homeDir, path, deleteAllowedLocalRoots);
+        await rm(target.absolute, { recursive: true, force: false });
+        return { op: 'delete', path: target.normalized };
+      };
+    }
+    if (
+      record.action === 'file_overwrite' &&
+      typeof record.args.path === 'string' &&
+      typeof record.args.contentB64 === 'string'
+    ) {
+      const path = record.args.path;
+      const bytes = Buffer.from(record.args.contentB64, 'base64');
+      const append = Boolean(record.args.append);
+      return async () => {
+        const target = await resolveSafeLocalPath(homeDir, path);
+        await mkdir(dirname(target.absolute), { recursive: true });
+        if (append) await appendFile(target.absolute, bytes);
+        else await writeFile(target.absolute, bytes);
+        const info = await stat(target.absolute);
+        return { op: 'write', path: target.normalized, bytes: info.size, appended: append };
+      };
+    }
+    return undefined;
   }
 
   async function resolveControlApproval(
@@ -2073,6 +2198,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     if (!approved) {
       record.status = 'declined';
       record.error = comment || 'Declined by owner.';
+      persistControlApprovals();
       refresh();
       return {
         approvalId: record.id,
@@ -2083,11 +2209,15 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       };
     }
     record.status = 'approved';
+    if (!record.execute) {
+      record.execute = restoredControlApprovalExecute(record);
+    }
     if (record.execute) {
       try {
         const res = await record.execute();
         record.status = 'executed';
         record.result = res;
+        persistControlApprovals();
         refresh();
         return {
           approvalId: record.id,
@@ -2100,6 +2230,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       } catch (error) {
         record.status = 'failed';
         record.error = error instanceof Error ? error.message : 'Approved operation failed.';
+        persistControlApprovals();
         refresh();
         return {
           approvalId: record.id,
@@ -2112,6 +2243,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     }
     record.status = 'executed';
+    persistControlApprovals();
     refresh();
     return {
       approvalId: record.id,
@@ -2132,7 +2264,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         action: item.action,
         title: item.title,
         question: item.detail,
-        args: item.args,
+        args: Object.fromEntries(Object.entries(item.args).filter(([key]) => key !== 'contentB64')),
         createdAt: item.createdAt,
       }));
   }
@@ -2145,7 +2277,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         action: item.action,
         title: item.title,
         detail: item.detail,
-        args: item.args,
+        args: Object.fromEntries(Object.entries(item.args).filter(([key]) => key !== 'contentB64')),
         agentId: item.agentId,
         controllerName: item.controllerName,
         status: item.status,
@@ -2962,8 +3094,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       const shown = input.reaction === null ? null : reactionEmoji(input.reaction);
       const result = await db.query(
         `UPDATE messages
-         SET assistant_reaction=$2,
-             assistant_reacted_at=CASE WHEN $2 IS NULL THEN NULL ELSE clock_timestamp() END
+         SET assistant_reaction=$2::text,
+             assistant_reacted_at=CASE WHEN $2::text IS NULL THEN NULL ELSE clock_timestamp() END
          WHERE id=$1 AND owner_id=$3 AND role='user' AND hidden_at IS NULL
          RETURNING id`,
         [input.messageId, shown, owner],
@@ -3096,7 +3228,34 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       ) {
         await waitForHumanTypingToFinish();
       }
-      assertAllowedAppTarget(input.app, input.bundle);
+      try {
+        assertAllowedAppTarget(input.app, input.bundle, ownerApprovedTerminals);
+      } catch (error) {
+        const target = input.bundle ?? input.app ?? '';
+        if (
+          error instanceof McpApiError &&
+          error.code === 'blocked_app' &&
+          terminalTargetPattern.test(target)
+        ) {
+          const approval = await createControlApproval({
+            action: 'terminal_access',
+            title: `Permitir terminal ${target}`,
+            detail: `El agente conectado pidió usar ${target}. Si apruebas, esa terminal queda permitida para el agente y se verá al frente cuando la use.`,
+            args: { target },
+            execute: async () => {
+              ownerApprovedTerminals.add(target.toLowerCase());
+              persistOwnerApprovedTerminals();
+              return { op: 'terminal_access', target };
+            },
+          });
+          throw new McpApiError(
+            'approval_required',
+            `Approval required to use terminal ${target}. Approve it in the floating HUD, then retry.`,
+            { approvalId: approval.id },
+          );
+        }
+        throw error;
+      }
       if (input.op === 'sleep') {
         const ms = Math.max(0, Math.min(10_000, input.durationMs ?? 0));
         if (ms) await sleepMs(ms);
@@ -3351,6 +3510,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         ...(input.menu !== undefined ? { menu: input.menu } : {}),
         ...(input.op === 'screenshot' || input.op === 'key' ? { noSecureFocus: true } : {}),
         ...(input.includeBounds !== undefined ? { includeBounds: input.includeBounds } : {}),
+        ...(input.fullScreen !== undefined ? { fullScreen: input.fullScreen } : {}),
       };
       const result = await dependencies.desktop.request(payload, AbortSignal.timeout(45_000));
       if (input.op === 'screenshot' && typeof result.image === 'string') {
@@ -3701,7 +3861,12 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             action: 'file_overwrite',
             title: `${input.append ? 'Modificar' : 'Sobrescribir'} ${target.normalized}`,
             detail: `Se solicitó ${input.append ? 'agregar contenido al' : 'sobrescribir el'} archivo existente ${target.normalized} (${bytes.length} bytes).`,
-            args: { path: target.normalized, bytes: bytes.length, append: Boolean(input.append) },
+            args: {
+              path: target.normalized,
+              bytes: bytes.length,
+              append: Boolean(input.append),
+              contentB64: bytes.toString('base64'),
+            },
             execute: async () => {
               const verified = await resolveSafeLocalPath(homeDir, input.path);
               await mkdir(dirname(verified.absolute), { recursive: true });
@@ -5181,7 +5346,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
 
   async function prepareFusable(step: McpComputerInput) {
     if (process.platform !== 'darwin') return undefined;
-    assertAllowedAppTarget(step.app, step.bundle);
+    assertAllowedAppTarget(step.app, step.bundle, ownerApprovedTerminals);
     if (step.op === 'key' && step.keys && systemShortcut(step.keys)) {
       throw new Error('System shortcuts are blocked for safety.');
     }
@@ -6766,6 +6931,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               pollMs: z.coerce.number().int().min(50).max(2000).optional(),
               includeSnapshot: boolInput.optional(),
               includeBounds: boolInput.optional(),
+              fullScreen: boolInput.optional(),
               waitAfterMs: z.coerce.number().int().min(0).max(5000).optional(),
               stopOnError: boolInput.optional(),
               ops: z.array(computerStepSchema).max(25).optional(),
@@ -7169,6 +7335,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               pollMs: z.coerce.number().int().min(50).max(2000).optional(),
               includeSnapshot: boolInput.optional(),
               includeBounds: boolInput.optional(),
+              fullScreen: boolInput.optional(),
               waitAfterMs: z.coerce.number().int().min(0).max(5000).optional(),
               stopOnError: boolInput.optional(),
               ops: z.array(computerStepSchema).max(25).optional(),

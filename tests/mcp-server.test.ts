@@ -1192,6 +1192,12 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     });
     assert.equal(reactDoneCall.isError, undefined);
     assert.equal(fakePool.reactionOf(reactTargetId), '✅');
+    const reactRemoveCall = await client.callTool({
+      name: 'nod_react_message',
+      arguments: { messageId: reactTargetId, reaction: null },
+    });
+    assert.equal(reactRemoveCall.isError, undefined);
+    assert.equal(fakePool.reactionOf(reactTargetId), null);
 
     const rotateRes = await fetch(`http://127.0.0.1:${port}/api/mcp/rotate-token`, {
       method: 'POST',
@@ -2080,9 +2086,48 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     const blockedTerminalJson = (await blockedTerminalRes.json()) as {
       ok: boolean;
       error?: string;
+      approvalId?: string;
     };
     assert.equal(blockedTerminalJson.ok, false);
-    assert.equal(blockedTerminalJson.error, 'blocked_app');
+    assert.equal(blockedTerminalJson.error, 'approval_required');
+    assert.ok(blockedTerminalJson.approvalId);
+    const statusAfterTerminalApprovalRes = await fetch(`${instinctBase}/status`, {
+      headers: { Authorization: `Bearer ${instinctTok2}` },
+    });
+    const statusAfterTerminalApprovalJson = (await statusAfterTerminalApprovalRes.json()) as {
+      pendingApprovals: Array<{ id: string; action: string }>;
+      userAttention?: { busy: boolean; hudFocused: boolean };
+    };
+    assert.ok(
+      statusAfterTerminalApprovalJson.pendingApprovals.some(
+        (item) => item.id === blockedTerminalJson.approvalId && item.action === 'terminal_access',
+      ),
+    );
+    assert.equal(statusAfterTerminalApprovalJson.userAttention?.busy, false);
+    assert.equal(statusAfterTerminalApprovalJson.userAttention?.hudFocused, false);
+    const approveTerminalRes = await fetch(
+      `http://127.0.0.1:${port}/api/mcp/control-approvals/${blockedTerminalJson.approvalId}`,
+      {
+        method: 'POST',
+        headers: { ...ownerHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      },
+    );
+    assert.equal(((await approveTerminalRes.json()) as { ok: boolean }).ok, true);
+    const allowedTerminalRes = await fetch(`${instinctBase}/computer`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ op: 'open', app: 'Terminal' }),
+    });
+    const allowedTerminalJson = (await allowedTerminalRes.json()) as {
+      ok: boolean;
+      error?: string;
+    };
+    assert.notEqual(allowedTerminalJson.error, 'blocked_app');
+    assert.notEqual(allowedTerminalJson.error, 'approval_required');
 
     const approveDeleteRes = await fetch(
       `http://127.0.0.1:${port}/api/mcp/control-approvals/${deleteNeedsApprovalJson.approvalId}`,

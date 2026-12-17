@@ -284,6 +284,7 @@ export interface McpComputerInput {
   pollMs?: number;
   includeSnapshot?: boolean;
   includeBounds?: boolean;
+  fullScreen?: boolean;
   waitAfterMs?: number;
   stopOnError?: boolean;
   ops?: McpComputerInput[];

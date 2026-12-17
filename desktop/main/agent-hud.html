@@ -792,18 +792,26 @@
         try {
           const info = await window.nodHud.tunnelHealth();
           if (info && (info.connected || info.publicOk || info.controllerConnected)) {
+            reconnectBtn.hidden = true;
+            reconnectBtn.disabled = true;
             tunnelDot.className = 'dot live';
             const ms = typeof info.latencyMs === 'number' ? ' (' + info.latencyMs + ' ms)' : '';
             tunnelStatusText.textContent =
               (info.publicOk ? 'Túnel HTTPS activo' : 'Conexión activa') + ms;
           } else if (info && info.mode === 'local_only') {
+            reconnectBtn.hidden = false;
+            reconnectBtn.disabled = false;
             tunnelDot.className = 'dot warn';
             tunnelStatusText.textContent = 'Solo local (sin túnel público)';
           } else {
+            reconnectBtn.hidden = false;
+            reconnectBtn.disabled = false;
             tunnelDot.className = 'dot err';
             tunnelStatusText.textContent = 'Túnel desconectado';
           }
         } catch {
+          reconnectBtn.hidden = false;
+          reconnectBtn.disabled = false;
           tunnelDot.className = 'dot err';
           tunnelStatusText.textContent = 'No se pudo verificar túnel';
         }

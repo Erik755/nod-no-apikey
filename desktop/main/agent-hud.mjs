@@ -635,6 +635,9 @@ export function createAgentHud({
         ) {
           void refreshAndPushMessages();
         }
+        if (msg.type === 'approval_required') {
+          void refreshAndPushApprovals();
+        }
       };
 
       const drain = () => {
