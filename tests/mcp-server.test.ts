@@ -2145,6 +2145,74 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     assert.equal(approveDeleteJson.status, 'executed');
     await assert.rejects(stat(join(fakeHome, 'Desktop/big-5mb.bin')));
 
+    const writeController = async (activeId: string, activeName: string) => {
+      await writeFile(
+        controllerPath,
+        `${JSON.stringify(
+          {
+            connected: true,
+            activeId,
+            activeName,
+            source: 'external_mcp',
+            updatedAt: new Date(virtualNowMs).toISOString(),
+            lastSeenAt: new Date(virtualNowMs).toISOString(),
+            profiles: [
+              { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+              { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+            ],
+            history: [],
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+    };
+    const requestDeleteApproval = async (path: string) => {
+      const res = await fetch(`${instinctBase}/file`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Authorization: `Bearer ${instinctTok2}`,
+        },
+        body: JSON.stringify({ op: 'delete', path }),
+      });
+      const json = (await res.json()) as { ok: boolean; error: string; approvalId: string };
+      assert.equal(json.ok, false);
+      assert.equal(json.error, 'approval_required');
+      assert.ok(json.approvalId);
+      return json.approvalId;
+    };
+    const approveAsOwner = async (approvalId: string) => {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/mcp/control-approvals/${approvalId}`,
+        {
+          method: 'POST',
+          headers: { ...ownerHeaders, 'content-type': 'application/json' },
+          body: JSON.stringify({ approved: true }),
+        },
+      );
+      return (await res.json()) as { ok: boolean; status?: string; error?: string };
+    };
+
+    await writeFile(join(fakeHome, 'Desktop/stale-approval.txt'), 'keep me');
+    const staleApprovalId = await requestDeleteApproval('Desktop/stale-approval.txt');
+    await writeController('muse', 'Muse');
+    const staleApproveJson = await approveAsOwner(staleApprovalId);
+    assert.notEqual(staleApproveJson.status, 'executed');
+    assert.ok((await stat(join(fakeHome, 'Desktop/stale-approval.txt'))).isFile());
+
+    await writeController('instinct', 'Instinct');
+    const doubleApprovalId = await requestDeleteApproval('Desktop/stale-approval.txt');
+    const doubleResults = await Promise.all([
+      approveAsOwner(doubleApprovalId),
+      approveAsOwner(doubleApprovalId),
+    ]);
+    assert.equal(doubleResults.filter((item) => item.status === 'executed').length, 1);
+    await assert.rejects(stat(join(fakeHome, 'Desktop/stale-approval.txt')));
+    const retryApproveJson = await approveAsOwner(doubleApprovalId);
+    assert.notEqual(retryApproveJson.status, 'executed');
+
     const legacyGetRes = await fetch(`${instinctBase}/computer?op=apps`, {
       headers: { Authorization: `Bearer ${instinctTok2}` },
     });

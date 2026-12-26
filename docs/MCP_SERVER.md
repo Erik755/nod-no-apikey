@@ -59,6 +59,8 @@ Settings are stored locally in `<profile>/mcp-relay.json` (`mode 0600`) and neve
 | `nod_stop`                | Stops running or queued turns.                                                                                                                                                                                                                                                           |
 | `nod_list_tasks`          | Lists tasks tracked in Nod's active thread.                                                                                                                                                                                                                                              |
 
+Control approvals are bound to the controller that requested them: switching or disconnecting the active controller invalidates pending control approvals, resolving re-verifies the active controller before executing, and each approval can be resolved only once, so a repeated or concurrent approve never executes the action twice.
+
 ## Real-Time WebSocket, Dual Streaming, Interruption & Attachments
 
 - **Persistent WebSocket per session:**

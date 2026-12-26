@@ -2174,6 +2174,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     return undefined;
   }
 
+  function invalidatePendingControlApprovals() {
+    let changed = false;
+    for (const record of controlApprovals.values()) {
+      if (record.status === 'pending') {
+        record.status = 'declined';
+        record.error = 'Controller changed before this approval was resolved.';
+        changed = true;
+      }
+    }
+    if (changed) {
+      persistControlApprovals();
+      refresh();
+    }
+  }
+
   async function resolveControlApproval(
     approvalId: string,
     approved: boolean,
@@ -2194,9 +2209,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     if (record.status !== 'pending') {
       throw new McpApiError('invalid_request', 'This approval request is no longer pending.');
     }
+    record.status = approved ? 'approved' : 'declined';
     const thread = await activeThread(db, owner);
     if (!approved) {
-      record.status = 'declined';
       record.error = comment || 'Declined by owner.';
       persistControlApprovals();
       refresh();
@@ -2208,7 +2223,26 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         turnId: 'control-approval',
       };
     }
-    record.status = 'approved';
+    const ctrl = await readControllerState();
+    const requestingSlug = controllerSlug(record.controllerName);
+    const stillRequestingController =
+      ctrl.connected &&
+      (controllerSlug(ctrl.activeName ?? '') === requestingSlug ||
+        controllerSlug(ctrl.activeId ?? '') === requestingSlug);
+    if (!stillRequestingController) {
+      record.status = 'declined';
+      record.error = `Controller changed since this approval was requested by ${record.controllerName}; the approved action was not executed.`;
+      persistControlApprovals();
+      refresh();
+      return {
+        approvalId: record.id,
+        approved: false,
+        status: 'declined',
+        threadId: thread.id,
+        turnId: 'control-approval',
+        error: record.error,
+      };
+    }
     if (!record.execute) {
       record.execute = restoredControlApprovalExecute(record);
     }
@@ -4023,6 +4057,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       };
       controllerEpoch += 1;
       messageClaims.clear();
+      invalidatePendingControlApprovals();
       if (state.connected) {
         const parsedLast = Date.parse(state.lastSeenAt ?? state.updatedAt);
         lastHeartbeatAtMs = Number.isFinite(parsedLast) ? parsedLast : nowFn();
