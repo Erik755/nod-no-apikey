@@ -3325,3 +3325,219 @@ test('mcp initialize instructions, nod_ack_instructions, status version/commit/l
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('joinwell52 #2180: controller lock enforced at execution, stale approval invalidated, token rotated, and B retry idempotent', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'nod-joinwell52-'));
+  const fakeHome = await mkdtemp(join(tmpdir(), 'nod-joinwell52-home-'));
+  const desktopDir = join(fakeHome, 'Desktop');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(desktopDir, { recursive: true });
+  const targetFile = join(desktopDir, 'demo-guard.txt');
+  await writeFile(targetFile, 'ORIGINAL_CONTENT');
+
+  const fakePool = createFakePool();
+  const probe = Fastify({ logger: false });
+  await probe.listen({ host: '127.0.0.1', port: 0 });
+  const probeAddr = probe.server.address();
+  assert(probeAddr && typeof probeAddr === 'object');
+  const port = probeAddr.port;
+  await probe.close();
+
+  const app = Fastify({ logger: false });
+  registerLocalAccess(app, port, {
+    key: accessSecret,
+    dataRoot: tmpDir,
+    mcpToken: () => readDynamicMcpToken(tmpDir, mcpSecret),
+  });
+  const ownerHeaders = {
+    'content-type': 'application/json',
+    origin: `http://127.0.0.1:${port}`,
+    cookie: `nod-access-${port}=${accessSecret}`,
+  };
+  const mcp = createMcpServer({
+    createAdapter: createMcpHttpAdapter,
+    pool: fakePool as unknown as Pool,
+    dataRoot: tmpDir,
+    localFilesHome: fakeHome,
+    publicOrigin: `http://127.0.0.1:${port}`,
+    token: async () => readDynamicMcpToken(tmpDir, mcpSecret),
+    requireControlApprovals: true,
+    configuration: () => ({
+      ...configuration(),
+      provider: 'openai',
+      model: 'gpt-test',
+      llmReady: false,
+      integrationsReady: true,
+    }),
+    listBots: async () => [],
+    listTasks: async () => [],
+  });
+  mcp.registerRoutes(app);
+
+  const controllerFile = join(tmpDir, 'mcp-controller.json');
+  await writeFile(
+    controllerFile,
+    JSON.stringify({
+      connected: true,
+      activeId: 'muse',
+      activeName: 'Muse',
+      source: 'external_mcp',
+      updatedAt: new Date().toISOString(),
+      profiles: [
+        { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+        { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+      ],
+      history: [],
+    }),
+  );
+
+  await app.listen({ port, host: '127.0.0.1' });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const rotA1 = await fetch(`${base}/api/mcp/agent-tokens/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentId: 'muse', agentName: 'Muse', graceMs: 0 }),
+    });
+    const tokA1 = ((await rotA1.json()) as { token: string }).token;
+    const rotB = await fetch(`${base}/api/mcp/agent-tokens/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentId: 'instinct', agentName: 'Instinct', graceMs: 0 }),
+    });
+    const tokB = ((await rotB.json()) as { token: string }).token;
+
+    const enqueueRes = await fetch(`${base}/api/instinct/file`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${tokA1}`,
+        'x-agent-name': 'Muse',
+      },
+      body: JSON.stringify({
+        op: 'write',
+        path: 'Desktop/demo-guard.txt',
+        text: 'OVERWRITTEN_BY_A',
+      }),
+    });
+    const enqueueJson = (await enqueueRes.json()) as {
+      ok: boolean;
+      error?: string;
+      approvalId?: string;
+    };
+    assert.equal(enqueueJson.ok, false);
+    assert.equal(enqueueJson.error, 'approval_required');
+    assert.ok(enqueueJson.approvalId);
+    assert.equal(await readFile(targetFile, 'utf8'), 'ORIGINAL_CONTENT');
+
+    await writeFile(
+      controllerFile,
+      JSON.stringify({
+        connected: true,
+        activeId: 'instinct',
+        activeName: 'Instinct',
+        source: 'external_mcp',
+        updatedAt: new Date().toISOString(),
+        profiles: [
+          { id: 'muse', name: 'Muse', channel: 'email', recipient: '' },
+          { id: 'instinct', name: 'Instinct', channel: 'email', recipient: '' },
+        ],
+        history: [],
+      }),
+    );
+
+    const rotA2 = await fetch(`${base}/api/mcp/agent-tokens/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agentId: 'muse', agentName: 'Muse', graceMs: 0 }),
+    });
+    const tokA2 = ((await rotA2.json()) as { token: string }).token;
+
+    const staleTokenCall = await fetch(`${base}/api/instinct/file`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${tokA1}`,
+        'x-agent-name': 'Muse',
+      },
+      body: JSON.stringify({
+        op: 'write',
+        path: 'Desktop/demo-guard.txt',
+        text: 'LATE_OLD_TOKEN_A',
+      }),
+    });
+    assert.equal(staleTokenCall.status, 401);
+
+    const lateRotatedACall = await fetch(`${base}/api/instinct/file`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${tokA2}`,
+        'x-agent-name': 'Muse',
+      },
+      body: JSON.stringify({
+        op: 'write',
+        path: 'Desktop/demo-guard.txt',
+        text: 'LATE_NEW_TOKEN_A',
+      }),
+    });
+    const lateRotatedJson = (await lateRotatedACall.json()) as { ok: boolean; error?: string };
+    assert.equal(lateRotatedJson.ok, false);
+    assert.equal(lateRotatedJson.error, 'controller_not_active');
+
+    const oldApprovalResolve = await fetch(
+      `${base}/api/mcp/control-approvals/${enqueueJson.approvalId}`,
+      {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ approved: true }),
+      },
+    );
+    const oldApprovalJson = (await oldApprovalResolve.json()) as { ok: boolean; error?: string };
+    assert.equal(oldApprovalJson.ok, false);
+    assert.equal(await readFile(targetFile, 'utf8'), 'ORIGINAL_CONTENT');
+
+    const replyTargetId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1';
+    fakePool.addUserMessage(replyTargetId, 'Prueba de idempotencia para B', null);
+    const bFirst = await fetch(`${base}/api/instinct/reply`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${tokB}`,
+        'x-agent-name': 'Instinct',
+      },
+      body: JSON.stringify({
+        replyToMessageId: replyTargetId,
+        text: 'Respuesta unica de B',
+      }),
+    });
+    const bFirstJson = (await bFirst.json()) as { ok: boolean; messageId: string };
+    assert.equal(bFirstJson.ok, true);
+
+    const bRetry = await fetch(`${base}/api/instinct/reply`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${tokB}`,
+        'x-agent-name': 'Instinct',
+      },
+      body: JSON.stringify({
+        replyToMessageId: replyTargetId,
+        text: 'Respuesta unica de B',
+      }),
+    });
+    const bRetryJson = (await bRetry.json()) as {
+      ok: boolean;
+      messageId: string;
+      deduplicated?: boolean;
+    };
+    assert.equal(bRetryJson.ok, true);
+    assert.equal(bRetryJson.deduplicated, true);
+    assert.equal(bRetryJson.messageId, bFirstJson.messageId);
+  } finally {
+    await app.close();
+    await mcp.close();
+    await rm(tmpDir, { recursive: true, force: true });
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});

@@ -1426,9 +1426,22 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   const submit = dependencies.submitMessage ?? submitUserMessage;
   const nowFn = dependencies.now ?? (() => Date.now());
   const startedAtMs = nowFn();
-  const serverVersion = dependencies.serverVersion ?? process.env.NOD_DESKTOP_VERSION ?? '0.1.0';
+  const serverVersion =
+    dependencies.serverVersion ??
+    process.env.NOD_APP_VERSION ??
+    process.env.NOD_DESKTOP_VERSION ??
+    '0.1.0';
   const unackedWarningMs = resolveUnackedMessageWarningMs(process.env.NOD_UNACKED_WARNING_MS);
   let gitCommit = (process.env.NOD_GIT_COMMIT ?? '').trim().slice(0, 40);
+  if (!gitCommit || gitCommit === 'unknown') {
+    try {
+      const infoPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'build-info.json');
+      const parsedInfo = JSON.parse(readFileSync(infoPath, 'utf8')) as { commit?: unknown };
+      if (typeof parsedInfo.commit === 'string' && parsedInfo.commit.trim()) {
+        gitCommit = parsedInfo.commit.trim().slice(0, 40);
+      }
+    } catch {}
+  }
   if (!gitCommit) {
     gitCommit = 'unknown';
     void execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { timeout: 2000 })
