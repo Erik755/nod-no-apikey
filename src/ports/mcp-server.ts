@@ -106,8 +106,45 @@ export interface McpTaskSummary {
   updatedAt: string;
 }
 
+export interface McpListeningState {
+  mode: 'live' | 'fallback' | 'disconnected';
+  since: string;
+  activeLongPolls: number;
+  lastPollAt: string | null;
+}
+
+export interface McpInstructionsAckRecord {
+  agent: string;
+  version: string;
+  acknowledgedAt: string;
+  note?: string;
+}
+
+export interface McpUpdateCheckInfo {
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  checkedAt: string | null;
+}
+
+export interface McpUnackedMessageSummary {
+  id: string;
+  seq: number;
+  text: string;
+  createdAt: string;
+  elapsedMs: number;
+}
+
 export interface McpStatusResult {
   threadId: string;
+  version?: string;
+  commit?: string;
+  update?: McpUpdateCheckInfo;
+  instructionsVersion?: string;
+  instructionsAck?: McpInstructionsAckRecord | null;
+  listening?: McpListeningState;
+  unackedWarningMs?: number;
+  unackedMessages?: McpUnackedMessageSummary[];
   configuration: {
     provider: string;
     model: string;
@@ -428,6 +465,14 @@ export interface McpServerHandlers {
     ok: true;
     at: string;
     activeController: { connected: boolean; id: string | null; name: string | null };
+  }>;
+  ackInstructions(input: {
+    version?: string;
+    note?: string;
+  }): Promise<{
+    ok: true;
+    instructionsVersion: string;
+    ack: McpInstructionsAckRecord;
   }>;
   workspaceExec(input: McpWorkspaceExecInput): Promise<McpWorkspaceExecResult>;
   localFile(input: McpLocalFileInput): Promise<McpLocalFileResult>;
