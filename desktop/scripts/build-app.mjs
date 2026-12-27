@@ -218,6 +218,10 @@ for (const entry of await readdir(helperFrameworks).catch(() => [])) {
   ]).catch(() => {});
 }
 await rename(engine, join(application, 'Contents', 'Resources', 'engine'));
+const buildCommit = (process.env.NOD_GIT_COMMIT || '').trim().slice(0, 40);
+const buildInfoPayload = `${JSON.stringify({ version, commit: buildCommit || 'unknown' }, null, 2)}\n`;
+await writeFile(join(application, 'Contents', 'Resources', 'app', 'build-info.json'), buildInfoPayload);
+await writeFile(join(application, 'Contents', 'Resources', 'engine', 'build-info.json'), buildInfoPayload);
 const licenses = join(application, 'Contents', 'Resources', 'licenses');
 await mkdir(licenses, { recursive: true });
 for (const name of ['LICENSE', 'LICENSES.chromium.html'])

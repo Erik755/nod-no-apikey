@@ -26,6 +26,10 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { z } from 'zod';
+import {
+  MCP_INSTRUCTIONS_VERSION,
+  resolveUnackedMessageWarningMs,
+} from '../shared/mcp-config.ts';
 import type {
   CreateMcpHttpAdapter,
   McpAgentSummary,
@@ -39,6 +43,8 @@ import type {
   McpHudMode,
   McpInstructionInput,
   McpInstructionResult,
+  McpInstructionsAckRecord,
+  McpListeningState,
   McpLocalFileInput,
   McpLocalFileResult,
   McpMessageAttachment,
@@ -61,6 +67,8 @@ import type {
   McpTaskSummary,
   McpTurnDetailResult,
   McpTurnSummary,
+  McpUnackedMessageSummary,
+  McpUpdateCheckInfo,
   McpWaitMessageInput,
   McpWaitMessageResult,
   McpWorkspaceExecInput,
@@ -1418,7 +1426,188 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   const submit = dependencies.submitMessage ?? submitUserMessage;
   const nowFn = dependencies.now ?? (() => Date.now());
   const startedAtMs = nowFn();
-  const serverVersion = dependencies.serverVersion ?? '0.1.0';
+  const serverVersion =
+    dependencies.serverVersion ??
+    process.env.NOD_APP_VERSION ??
+    process.env.NOD_DESKTOP_VERSION ??
+    '0.1.0';
+  const unackedWarningMs = resolveUnackedMessageWarningMs(process.env.NOD_UNACKED_WARNING_MS);
+  let gitCommit = (process.env.NOD_GIT_COMMIT ?? '').trim().slice(0, 40);
+  if (!gitCommit || gitCommit === 'unknown') {
+    try {
+      const infoPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'build-info.json');
+      const parsedInfo = JSON.parse(readFileSync(infoPath, 'utf8')) as { commit?: unknown };
+      if (typeof parsedInfo.commit === 'string' && parsedInfo.commit.trim()) {
+        gitCommit = parsedInfo.commit.trim().slice(0, 40);
+      }
+    } catch {}
+  }
+  if (!gitCommit) {
+    gitCommit = 'unknown';
+    void execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { timeout: 2000 })
+      .then((res) => {
+        const value = String(res.stdout || '').trim();
+        if (value) gitCommit = value;
+      })
+      .catch(() => {});
+  }
+  const updateCache: {
+    info: McpUpdateCheckInfo;
+    expiresAtMs: number;
+    inFlight: boolean;
+  } = {
+    info: {
+      latestVersion: null,
+      updateAvailable: false,
+      releaseUrl: null,
+      checkedAt: null,
+    },
+    expiresAtMs: 0,
+    inFlight: false,
+  };
+  function compareSemver(a: string, b: string): number {
+    const pa = a
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((part) => Number(part) || 0);
+    const pb = b
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((part) => Number(part) || 0);
+    for (let i = 0; i < 3; i += 1) {
+      if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+    }
+    return 0;
+  }
+  function triggerUpdateCheck() {
+    if (
+      process.env.NODE_ENV === 'test' ||
+      process.env.NOD_DISABLE_UPDATE_CHECK === 'true' ||
+      updateCache.inFlight ||
+      nowFn() < updateCache.expiresAtMs
+    ) {
+      return;
+    }
+    updateCache.inFlight = true;
+    void fetch('https://api.github.com/repos/Erik755/nod-no-apikey/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'nod-no-apikey' },
+      signal: AbortSignal.timeout(3000),
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as { tag_name?: string; html_url?: string };
+        const latestTag = typeof data.tag_name === 'string' ? data.tag_name.trim() : '';
+        if (!latestTag) return;
+        updateCache.info = {
+          latestVersion: latestTag,
+          updateAvailable: compareSemver(latestTag, serverVersion) > 0,
+          releaseUrl: typeof data.html_url === 'string' ? data.html_url : null,
+          checkedAt: new Date(nowFn()).toISOString(),
+        };
+      })
+      .catch(() => {})
+      .finally(() => {
+        updateCache.inFlight = false;
+        updateCache.expiresAtMs = nowFn() + 6 * 60 * 60 * 1000;
+      });
+  }
+  let activeLongPolls = 0;
+  let lastPollAt: string | null = null;
+  let listeningModeState: McpListeningState['mode'] = 'disconnected';
+  let listeningSinceState = new Date(nowFn()).toISOString();
+  function getListeningState(ctrl: ControllerState): McpListeningState {
+    const presence = controllerPresence(ctrl);
+    const nextMode: McpListeningState['mode'] =
+      activeLongPolls > 0
+        ? 'live'
+        : ctrl.connected && presence.presence === 'online'
+          ? 'fallback'
+          : 'disconnected';
+    if (nextMode !== listeningModeState) {
+      listeningModeState = nextMode;
+      listeningSinceState = new Date(nowFn()).toISOString();
+    }
+    return {
+      mode: listeningModeState,
+      since: listeningSinceState,
+      activeLongPolls,
+      lastPollAt,
+    };
+  }
+  const ackRootDir = dependencies.dataRoot ?? defaultDataRoot;
+  const instructionsAckFile = join(ackRootDir, 'mcp-instructions-ack.json');
+  const instructionsAcks = new Map<string, McpInstructionsAckRecord>();
+  try {
+    const rawAcks = JSON.parse(readFileSync(instructionsAckFile, 'utf8')) as Record<
+      string,
+      McpInstructionsAckRecord
+    >;
+    if (rawAcks && typeof rawAcks === 'object') {
+      for (const [key, value] of Object.entries(rawAcks)) {
+        if (value && typeof value.acknowledgedAt === 'string' && typeof value.version === 'string') {
+          instructionsAcks.set(key, value);
+        }
+      }
+    }
+  } catch {}
+  async function saveInstructionsAck(
+    agent: string,
+    record: McpInstructionsAckRecord,
+  ): Promise<void> {
+    instructionsAcks.set(controllerSlug(agent), record);
+    await mkdir(ackRootDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      instructionsAckFile,
+      `${JSON.stringify(Object.fromEntries(instructionsAcks), null, 2)}\n`,
+      { mode: 0o600 },
+    ).catch(() => {});
+  }
+  async function readUnackedMessages(threadId: string): Promise<McpUnackedMessageSummary[]> {
+    const res = await db
+      .query<{
+        id: string;
+        role: string;
+        text: string;
+        assistant_reaction: string | null;
+        created_at: Date | string;
+      }>(
+        `SELECT id,role,text,assistant_reaction,created_at
+         FROM messages
+         WHERE owner_id=$1 AND thread_id=$2 AND hidden_at IS NULL
+         ORDER BY created_at DESC LIMIT 30`,
+        [owner, threadId],
+      )
+      .catch(() => ({ rows: [] }));
+    const rows = [...res.rows].reverse();
+    const now = nowFn();
+    const unacked: McpUnackedMessageSummary[] = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      if (row.role !== 'user') continue;
+      if (row.assistant_reaction) continue;
+      let replied = false;
+      for (let j = i + 1; j < rows.length; j += 1) {
+        if (rows[j]!.role === 'assistant') {
+          replied = true;
+          break;
+        }
+      }
+      if (replied) continue;
+      const createdIso = iso(row.created_at);
+      const elapsedMs = Math.max(0, now - Date.parse(createdIso));
+      if (elapsedMs < unackedWarningMs) continue;
+      unacked.push({
+        id: row.id,
+        seq: assignMessageSeq(defaultAgentId, row.id),
+        text: row.text.slice(0, 140),
+        createdAt: createdIso,
+        elapsedMs,
+      });
+    }
+    return unacked;
+  }
   const heartbeatTimeoutMs = Math.max(50, dependencies.heartbeatTimeoutMs ?? 60_000);
   const heartbeatAutoDisconnect =
     dependencies.heartbeatAutoDisconnect ??
@@ -2548,6 +2737,15 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       ]);
       const config = dependencies.configuration();
       const controller = await readControllerState();
+      triggerUpdateCheck();
+      const unackedMessages = await readUnackedMessages(thread.id);
+      const activeAckKey = controllerSlug(controller.activeId || controller.activeName || 'default');
+      const activeNameAckKey = controller.activeName ? controllerSlug(controller.activeName) : '';
+      const instructionsAck =
+        instructionsAcks.get(activeAckKey) ??
+        (activeNameAckKey ? instructionsAcks.get(activeNameAckKey) : undefined) ??
+        null;
+      const listening = getListeningState(controller);
       const computerEnabled = dependencies.desktop
         ? Boolean(
             (
@@ -2562,6 +2760,14 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         : false;
       return {
         threadId: thread.id,
+        version: serverVersion,
+        commit: gitCommit,
+        update: updateCache.info,
+        instructionsVersion: MCP_INSTRUCTIONS_VERSION,
+        instructionsAck,
+        listening,
+        unackedWarningMs,
+        unackedMessages,
         configuration: {
           provider: config.provider,
           model: config.model,
@@ -2893,12 +3099,16 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
       const baselineSeq = afterSeq ?? initialLastUser?.seq ?? null;
       const deadline = Date.now() + Math.round(effectiveTimeoutSec * 1000);
+      activeLongPolls += 1;
+      lastPollAt = new Date(nowFn()).toISOString();
       return await new Promise<McpWaitMessageResult>((resolveWait) => {
         let settled = false;
         let checking = false;
         const finish = (payload: McpWaitMessageResult) => {
           if (settled) return;
           settled = true;
+          activeLongPolls = Math.max(0, activeLongPolls - 1);
+          lastPollAt = new Date(nowFn()).toISOString();
           clearTimeout(timeoutTimer);
           clearInterval(pollTimer);
           events.off('event', onEvent);
@@ -3744,6 +3954,34 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           id: ctrl.activeId,
           name: ctrl.activeName,
         },
+      };
+    },
+
+    async ackInstructions(input: {
+      version?: string;
+      note?: string;
+    }): Promise<{
+      ok: true;
+      instructionsVersion: string;
+      ack: McpInstructionsAckRecord;
+    }> {
+      const ctx = requestContext.getStore();
+      const ctrl = await readControllerState();
+      const agent = (ctx?.callerName || ctrl.activeName || ctrl.activeId || 'mcp-agent').slice(
+        0,
+        60,
+      );
+      const record: McpInstructionsAckRecord = {
+        agent,
+        version: input.version || MCP_INSTRUCTIONS_VERSION,
+        acknowledgedAt: new Date(nowFn()).toISOString(),
+        ...(input.note ? { note: input.note.slice(0, 500) } : {}),
+      };
+      await saveInstructionsAck(ctrl.activeId || agent, record);
+      return {
+        ok: true,
+        instructionsVersion: MCP_INSTRUCTIONS_VERSION,
+        ack: record,
       };
     },
 
@@ -5946,6 +6184,19 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         ...(record.previousExpiresAt ? { previousValidUntil: record.previousExpiresAt } : {}),
       };
     });
+    app.get('/api/mcp/hud-status', async () => {
+      const [thread, ctrl] = await Promise.all([activeThread(db, owner), readControllerState()]);
+      const unackedMessages = await readUnackedMessages(thread.id);
+      return {
+        ok: true,
+        version: serverVersion,
+        commit: gitCommit,
+        update: updateCache.info,
+        listening: getListeningState(ctrl),
+        unackedWarningMs,
+        unackedMessages,
+      };
+    });
     app.get('/api/mcp/control-approvals', async () => ({
       ok: true,
       approvals: listControlApprovals(false),
@@ -6195,6 +6446,14 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         return {
           ok: true,
           ready: true,
+          version: status.version,
+          commit: status.commit,
+          update: status.update,
+          instructionsVersion: status.instructionsVersion,
+          instructionsAck: status.instructionsAck,
+          listening: status.listening,
+          unackedWarningMs: status.unackedWarningMs,
+          unackedMessages: status.unackedMessages,
           llmReady: status.configuration.llmReady,
           provider: status.configuration.provider,
           model: status.configuration.model,
@@ -6228,6 +6487,27 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         };
       }
     });
+
+    registerInstinctRoute(
+      '/instructions-ack',
+      async (request) => {
+        const parsed = z
+          .object({
+            version: z.string().trim().min(1).max(32).optional(),
+            note: z.string().trim().min(1).max(500).optional(),
+          })
+          .safeParse(routeInput(request));
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: 'invalid_request',
+            message: 'Invalid instructions acknowledgement payload.',
+          };
+        }
+        return handlers.ackInstructions(parsed.data);
+      },
+      { methods: ['POST', 'GET'], mutating: false },
+    );
 
     registerInstinctGet('/controller', async (request) => {
       try {
@@ -7584,12 +7864,16 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           baselineId = initial.users[initial.users.length - 1]?.id;
         }
         const deadline = Date.now() + Math.round(effectiveTimeoutSec * 1000);
+        activeLongPolls += 1;
+        lastPollAt = new Date(nowFn()).toISOString();
         return await new Promise<Record<string, unknown>>((resolveNext) => {
           let settled = false;
           let checking = false;
           const finish = (payload: Record<string, unknown>) => {
             if (settled) return;
             settled = true;
+            activeLongPolls = Math.max(0, activeLongPolls - 1);
+            lastPollAt = new Date(nowFn()).toISOString();
             clearTimeout(timeoutTimer);
             clearInterval(pollTimer);
             events.off('event', onEvent);

@@ -4,6 +4,8 @@ const listeners = new Set();
 const messageListeners = new Set();
 const streamListeners = new Set();
 const approvalListeners = new Set();
+const statusListeners = new Set();
+const permissionsListeners = new Set();
 ipcRenderer.on('nod:hud:state', (_event, state) => {
   for (const listener of listeners) listener(state);
 });
@@ -15,6 +17,12 @@ ipcRenderer.on('nod:hud:stream', (_event, payload) => {
 });
 ipcRenderer.on('nod:hud:approvals', (_event, payload) => {
   for (const listener of approvalListeners) listener(payload);
+});
+ipcRenderer.on('nod:hud:status', (_event, payload) => {
+  for (const listener of statusListeners) listener(payload);
+});
+ipcRenderer.on('nod:hud:permissions', (_event, payload) => {
+  for (const listener of permissionsListeners) listener(payload);
 });
 
 contextBridge.exposeInMainWorld('nodHud', {
@@ -29,6 +37,9 @@ contextBridge.exposeInMainWorld('nodHud', {
   tunnelHealth: () => ipcRenderer.invoke('nod:hud:tunnel-health'),
   reconnectTunnel: () => ipcRenderer.invoke('nod:hud:reconnect-tunnel'),
   getMessages: () => ipcRenderer.invoke('nod:hud:get-messages'),
+  getStatus: () => ipcRenderer.invoke('nod:hud:get-status'),
+  getPermissions: () => ipcRenderer.invoke('nod:hud:get-permissions'),
+  openPermission: (which) => ipcRenderer.invoke('nod:hud:open-permission', which),
   getApprovals: () => ipcRenderer.invoke('nod:hud:get-approvals'),
   respondApproval: (payload) => ipcRenderer.invoke('nod:hud:respond-approval', payload),
   sendMessage: (payload) => ipcRenderer.invoke('nod:hud:send-message', payload),
@@ -51,5 +62,13 @@ contextBridge.exposeInMainWorld('nodHud', {
   onApprovals: (listener) => {
     approvalListeners.add(listener);
     return () => approvalListeners.delete(listener);
+  },
+  onStatus: (listener) => {
+    statusListeners.add(listener);
+    return () => statusListeners.delete(listener);
+  },
+  onPermissions: (listener) => {
+    permissionsListeners.add(listener);
+    return () => permissionsListeners.delete(listener);
   },
 });

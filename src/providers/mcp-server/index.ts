@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { McpHttpAdapter, McpServerHandlers } from '../../ports/mcp-server.ts';
+import { MCP_OPERATING_INSTRUCTIONS } from '../../shared/mcp-config.ts';
 
 function jsonResult(data: unknown) {
   return {
@@ -31,10 +32,15 @@ function errorResult(error: unknown) {
 }
 
 export function createNodMcpServer(handlers: McpServerHandlers) {
-  const server = new McpServer({
-    name: 'nod',
-    version: '0.1.0',
-  });
+  const server = new McpServer(
+    {
+      name: 'nod',
+      version: '0.1.0',
+    },
+    {
+      instructions: MCP_OPERATING_INSTRUCTIONS,
+    },
+  );
 
   server.registerTool(
     'nod_status',
@@ -583,6 +589,26 @@ export function createNodMcpServer(handlers: McpServerHandlers) {
     async () => {
       try {
         return jsonResult(await handlers.heartbeat());
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'nod_ack_instructions',
+    {
+      title: 'Acknowledge Nod Operating Instructions',
+      description:
+        'Confirms that this external agent read Nod operating instructions (listening loop, heartbeat, seq cursor, emoji ack, progress updates, focus/visibility rules). Nod records the acknowledgement per agent.',
+      inputSchema: {
+        version: z.string().trim().min(1).max(32).optional(),
+        note: z.string().trim().min(1).max(500).optional(),
+      },
+    },
+    async ({ version, note }) => {
+      try {
+        return jsonResult(await handlers.ackInstructions({ version, note }));
       } catch (error) {
         return errorResult(error);
       }

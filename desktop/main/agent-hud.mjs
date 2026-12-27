@@ -149,6 +149,7 @@ export function createAgentHud({
   getEngineWsInfo,
   onVisibilityChange,
   isMainWindowFocused,
+  permissionsChecker,
 }) {
   const controllerPath = join(profileRoot, 'mcp-controller.json');
   const relayPath = join(profileRoot, 'mcp-relay.json');
@@ -178,6 +179,37 @@ export function createAgentHud({
   let announcedMessageIds = new Set();
   let approvalsInitialized = false;
   let announcementReturnHidden = false;
+  let previousFrontmostApp = null;
+
+  function captureFrontmostApp() {
+    if (process.platform !== 'darwin') return;
+    const script =
+      'ObjC.import("AppKit"); const app = $.NSWorkspace.sharedWorkspace.frontmostApplication; if (app && app.processIdentifier !== ' +
+      process.pid +
+      ') { String(app.processIdentifier) + "|" + ObjC.unwrap(app.bundleIdentifier || ""); } else { ""; }';
+    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], { timeout: 1500 }, (err, out) => {
+      if (err) return;
+      const raw = String(out || '').trim();
+      if (!raw) return;
+      const sep = raw.indexOf('|');
+      const pid = Number(sep >= 0 ? raw.slice(0, sep) : raw);
+      const bundleId = sep >= 0 ? raw.slice(sep + 1).trim() : '';
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        previousFrontmostApp = { pid, bundleId };
+      }
+    });
+  }
+
+  function restoreFrontmostApp() {
+    if (process.platform !== 'darwin' || !previousFrontmostApp) return;
+    const target = previousFrontmostApp;
+    previousFrontmostApp = null;
+    const script =
+      'ObjC.import("AppKit"); const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' +
+      target.pid +
+      '); if (app && !app.terminated) { app.activateWithOptions(3); "ok"; } else { ""; }';
+    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], { timeout: 1500 }, () => {});
+  }
 
   function cleanRecipient(value) {
     return String(value || '')
@@ -517,6 +549,27 @@ export function createAgentHud({
     void pushState(extra);
   }
 
+  async function refreshAndPushHudStatus() {
+    if (disposed || !win || win.isDestroyed() || typeof engineRequest !== 'function') return;
+    try {
+      const response = await engineRequest('/api/mcp/hud-status', {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!response.ok) return;
+      const status = await response.json();
+      if (!disposed && win && !win.isDestroyed()) {
+        win.webContents.send('nod:hud:status', status);
+      }
+      if (
+        Array.isArray(status?.unackedMessages) &&
+        status.unackedMessages.length > 0 &&
+        !win.isVisible()
+      ) {
+        announceInHud({});
+      }
+    } catch {}
+  }
+
   async function refreshAndPushApprovals() {
     if (disposed || !win || win.isDestroyed()) return;
     const approvals = await fetchPendingApprovals();
@@ -771,9 +824,13 @@ export function createAgentHud({
 
   function applyWindowSize(nextExpanded, nextMode) {
     if (!win || win.isDestroyed()) return;
+    const prevInteractive = hudMode === 'chat' || hudMode === 'agents';
     hudMode = nextMode || (nextExpanded ? 'agents' : 'collapsed');
     expanded = hudMode !== 'collapsed';
     const interactiveMode = hudMode === 'chat' || hudMode === 'agents';
+    if (interactiveMode && !prevInteractive) {
+      captureFrontmostApp();
+    }
     if (!interactiveMode) {
       hudFocused = false;
     }
@@ -800,9 +857,13 @@ export function createAgentHud({
     win.setBounds({ x: Math.round(nextX), y: Math.round(nextY), ...target }, false);
     applyFloatingBehavior(win);
     if (interactiveMode) {
-      win.focus();
+      win.showInactive();
+      win.moveTop();
     } else if (win.isFocused()) {
       win.blur();
+      restoreFrontmostApp();
+    } else if (prevInteractive) {
+      restoreFrontmostApp();
     }
     void syncUserAttention();
   }
@@ -962,6 +1023,38 @@ export function createAgentHud({
       return { ok: true, messages };
     });
 
+    ipcMain.handle('nod:hud:get-permissions', async (event) => {
+      assertHudSender(event);
+      if (!permissionsChecker) return { ok: true, needsCheck: false };
+      try {
+        const result = await permissionsChecker.check({ force: true });
+        return { ok: true, ...result };
+      } catch {
+        return { ok: false, needsCheck: false };
+      }
+    });
+
+    ipcMain.handle('nod:hud:open-permission', async (event, which) => {
+      assertHudSender(event);
+      if (!permissionsChecker) return { ok: false };
+      const opened = await permissionsChecker.openSettings(which === 'screen' ? 'screen' : 'accessibility');
+      return { ok: opened };
+    });
+
+    ipcMain.handle('nod:hud:get-status', async (event) => {
+      assertHudSender(event);
+      if (typeof engineRequest !== 'function') return { ok: false };
+      try {
+        const res = await engineRequest('/api/mcp/hud-status', {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) return { ok: false };
+        return await res.json();
+      } catch {
+        return { ok: false };
+      }
+    });
+
     ipcMain.handle('nod:hud:get-approvals', async (event) => {
       assertHudSender(event);
       const approvals = await fetchPendingApprovals();
@@ -983,6 +1076,8 @@ export function createAgentHud({
         });
         const data = await res.json().catch(() => ({}));
         await refreshAndPushApprovals();
+        if (win && !win.isDestroyed() && win.isFocused()) win.blur();
+        restoreFrontmostApp();
         return { ok: res.ok && data?.ok !== false, ...data };
       } catch (err) {
         return { ok: false, error: err?.message || 'No se pudo responder la aprobación.' };
@@ -1014,6 +1109,10 @@ export function createAgentHud({
           signal: AbortSignal.timeout(10_000),
         });
         const messages = await fetchRecentMessages();
+        if (res.ok) {
+          if (win && !win.isDestroyed() && win.isFocused()) win.blur();
+          restoreFrontmostApp();
+        }
         return { ok: res.ok, messages };
       } catch (err) {
         return { ok: false, error: err?.message || 'No se pudo enviar.' };
@@ -1065,6 +1164,10 @@ export function createAgentHud({
           signal: AbortSignal.timeout(20_000),
         });
         const messages = await fetchRecentMessages();
+        if (res.ok) {
+          if (win && !win.isDestroyed() && win.isFocused()) win.blur();
+          restoreFrontmostApp();
+        }
         return { ok: res.ok, messages };
       } catch (err) {
         return { ok: false, error: err?.message || 'Error al enviar audio.' };
@@ -1388,6 +1491,20 @@ export function createAgentHud({
 
     ensureHudWs();
     void refreshAndPushApprovals();
+    void refreshAndPushHudStatus();
+    if (permissionsChecker) {
+      void permissionsChecker
+        .check()
+        .then((perm) => {
+          if (!disposed && win && !win.isDestroyed()) {
+            win.webContents.send('nod:hud:permissions', perm);
+          }
+          if (perm?.needsCheck && perm?.updated) {
+            announceInHud({});
+          }
+        })
+        .catch(() => {});
+    }
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       if (disposed || !win || win.isDestroyed()) return;
@@ -1401,6 +1518,7 @@ export function createAgentHud({
         await pushState();
       }
       await refreshAndPushApprovals();
+      await refreshAndPushHudStatus();
       if (!hudWsOpen) {
         await refreshAndPushMessages();
       }

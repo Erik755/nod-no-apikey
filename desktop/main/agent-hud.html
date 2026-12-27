@@ -590,6 +590,25 @@
           </div>
           <button class="btn btn-connect" id="reconnectBtn" type="button">Reconectar</button>
         </div>
+        <div class="tunnel-row" id="listeningRow" hidden>
+          <div class="tunnel-meta">
+            <span class="dot" id="listeningDot"></span>
+            <span id="listeningText">Desconectado</span>
+          </div>
+          <span class="status-text" id="versionText"></span>
+        </div>
+        <div class="tunnel-row" id="unackedRow" hidden>
+          <div class="tunnel-meta">
+            <span id="unackedText"></span>
+          </div>
+        </div>
+        <div class="tunnel-row" id="permissionsRow" hidden>
+          <div class="tunnel-meta">
+            <span id="permissionsText">Faltan permisos de macOS</span>
+          </div>
+          <button class="btn btn-connect" id="permAccBtn" type="button" hidden>Acces.</button>
+          <button class="btn btn-connect" id="permScrBtn" type="button" hidden>Pantalla</button>
+        </div>
         <div class="section-title">Agentes</div>
         <div class="list" id="agentList"></div>
         <form class="add-form" id="addForm">
@@ -661,6 +680,16 @@
       const tunnelDot = document.getElementById('tunnelDot');
       const tunnelStatusText = document.getElementById('tunnelStatusText');
       const reconnectBtn = document.getElementById('reconnectBtn');
+      const listeningRow = document.getElementById('listeningRow');
+      const listeningDot = document.getElementById('listeningDot');
+      const listeningText = document.getElementById('listeningText');
+      const versionText = document.getElementById('versionText');
+      const unackedRow = document.getElementById('unackedRow');
+      const unackedText = document.getElementById('unackedText');
+      const permissionsRow = document.getElementById('permissionsRow');
+      const permissionsText = document.getElementById('permissionsText');
+      const permAccBtn = document.getElementById('permAccBtn');
+      const permScrBtn = document.getElementById('permScrBtn');
       const agentList = document.getElementById('agentList');
       const addForm = document.getElementById('addForm');
       const newName = document.getElementById('newName');
@@ -1366,13 +1395,13 @@
             pendingAttachments = [];
             renderPendingAttachments();
             if (Array.isArray(res.messages)) renderMessages(res.messages);
-            chatHint.textContent = 'Enviado · Tiempo real activo';
+            chatHint.textContent = 'Enviado · Foco devuelto';
           } else {
             chatHint.textContent = res?.error || 'No se pudo enviar';
+            chatInput.focus();
           }
         } finally {
           chatSend.disabled = false;
-          chatInput.focus();
         }
       });
 
@@ -1500,6 +1529,84 @@
         }
       });
 
+      let latestHudStatus = null;
+
+      function formatSince(isoStr) {
+        if (!isoStr) return '';
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return '';
+        return d.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' });
+      }
+
+      function renderHudStatus(status) {
+        if (!status || typeof status !== 'object') return;
+        latestHudStatus = status;
+        const listening = status.listening;
+        if (listening && listeningRow && listeningDot && listeningText) {
+          listeningRow.hidden = false;
+          const since = formatSince(listening.since);
+          if (listening.mode === 'live') {
+            listeningDot.className = 'dot live';
+            listeningText.textContent = since ? 'En vivo · ' + since : 'En vivo';
+            if (currentState && currentState.connected) agentSubEl.textContent = since ? 'en vivo · ' + since : 'en vivo';
+          } else if (listening.mode === 'fallback') {
+            listeningDot.className = 'dot warn';
+            listeningText.textContent = since ? 'Respaldo · ' + since : 'Respaldo periódico';
+            if (currentState && currentState.connected) agentSubEl.textContent = since ? 'respaldo · ' + since : 'respaldo';
+          } else {
+            listeningDot.className = 'dot err';
+            listeningText.textContent = since ? 'Desconectado · ' + since : 'Desconectado';
+          }
+        }
+        if (versionText && status.version) {
+          const shortCommit = status.commit && status.commit !== 'unknown' ? ' · ' + status.commit : '';
+          versionText.textContent = 'v' + status.version + shortCommit;
+        }
+        const unacked = Array.isArray(status.unackedMessages) ? status.unackedMessages : [];
+        if (unackedRow && unackedText) {
+          if (unacked.length > 0) {
+            unackedRow.hidden = false;
+            const secs = Math.round((unacked[0].elapsedMs || 0) / 1000);
+            unackedText.textContent = '⚠ Mensaje sin acuse (' + secs + 's)';
+            if (currentState && currentState.connected) {
+              agentSubEl.textContent = 'sin acuse ' + secs + 's';
+            }
+          } else {
+            unackedRow.hidden = true;
+          }
+        }
+      }
+
+      function renderPermissions(perm) {
+        if (!perm || !permissionsRow) return;
+        if (perm.needsCheck) {
+          permissionsRow.hidden = false;
+          const missing = [];
+          if (!perm.accessibility) missing.push('Accesibilidad');
+          if (!perm.screenRecording) missing.push('Pantalla');
+          permissionsText.textContent =
+            (perm.updated ? 'Actualizado · falta: ' : 'Falta permiso: ') + missing.join(', ');
+          if (permAccBtn) permAccBtn.hidden = Boolean(perm.accessibility);
+          if (permScrBtn) permScrBtn.hidden = Boolean(perm.screenRecording);
+        } else {
+          permissionsRow.hidden = true;
+        }
+      }
+
+      if (permAccBtn) {
+        permAccBtn.addEventListener('click', () => {
+          void window.nodHud.openPermission('accessibility');
+        });
+      }
+      if (permScrBtn) {
+        permScrBtn.addEventListener('click', () => {
+          void window.nodHud.openPermission('screen');
+        });
+      }
+
+      window.nodHud.onStatus((status) => renderHudStatus(status));
+      window.nodHud.onPermissions((perm) => renderPermissions(perm));
+
       window.nodHud.onMessages((payload) => {
         if (payload && Array.isArray(payload.messages)) {
           renderMessages(payload.messages, Boolean(payload.mainFocused));
@@ -1511,8 +1618,11 @@
         .then((state) => {
           if (state && state._forceExpand) void setMode('agents');
           render(state);
+          if (latestHudStatus) renderHudStatus(latestHudStatus);
         })
         .catch(() => {});
+      void window.nodHud.getStatus?.().then((s) => renderHudStatus(s)).catch(() => {});
+      void window.nodHud.getPermissions?.().then((p) => renderPermissions(p)).catch(() => {});
       void refreshMessages();
       window.nodHud
         .getApprovals()

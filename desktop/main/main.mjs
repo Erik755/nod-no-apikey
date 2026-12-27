@@ -58,6 +58,7 @@ import { createAppPreferencesStore } from './app-preferences.mjs';
 import { createComputerHelper } from './computer-helper.mjs';
 import { createComputerOverlay } from './computer-overlay.mjs';
 import { createAgentHud } from './agent-hud.mjs';
+import { createPermissionsChecker } from './permissions-check.mjs';
 import { createChatReadCursorStore } from './chat-read-cursors.mjs';
 import { chromiumFetch } from './chromium-fetch.mjs';
 import { registerArtifactFileHandlers } from './artifact-file-handlers.mjs';
@@ -171,10 +172,28 @@ const computerOverlay = createComputerOverlay({
   },
   focusSelf: () => showEngine(),
 });
+let packagedBuildInfo = { version: app.getVersion(), commit: process.env.NOD_GIT_COMMIT || '' };
+try {
+  const rawBuildInfo = JSON.parse(
+    await readFile(join(app.getAppPath(), 'build-info.json'), 'utf8'),
+  );
+  if (typeof rawBuildInfo?.version === 'string' && rawBuildInfo.version.trim()) {
+    packagedBuildInfo.version = rawBuildInfo.version.trim();
+  }
+  if (typeof rawBuildInfo?.commit === 'string' && rawBuildInfo.commit.trim()) {
+    packagedBuildInfo.commit = rawBuildInfo.commit.trim();
+  }
+} catch {}
+const permissionsChecker = createPermissionsChecker({
+  profileRoot,
+  currentVersion: packagedBuildInfo.version,
+  gitCommit: packagedBuildInfo.commit,
+});
 const agentHud = createAgentHud({
   desktopRoot,
   profileRoot,
   engineRequest,
+  permissionsChecker,
   getEngineWsInfo: () => ({
     origin: engineOrigin,
     headers: authenticationHeaders(),
@@ -3892,7 +3911,9 @@ async function startEngine({ database, signal }) {
     NOD_DESKTOP: 'true',
     NOD_NATIVE_BROWSER: process.env.NOD_ENABLE_LINUX_VM === 'true' ? 'false' : 'true',
     NOD_HOST: '127.0.0.1',
-    NOD_APP_VERSION: app.getVersion(),
+    NOD_APP_VERSION: packagedBuildInfo.version,
+    NOD_DESKTOP_VERSION: packagedBuildInfo.version,
+    ...(packagedBuildInfo.commit ? { NOD_GIT_COMMIT: packagedBuildInfo.commit } : {}),
     ...(build.appRelease ? { NOD_APP_RELEASE: build.appRelease } : {}),
     ...(build.appModified === null ? {} : { NOD_APP_MODIFIED: String(build.appModified) }),
     NOD_ELECTRON_VERSION: process.versions.electron,
