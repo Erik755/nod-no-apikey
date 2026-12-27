@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -412,6 +412,7 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     const tools = await client.listTools();
     const toolNames = tools.tools.map((item) => item.name).sort();
     assert.deepEqual(toolNames, [
+      'nod_ack_instructions',
       'nod_browser',
       'nod_computer',
       'nod_get_messages',
@@ -3220,3 +3221,107 @@ test(
     }
   },
 );
+
+test('mcp initialize instructions, nod_ack_instructions, status version/commit/listening, and unacked warning', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'nod-mcp-pkg-'));
+  const fakePool = createFakePool();
+  const prevWarningMs = process.env.NOD_UNACKED_WARNING_MS;
+  process.env.NOD_UNACKED_WARNING_MS = '1000';
+  const nowMs = Date.now();
+  const mcp = createMcpServer({
+    createAdapter: createMcpHttpAdapter,
+    pool: fakePool as unknown as Pool,
+    dataRoot: tmpDir,
+    serverVersion: '0.10.15-test',
+    now: () => nowMs,
+    configuration: () => ({
+      ...configuration(),
+      provider: 'openai',
+      model: 'gpt-test',
+      llmReady: false,
+      integrationsReady: true,
+    }),
+    listBots: async () => [],
+    listTasks: async () => [],
+  });
+  try {
+    const adapter = createMcpHttpAdapter(mcp.handlers);
+    let initText = '';
+    await new Promise<void>((resolveReq, rejectReq) => {
+      const server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          void adapter.handleHttp(req, res, body);
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/mcp',
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              accept: 'application/json, text/event-stream',
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              initText = Buffer.concat(chunks).toString('utf8');
+              void adapter.close().finally(() => server.close(() => resolveReq()));
+            });
+          },
+        );
+        req.on('error', (err) => {
+          void adapter.close().finally(() => server.close(() => rejectReq(err)));
+        });
+        req.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              capabilities: {},
+              clientInfo: { name: 'Muse', version: '1.0' },
+            },
+          }),
+        );
+        req.end();
+      });
+    });
+    assert.ok(initText.includes('NOD EXTERNAL AGENT OPERATING PROTOCOL'));
+    assert.ok(initText.includes('nod_ack_instructions'));
+    assert.ok(initText.includes('afterSeq'));
+
+    const initialStatus = await mcp.handlers.getStatus();
+    assert.equal(initialStatus.version, '0.10.15-test');
+    assert.equal(typeof initialStatus.commit, 'string');
+    assert.equal(initialStatus.instructionsVersion, '1.0');
+    assert.equal(initialStatus.instructionsAck, null);
+    assert.equal(initialStatus.unackedWarningMs, 1000);
+    assert.ok(initialStatus.listening);
+    assert.equal(typeof initialStatus.listening.since, 'string');
+
+    const ack = await mcp.handlers.ackInstructions({ note: 'understood protocol' });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.instructionsVersion, '1.0');
+    assert.equal(ack.ack.note, 'understood protocol');
+
+    const afterAck = await mcp.handlers.getStatus();
+    assert.ok(afterAck.instructionsAck);
+    assert.equal(afterAck.instructionsAck?.note, 'understood protocol');
+  } finally {
+    if (prevWarningMs === undefined) delete process.env.NOD_UNACKED_WARNING_MS;
+    else process.env.NOD_UNACKED_WARNING_MS = prevWarningMs;
+    await mcp.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

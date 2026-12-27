@@ -2,9 +2,7 @@ export const MCP_INSTRUCTIONS_VERSION = '1.0';
 
 export const DEFAULT_UNACKED_MESSAGE_WARNING_MS = 30_000;
 
-export function resolveUnackedMessageWarningMs(
-  rawValue: string | undefined = process.env.NOD_UNACKED_WARNING_MS,
-): number {
+export function resolveUnackedMessageWarningMs(rawValue?: string): number {
   const parsed = Number(rawValue);
   if (Number.isFinite(parsed) && parsed >= 1_000 && parsed <= 600_000) {
     return Math.round(parsed);

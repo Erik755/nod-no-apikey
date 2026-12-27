@@ -1427,7 +1427,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
   const nowFn = dependencies.now ?? (() => Date.now());
   const startedAtMs = nowFn();
   const serverVersion = dependencies.serverVersion ?? process.env.NOD_DESKTOP_VERSION ?? '0.1.0';
-  const unackedWarningMs = resolveUnackedMessageWarningMs();
+  const unackedWarningMs = resolveUnackedMessageWarningMs(process.env.NOD_UNACKED_WARNING_MS);
   let gitCommit = (process.env.NOD_GIT_COMMIT ?? '').trim().slice(0, 40);
   if (!gitCommit) {
     gitCommit = 'unknown';
@@ -1523,7 +1523,8 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       lastPollAt,
     };
   }
-  const instructionsAckFile = join(rootDir, 'mcp-instructions-ack.json');
+  const ackRootDir = dependencies.dataRoot ?? defaultDataRoot;
+  const instructionsAckFile = join(ackRootDir, 'mcp-instructions-ack.json');
   const instructionsAcks = new Map<string, McpInstructionsAckRecord>();
   try {
     const rawAcks = JSON.parse(readFileSync(instructionsAckFile, 'utf8')) as Record<
@@ -1543,7 +1544,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     record: McpInstructionsAckRecord,
   ): Promise<void> {
     instructionsAcks.set(controllerSlug(agent), record);
-    await mkdir(rootDir, { recursive: true, mode: 0o700 });
+    await mkdir(ackRootDir, { recursive: true, mode: 0o700 });
     await writeFile(
       instructionsAckFile,
       `${JSON.stringify(Object.fromEntries(instructionsAcks), null, 2)}\n`,
@@ -2726,7 +2727,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       triggerUpdateCheck();
       const unackedMessages = await readUnackedMessages(thread.id);
       const activeAckKey = controllerSlug(controller.activeId || controller.activeName || 'default');
-      const instructionsAck = instructionsAcks.get(activeAckKey) ?? null;
+      const activeNameAckKey = controller.activeName ? controllerSlug(controller.activeName) : '';
+      const instructionsAck =
+        instructionsAcks.get(activeAckKey) ??
+        (activeNameAckKey ? instructionsAcks.get(activeNameAckKey) : undefined) ??
+        null;
       const listening = getListeningState(controller);
       const computerEnabled = dependencies.desktop
         ? Boolean(
@@ -3959,7 +3964,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         acknowledgedAt: new Date(nowFn()).toISOString(),
         ...(input.note ? { note: input.note.slice(0, 500) } : {}),
       };
-      await saveInstructionsAck(agent, record);
+      await saveInstructionsAck(ctrl.activeId || agent, record);
       return {
         ok: true,
         instructionsVersion: MCP_INSTRUCTIONS_VERSION,
