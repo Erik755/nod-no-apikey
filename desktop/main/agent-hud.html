@@ -1366,13 +1366,13 @@
             pendingAttachments = [];
             renderPendingAttachments();
             if (Array.isArray(res.messages)) renderMessages(res.messages);
-            chatHint.textContent = 'Enviado · Tiempo real activo';
+            chatHint.textContent = 'Enviado · Foco devuelto';
           } else {
             chatHint.textContent = res?.error || 'No se pudo enviar';
+            chatInput.focus();
           }
         } finally {
           chatSend.disabled = false;
-          chatInput.focus();
         }
       });
 

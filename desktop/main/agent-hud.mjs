@@ -178,6 +178,37 @@ export function createAgentHud({
   let announcedMessageIds = new Set();
   let approvalsInitialized = false;
   let announcementReturnHidden = false;
+  let previousFrontmostApp = null;
+
+  function captureFrontmostApp() {
+    if (process.platform !== 'darwin') return;
+    const script =
+      'ObjC.import("AppKit"); const app = $.NSWorkspace.sharedWorkspace.frontmostApplication; if (app && app.processIdentifier !== ' +
+      process.pid +
+      ') { String(app.processIdentifier) + "|" + ObjC.unwrap(app.bundleIdentifier || ""); } else { ""; }';
+    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], { timeout: 1500 }, (err, out) => {
+      if (err) return;
+      const raw = String(out || '').trim();
+      if (!raw) return;
+      const sep = raw.indexOf('|');
+      const pid = Number(sep >= 0 ? raw.slice(0, sep) : raw);
+      const bundleId = sep >= 0 ? raw.slice(sep + 1).trim() : '';
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        previousFrontmostApp = { pid, bundleId };
+      }
+    });
+  }
+
+  function restoreFrontmostApp() {
+    if (process.platform !== 'darwin' || !previousFrontmostApp) return;
+    const target = previousFrontmostApp;
+    previousFrontmostApp = null;
+    const script =
+      'ObjC.import("AppKit"); const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' +
+      target.pid +
+      '); if (app && !app.terminated) { app.activateWithOptions(3); "ok"; } else { ""; }';
+    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], { timeout: 1500 }, () => {});
+  }
 
   function cleanRecipient(value) {
     return String(value || '')
@@ -771,9 +802,13 @@ export function createAgentHud({
 
   function applyWindowSize(nextExpanded, nextMode) {
     if (!win || win.isDestroyed()) return;
+    const prevInteractive = hudMode === 'chat' || hudMode === 'agents';
     hudMode = nextMode || (nextExpanded ? 'agents' : 'collapsed');
     expanded = hudMode !== 'collapsed';
     const interactiveMode = hudMode === 'chat' || hudMode === 'agents';
+    if (interactiveMode && !prevInteractive) {
+      captureFrontmostApp();
+    }
     if (!interactiveMode) {
       hudFocused = false;
     }
@@ -800,9 +835,13 @@ export function createAgentHud({
     win.setBounds({ x: Math.round(nextX), y: Math.round(nextY), ...target }, false);
     applyFloatingBehavior(win);
     if (interactiveMode) {
-      win.focus();
+      win.showInactive();
+      win.moveTop();
     } else if (win.isFocused()) {
       win.blur();
+      restoreFrontmostApp();
+    } else if (prevInteractive) {
+      restoreFrontmostApp();
     }
     void syncUserAttention();
   }
@@ -983,6 +1022,8 @@ export function createAgentHud({
         });
         const data = await res.json().catch(() => ({}));
         await refreshAndPushApprovals();
+        if (win && !win.isDestroyed() && win.isFocused()) win.blur();
+        restoreFrontmostApp();
         return { ok: res.ok && data?.ok !== false, ...data };
       } catch (err) {
         return { ok: false, error: err?.message || 'No se pudo responder la aprobación.' };
@@ -1014,6 +1055,10 @@ export function createAgentHud({
           signal: AbortSignal.timeout(10_000),
         });
         const messages = await fetchRecentMessages();
+        if (res.ok) {
+          if (win && !win.isDestroyed() && win.isFocused()) win.blur();
+          restoreFrontmostApp();
+        }
         return { ok: res.ok, messages };
       } catch (err) {
         return { ok: false, error: err?.message || 'No se pudo enviar.' };
@@ -1065,6 +1110,10 @@ export function createAgentHud({
           signal: AbortSignal.timeout(20_000),
         });
         const messages = await fetchRecentMessages();
+        if (res.ok) {
+          if (win && !win.isDestroyed() && win.isFocused()) win.blur();
+          restoreFrontmostApp();
+        }
         return { ok: res.ok, messages };
       } catch (err) {
         return { ok: false, error: err?.message || 'Error al enviar audio.' };
