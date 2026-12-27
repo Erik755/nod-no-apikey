@@ -58,6 +58,7 @@ import { createAppPreferencesStore } from './app-preferences.mjs';
 import { createComputerHelper } from './computer-helper.mjs';
 import { createComputerOverlay } from './computer-overlay.mjs';
 import { createAgentHud } from './agent-hud.mjs';
+import { createPermissionsChecker } from './permissions-check.mjs';
 import { createChatReadCursorStore } from './chat-read-cursors.mjs';
 import { chromiumFetch } from './chromium-fetch.mjs';
 import { registerArtifactFileHandlers } from './artifact-file-handlers.mjs';
@@ -171,10 +172,16 @@ const computerOverlay = createComputerOverlay({
   },
   focusSelf: () => showEngine(),
 });
+const permissionsChecker = createPermissionsChecker({
+  profileRoot,
+  currentVersion: app.getVersion(),
+  gitCommit: process.env.NOD_GIT_COMMIT || '',
+});
 const agentHud = createAgentHud({
   desktopRoot,
   profileRoot,
   engineRequest,
+  permissionsChecker,
   getEngineWsInfo: () => ({
     origin: engineOrigin,
     headers: authenticationHeaders(),
