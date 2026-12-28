@@ -8,6 +8,7 @@ import {
   buildHttpGetInstructions,
 } from '../../../components/mcp-agent-settings';
 import { usePageData } from '../../../hooks/use-page-data';
+import { api } from '../../../lib/api';
 import type { StepProps } from '..';
 import { Footer } from '../motion';
 
@@ -61,7 +62,18 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
   async function copy() {
     if (!text) return;
     try {
-      await navigator.clipboard.writeText(text);
+      const saved = await api<McpInfo>('/api/mcp/rotate-token', { method: 'POST', body: '{}' });
+      const freshToken = saved?.token || token;
+      const fresh =
+        preset === 'instinct'
+          ? buildHttpGetInstructions(endpoint, freshToken)
+          : buildAgentInstructions(
+              endpoint,
+              freshToken,
+              data?.tools ?? [],
+              preset === 'muse' ? 'Muse' : 'My agent',
+            );
+      await navigator.clipboard.writeText(fresh);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {}
