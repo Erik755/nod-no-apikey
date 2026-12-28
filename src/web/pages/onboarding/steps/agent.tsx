@@ -9,6 +9,7 @@ import {
 } from '../../../components/mcp-agent-settings';
 import { usePageData } from '../../../hooks/use-page-data';
 import { api } from '../../../lib/api';
+import { t } from '../../../lib/i18n';
 import type { StepProps } from '..';
 import { Footer } from '../motion';
 
@@ -23,28 +24,18 @@ type McpInfo = {
 
 type Preset = 'instinct' | 'muse' | 'custom';
 
-const presets: { id: Preset; name: string; text: string }[] = [
-  {
-    id: 'instinct',
-    name: 'Instinct',
-    text: 'Paste the block into your conversation with Instinct. It connects over HTTP JSON.',
-  },
-  {
-    id: 'muse',
-    name: 'Muse',
-    text: 'Add Nod as an MCP connector (Streamable HTTP) and paste the block into Muse.',
-  },
-  {
-    id: 'custom',
-    name: 'Custom agent',
-    text: 'Any MCP client: Cursor, Claude Code, Gemini, Codex, or your own.',
-  },
-];
+
 
 export function AgentConnect({ onNext, onBack }: StepProps) {
   const { data, error } = usePageData<McpInfo>('/api/mcp/info');
   const [preset, setPreset] = useState<Preset>('instinct');
   const [copied, setCopied] = useState(false);
+
+  const presets: { id: Preset; name: string; text: string }[] = [
+    { id: 'instinct', name: 'Instinct', text: t('agent.instinct.text') },
+    { id: 'muse', name: 'Muse', text: t('agent.muse.text') },
+    { id: 'custom', name: t('agent.custom.name'), text: t('agent.custom.text') },
+  ];
   const endpoint =
     data?.activeEndpoint || data?.publicUrl || data?.tunnelUrl || data?.localEndpoint || '';
   const token = data?.token ?? '';
@@ -88,10 +79,10 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
           <HandwrittenMcpBadge />
         </h1>
         <p className="ob-welcome-copy" style={{ fontWeight: 600, marginBottom: 6 }}>
-          Connect your agent
+          {t('agent.title')}
         </p>
         <p className="ob-welcome-copy">
-          Nod has no brain of its own. Your agent does the thinking; Nod hands it your computer.
+          {t('agent.copy')}
         </p>
         <ul className="ob-welcome-points">
           {presets.map((item) => {
@@ -130,14 +121,13 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
         {error ? <Notice>{error}</Notice> : null}
         {!token && text ? (
           <Notice>
-            Your token is not unlocked yet. You can copy it later from Settings → MCP Agent.
+            {t('agent.tokenNote')}
           </Notice>
         ) : null}
         {text ? (
           <>
             <p className="ob-welcome-copy" style={{ marginTop: 18 }}>
-              Copy this block and paste it into your conversation with the agent. That is the whole
-              connection.
+              {t('agent.hint')}
             </p>
             <textarea
               readOnly
@@ -164,13 +154,13 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
                 ) : (
                   <Copy size={16} aria-hidden="true" />
                 )}
-                {copied ? 'Copied' : 'Copy instructions'}
+                {copied ? t('agent.copied') : t('agent.copyButton')}
               </Button>
             </div>
           </>
         ) : null}
       </div>
-      <Footer show onBack={onBack} onNext={onNext} nextLabel="Continue" />
+      <Footer show onBack={onBack} onNext={onNext} nextLabel={t('agent.continue')} />
     </section>
   );
 }
