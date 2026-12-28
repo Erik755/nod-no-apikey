@@ -87,16 +87,31 @@ const dictionary: Record<string, { en: string; es: string }> = {
     es: 'Antes de copiar: la URL tiene que funcionar desde fuera de esta Mac',
   },
   'agent.step1': { en: 'Install Tailscale on this Mac:', es: 'Instala Tailscale en esta Mac:' },
+  'agent.stepLogin': {
+    en: 'Open Tailscale and sign in with your account.',
+    es: 'Abre Tailscale e inicia sesión con tu cuenta.',
+  },
   'agent.step2': {
-    en: 'Turn on Funnel for port 4310. Paste this in Terminal:',
-    es: 'Activa Funnel para el puerto 4310. Pega esto en Terminal:',
+    en: 'The app looks up your address on its own. If it does not find it, run this in Terminal:',
+    es: 'La app busca tu dirección sola. Si no la encuentra, corre esto en Terminal:',
   },
   'agent.copyCmd': { en: 'Copy command', es: 'Copiar comando' },
   'agent.step3': {
-    en: 'Paste the address Tailscale shows for this Mac:',
-    es: 'Pega la direcci\u00f3n que Tailscale te muestra para esta Mac:',
+    en: 'The address for this Mac (the app fills it if it can):',
+    es: 'La dirección de esta Mac (la app la rellena si puede):',
   },
   'agent.saveUrl': { en: 'Save', es: 'Guardar' },
+  'agent.stepEmail': {
+    en: 'Your agent email (Nod sends it a note when a message arrives, so it wakes up):',
+    es: 'El correo de tu agente (Nod le manda un aviso cuando llega un mensaje, para despertarlo):',
+  },
+  'agent.saveEmail': { en: 'Save and send test', es: 'Guardar y mandar prueba' },
+  'agent.testEmail': { en: 'Send test', es: 'Mandar prueba' },
+  'agent.emailOk': { en: 'Test sent.', es: 'Prueba enviada.' },
+  'agent.firstTime': {
+    en: 'The first connection takes a moment: the agent has to read the instructions and set itself up. If it does not answer right away, give it a minute.',
+    es: 'La primera conexión tarda un poco: el agente tiene que leer las instrucciones y configurarse. Si no contesta al instante, dale un minuto.',
+  },
   'agent.urlOk': { en: 'Ready. Your agent will connect to', es: 'Listo. Tu agente se conectar\u00e1 a' },
   'agent.urlLocal': {
     en: 'Still local. Without a public URL your agent cannot reach Nod.',

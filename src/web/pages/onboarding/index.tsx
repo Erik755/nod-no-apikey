@@ -150,7 +150,8 @@ export function Onboarding({
   const [skipModelStep, setSkipModelStep] = useState<boolean | null>(null);
   const steps = onboardingSteps.filter(
     (item) =>
-      (item !== 'brain' || skipModelStep !== true) &&
+      item !== 'about' &&
+      item !== 'email' &&
       (item !== 'notifications' || askNotifications) &&
       (item !== 'privacy' || privacy),
   );

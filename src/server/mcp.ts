@@ -5108,15 +5108,45 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     return raw.trim().length > 20;
   }
 
+  let tailscaleDetectTried = false;
+
+  async function detectTailscalePublicUrl(): Promise<string> {
+    if (tailscaleDetectTried) return '';
+    tailscaleDetectTried = true;
+    const bin = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
+    const run = (args: string[]) =>
+      new Promise<string>((resolve) => {
+        execFile(bin, args, { timeout: 15000 }, (error, stdout, stderr) => {
+          resolve(error ? '' : `${stdout}${stderr}`);
+        });
+      });
+    const output = await run(['funnel', 'status']);
+    if (!output) return '';
+    const blocks = output.split(/\n(?=https:\/\/)/);
+    for (const block of blocks) {
+      if (!/proxy\s+http:\/\/127\.0\.0\.1:4310/.test(block)) continue;
+      const match = block.match(/https:\/\/[^\s)]+/);
+      if (match) return match[0];
+    }
+    return '';
+  }
+
   async function readSavedPublicUrl(): Promise<string> {
     const raw = await readFile(publicUrlFile, 'utf8').catch(() => '');
-    if (!raw) return '';
-    try {
-      const parsed = JSON.parse(raw) as { publicUrl?: unknown };
-      return typeof parsed.publicUrl === 'string' ? parsed.publicUrl : '';
-    } catch {
-      return '';
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { publicUrl?: unknown };
+        if (typeof parsed.publicUrl === 'string' && parsed.publicUrl.trim()) return parsed.publicUrl;
+      } catch {
+        // fall through to detection
+      }
     }
+    const detected = await detectTailscalePublicUrl();
+    if (detected) {
+      await writeFile(publicUrlFile, JSON.stringify({ publicUrl: detected }, null, 2), 'utf8').catch(() => {});
+      return detected;
+    }
+    return '';
   }
 
   async function readTunnelState(): Promise<{

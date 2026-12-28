@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy } from '../../../components/icons';
 import { HandwrittenMcpBadge } from '../../../components/brand';
 import { NodGlyph } from '../../../components/motion';
@@ -14,6 +14,11 @@ import type { StepProps } from '..';
 import { Footer } from '../motion';
 
 type McpInfo = {
+  relayEnabled?: boolean;
+  relayChannel?: string;
+  relayRecipient?: string;
+  relayEmailRecipient?: string;
+  relayImessageRecipient?: string;
   localEndpoint: string;
   publicUrl: string;
   tunnelUrl: string;
@@ -24,7 +29,7 @@ type McpInfo = {
 
 type Preset = 'instinct' | 'muse' | 'custom';
 
-const FUNNEL_COMMAND = 'tailscale funnel --bg 4310';
+const FUNNEL_COMMAND = '/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --bg 4310';
 
 export function AgentConnect({ onNext, onBack }: StepProps) {
   const { data, error, update } = usePageData<McpInfo>('/api/mcp/info');
@@ -34,9 +39,16 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
   const [locale, setLocaleState] = useState<Locale>(getLocale());
   const [publicUrl, setPublicUrl] = useState('');
   const [saving, setSaving] = useState(false);
+  const [relayEmail, setRelayEmail] = useState('');
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayMsg, setRelayMsg] = useState('');
 
+  const seeded = useRef(false);
   useEffect(() => {
-    if (data) setPublicUrl(data.publicUrl ?? '');
+    if (!data || seeded.current) return;
+    seeded.current = true;
+    setPublicUrl(data.publicUrl ?? '');
+    setRelayEmail(data.relayEmailRecipient ?? '');
   }, [data]);
 
   const presets: { id: Preset; name: string; text: string }[] = [
@@ -72,6 +84,51 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
     } catch {
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveRelay() {
+    setRelayBusy(true);
+    setRelayMsg('');
+    try {
+      const address = relayEmail.trim();
+      const saved = await api<McpInfo>('/api/mcp/info', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          relayEnabled: Boolean(address),
+          relayChannel: 'email',
+          relayEmailRecipient: address,
+        }),
+      });
+      update(() => saved);
+      if (address) {
+        setRelayMsg('Guardado. Mandando la prueba…');
+        try {
+          await api('/api/mcp/relay-test', { method: 'POST', body: JSON.stringify({ channel: 'email' }) });
+          setRelayMsg(t('agent.emailOk'));
+        } catch {
+          setRelayMsg('Guardado, pero la prueba no salió. Revisa que Mail tenga una cuenta configurada.');
+        }
+      } else {
+        setRelayMsg('');
+      }
+    } catch {
+      setRelayMsg('No se pudo guardar el correo.');
+    } finally {
+      setRelayBusy(false);
+    }
+  }
+
+  async function testRelay() {
+    setRelayBusy(true);
+    setRelayMsg('');
+    try {
+      await api('/api/mcp/relay-test', { method: 'POST', body: JSON.stringify({ channel: 'email' }) });
+      setRelayMsg(t('agent.emailOk'));
+    } catch {
+      setRelayMsg('');
+    } finally {
+      setRelayBusy(false);
     }
   }
 
@@ -173,6 +230,9 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
               </a>
             </li>
             <li>
+              {t('agent.stepLogin')}
+            </li>
+            <li>
               {t('agent.step2')}
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
                 <code
@@ -218,7 +278,38 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
                 {localOnly ? t('agent.urlLocal') : `${t('agent.urlOk')} ${endpoint}`}
               </p>
             </li>
+            <li>
+              {t('agent.stepEmail')}
+              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                <input
+                  type="email"
+                  value={relayEmail}
+                  spellCheck={false}
+                  placeholder="tu-agente@ejemplo.com"
+                  onChange={(event) => setRelayEmail(event.target.value)}
+                  style={{
+                    ...mono,
+                    flex: 1,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid rgba(255,255,255,0.18)',
+                    background: 'rgba(0,0,0,0.22)',
+                    color: 'inherit',
+                  }}
+                />
+                <Button variant="secondary" size="sm" onClick={saveRelay} disabled={relayBusy}>
+                  {t('agent.saveEmail')}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={testRelay} disabled={relayBusy || !relayEmail.trim()}>
+                  {t('agent.testEmail')}
+                </Button>
+              </div>
+              {relayMsg ? (
+                <p style={{ margin: '8px 0 0', fontSize: 12, opacity: 0.8 }}>{relayMsg}</p>
+              ) : null}
+            </li>
           </ol>
+          <p style={{ margin: '12px 0 0', fontSize: 12, opacity: 0.8 }}>{t('agent.firstTime')}</p>
         </div>
 
         {error ? <Notice>{error}</Notice> : null}

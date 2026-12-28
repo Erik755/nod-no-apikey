@@ -154,6 +154,7 @@ function Welcome() {
     agentConnected: boolean;
     agentName: string;
     computerOk: boolean;
+    agentLive: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -165,6 +166,13 @@ function Welcome() {
           fetch('/api/mcp/tunnel-health').then((r) => (r.ok ? r.json() : null)),
         ]);
         if (!active || !infoRes) return;
+        const agentRes = await fetch('/api/instinct/status')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
+        if (!active) return;
+        const liveAgent = agentRes?.activeAgent as
+          | { connected?: boolean; alive?: boolean; name?: string }
+          | undefined;
         const permsRes = await fetch('/api/computer/permissions')
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null);
@@ -178,8 +186,9 @@ function Welcome() {
         setSetupStatus({
           tunnelOk,
           agentConnected: Boolean(infoRes.enabled && infoRes.tokenConfigured),
-          agentName: infoRes.publicUrl ? 'Ready' : '',
+          agentName: liveAgent?.name || (infoRes.publicUrl ? 'Ready' : ''),
           computerOk,
+          agentLive: Boolean(liveAgent?.connected && liveAgent?.alive),
         });
       } catch {}
     };
@@ -191,6 +200,7 @@ function Welcome() {
 
   const needsSetup =
     setupStatus &&
+    !setupStatus.agentLive &&
     (!setupStatus.computerOk || !setupStatus.tunnelOk || !setupStatus.agentConnected);
 
   return (
@@ -201,6 +211,35 @@ function Welcome() {
         <HandwrittenMcpBadge />
       </div>
       <h2>What’s on your mind?</h2>
+      {setupStatus?.agentLive && (
+        <div className="welcome-setup-card" role="region" aria-label="Agent connected">
+          <div className="welcome-setup-head">
+            <span>
+              {setupStatus.agentName ? `${setupStatus.agentName} conectado` : 'Agente conectado'}
+            </span>
+          </div>
+          <ul className="welcome-setup-list">
+            <li>
+              <span className="setup-dot ok" />
+              <span>Ya puede manejar esta Mac. Escríbele desde la ventana flotante.</span>
+            </li>
+          </ul>
+          {!setupStatus.computerOk && (
+            <div className="welcome-setup-actions">
+              <a className="btn btn-secondary btn-sm" href="/settings/computer-use">
+                Activar permisos
+              </a>
+            </div>
+          )}
+        </div>
+      )}
+      {!setupStatus?.agentLive && (
+        <p style={{ margin: '10px 0 0', fontSize: 12.5, lineHeight: 1.45, opacity: 0.8, maxWidth: 420 }}>
+          Abre la ventana flotante, elige tu agente y dale «Activar»: sin eso el agente aparece
+          conectado pero no puede leer tus mensajes. Los primeros mensajes pueden tardar un poco
+          mientras el agente termina de configurarse.
+        </p>
+      )}
       {needsSetup && (
         <div className="welcome-setup-card" role="region" aria-label="Quick 3-step setup">
           <div className="welcome-setup-head">
@@ -226,12 +265,13 @@ function Welcome() {
               <span>3. Conectar tu agente (Muse, Instinct, Gemini o Claude)</span>
             </li>
           </ul>
+          <p style={{ margin: '0 0 8px', fontSize: 12.5, lineHeight: 1.45, opacity: 0.85 }}>
+            Presiona el botón de abajo para darle los permisos de macOS que le faltan: sin ellos el
+            agente no puede hacer clic, escribir ni ver la pantalla.
+          </p>
           <div className="welcome-setup-actions">
-            <a className="btn btn-secondary btn-sm" href="/settings/mcp">
-              Ver instrucciones
-            </a>
-            <a className="btn btn-ghost btn-sm" href="/settings/computer-use">
-              Ver permisos
+            <a className="btn btn-secondary btn-sm" href="/settings/computer-use">
+              Activar permisos
             </a>
           </div>
         </div>
