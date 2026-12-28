@@ -1,38 +1,32 @@
-# Privacy & Data Policy (`nod-no-apikey` / Nod +MCP)
+# Privacy and data
 
-**Last updated:** December 2026
+`nod-no-apikey` (Nod + MCP) is an unofficial community fork of [n8n-io/nod](https://github.com/n8n-io/nod). It runs entirely on your own Mac.
 
-## 1. Zero Data Collection by Nod +MCP
+## What this project collects
 
-`nod-no-apikey` (**Nod +MCP**) is a **100% local**, open-source, community fork of [n8n-io/nod](https://github.com/n8n-io/nod) (Apache-2.0).
+**Nothing.** There is no telemetry, no analytics endpoint, no crash reporting and no account. The maintainers receive no data of any kind: not usage, not messages, not file names, not device identifiers.
 
-**Nod +MCP does NOT collect, transmit, store remotely, or sell any user information.** Specifically:
+## What stays on your machine
 
-- **No usage analytics or PostHog:** All PostHog SDKs, API keys, endpoints (`eu.i.posthog.com`), surveys, and native desktop telemetry pings have been removed/disabled.
-- **No conversation traces:** No messages, prompts, screenshots, or tool outputs are uploaded to n8n, LangSmith, or any trace collector.
-- **No OTLP telemetry or crash/bug-report uploads:** OTLP telemetry export, n8n cloud webhooks (`internal.users.n8n.cloud`), onboarding email collection, and background feedback uploads are disabled.
-- **No automatic background update phone-home:** Background update polling is disabled by default (`NOD_ENABLE_UPDATE_CHECKS=true` opt-in).
-- **No automatic public tunnel:** Cloudflare Quick Tunnel (`trycloudflare.com`) is opt-in (`NOD_MCP_TUNNEL=true` or explicit named tunnel token); by default Nod listens only on `127.0.0.1:4310`.
-- **Strict Content Security Policy (CSP):** The desktop renderer enforces `connect-src 'self'` so the UI cannot silently transmit data to third-party analytics domains.
+- Conversations, agents, skills, instructions and memory: in your local application data directory.
+- Credentials and tokens you create: stored locally, never uploaded.
+- The HTTP/MCP server listens on `127.0.0.1` only and rejects requests whose `Origin` is not the local app.
+- Logs and audit records stay in your local data directory.
 
-All application data (chat history, local PostgreSQL database, agent tokens, relay settings, and skills) stays exclusively on **your own computer** (`~/Library/Application Support/nod` on macOS, `%APPDATA%\nod` on Windows, or your local `.local/` directory).
+## Third parties
 
-## 2. Third-Party External AI Agents & Services (User Responsibility)
+- **Your AI agent.** When you connect an external agent (for example a subscription-based assistant over MCP or HTTP), that agent operates under its own provider's privacy policy and terms. Whatever you ask it to do — including reading files, running commands or visiting websites — is governed by that provider, not by this project.
+- **Websites you open.** Pages you browse are fetched from the network as usual; those sites see your IP address as any browser would.
+- **No other services.** No payment processor, no analytics vendor, no advertising, no data broker.
 
-Nod +MCP acts as a local execution bridge that you connect to **external AI agents and services of your own choosing** (for example: **Muse**, **Instinct**, **Gemini**, **Claude**, **Tailscale**, **Apple iMessage / Mail**, **Gmail SMTP**, or any other MCP/HTTP client or website).
+## Removing your data
 
-- **Independent privacy policies:** Every external agent, model provider, tunnel provider, messaging app, or website you connect is operated by an independent third party under **its own privacy policy, data retention practices, and terms of service**.
-- **Not our responsibility:** `nod-no-apikey` (Nod +MCP), its author, and its contributors **do not control, audit, endorse, or assume any responsibility or liability** for how third-party agents or services collect, process, store, train on, or share any data, screenshots, messages, or files you choose to send to them.
-- **User responsibility:** You are solely responsible for reviewing and complying with the privacy policies and terms of service of each external agent or account you connect, and for deciding what access and approvals you grant on your device.
+Delete the application's data directory (on macOS: `~/Library/Application Support/Nod`, plus any folder you configured) and uninstall the app. Nothing is stored anywhere else.
 
-## 3. Non-Affiliation
+## License and attribution
 
-`nod-no-apikey` is an **unofficial community fork** of [n8n-io/nod](https://github.com/n8n-io/nod) under the Apache License 2.0. It is **not affiliated with, sponsored by, or endorsed by n8n GmbH, Meta, Instinct, Google, Anthropic, OpenAI, Apple, or Microsoft**. All product names, logos, and trademarks belong to their respective owners.
+This fork is distributed under the Apache License 2.0, the same license as the upstream project. The original `LICENSE` and `NOTICE` files are kept as required. "Nod" and any related marks belong to their respective owners; this project is not affiliated with, endorsed by or sponsored by n8n, Meta, Apple, Google, Anthropic, OpenAI or Microsoft.
 
-## 4. Local Data Deletion
+## Contact
 
-Because all data lives locally on your machine, you can delete it at any time:
-
-- Inside the desktop app: **Settings → Privacy & data → Remove all data**.
-- Or manually remove the local data directory (`~/Library/Application Support/nod` on macOS, `%APPDATA%\nod` on Windows).
-- Deleting local Nod data does **not** delete data you previously sent to third-party AI agents; contact those providers directly for deletion under their own policies.
+Open an issue in this repository. Do not include personal data in issues.
