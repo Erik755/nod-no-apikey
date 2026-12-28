@@ -6128,7 +6128,7 @@ test('a checked browser step is described from its snapshot and runs only on tha
 
 describe('interface components', { concurrency: interfaceLanes }, () => {
   test('browser handoff preserves platform editing chords, text input and paste', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -6492,7 +6492,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('voice previews sample unsaved voices and cancel stale playback on selection and close', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -6926,7 +6926,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('UI analytics keep answer choices, the survey card and survey flag requests within their consent and account', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -7205,7 +7205,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('composer preserves keyboard shortcuts, upload retries, previews and failed-send recovery', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -8663,7 +8663,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat retires reply targets without losing drafts or duplicating ambiguous sends', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -8831,7 +8831,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat reloads older history after hidden confirmations exceed the ID window', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9029,7 +9029,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat removes a cached older reply quote when its target becomes hidden', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9120,7 +9120,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat resumes history after a failed focus check and cancels pending focus on Return', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9291,7 +9291,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat state reads make progress during refresh events and reject late replies after reset', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9477,7 +9477,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat shows pending sends and active work before a model step', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9648,7 +9648,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('analytics follow visible Settings sections, Apps tabs and the Scheduled page', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9795,7 +9795,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('a verified app connection opens chat only on request and keeps private details out of analytics', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9907,7 +9907,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('the first idea cards offer only unconnected catalog apps that email the owner and finish their sign-in', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10009,7 +10009,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('Quiet hours follow the clock preference and preserve canonical values', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10146,7 +10146,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('Settings saves only reviewed draft revisions and retains failed edits', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10341,7 +10341,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('SearchPicker selects empty-string options with keyboard navigation and filtering', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10436,7 +10436,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('shared controls retain disabled explanations', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10498,7 +10498,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('navigation guards restore raw app history entries before leaving unsaved settings', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--import', './tests/support/no-network-websocket.mjs', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
