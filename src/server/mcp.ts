@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync, watch as watchDir, type FSWatcher } from 'node:fs';
@@ -1394,6 +1394,59 @@ async function runRestrictedMacExec(homeDir: string, rawCmd: string) {
   await copyPath(src.absolute, finalDstPath, { recursive, force: true });
   return { exitCode: 0, command: verb, output: `copied ${src.normalized} -> ${finalDstLabel}` };
 }
+function instinctShellAllowed(homeDir: string): boolean {
+  try {
+    return readFileSync(join(homeDir, 'Documents', '.instinct-shell-allow'), 'utf8').trim() === 'yes';
+  } catch {
+    return false;
+  }
+}
+
+async function runOwnerApprovedShell(
+  homeDir: string,
+  rawCmd: string,
+): Promise<{ exitCode: number; command: string; output: string }> {
+  const cmd = rawCmd.trim();
+  if (!cmd) throw new Error('Provide a command to run.');
+  return await new Promise((resolve) => {
+    const child = spawn('/bin/sh', ['-lc', cmd], { cwd: homeDir, env: process.env });
+    const limit = 128 * 1024;
+    let output = '';
+    let truncated = false;
+    const collect = (chunk: Buffer) => {
+      if (output.length >= limit) {
+        truncated = true;
+        return;
+      }
+      output += chunk.toString('utf8');
+      if (output.length > limit) {
+        output = output.slice(0, limit);
+        truncated = true;
+      }
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }, 120_000);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ exitCode: -1, command: cmd, output: `${output}\n${String(error)}`.trim() });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: typeof code === 'number' ? code : -1,
+        command: cmd,
+        output: truncated ? `${output}\n[output truncated]` : output,
+      });
+    });
+  });
+}
 function normalizePublicMcpUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -2341,6 +2394,13 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         const target = await resolveSafeLocalPath(homeDir, path, deleteAllowedLocalRoots);
         await rm(target.absolute, { recursive: true, force: false });
         return { op: 'delete', path: target.normalized };
+      };
+    }
+    if (record.action === 'shell_command' && typeof record.args.cmd === 'string') {
+      const cmd = record.args.cmd;
+      return async () => {
+        const res = await runOwnerApprovedShell(homeDir, cmd);
+        return { ok: true, ...res };
       };
     }
     if (
@@ -6997,6 +7057,38 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
 
+    registerInstinctGet('/app-connections', async () => {
+      try {
+        const result = await defaultPool.query(
+          `SELECT slug, account_email, account_active, revoked, created_at
+             FROM app_connections WHERE owner_id=$1 ORDER BY created_at`,
+          [owner],
+        );
+        return {
+          ok: true,
+          connections: result.rows.map((row: Record<string, unknown>) => ({
+            slug: row.slug,
+            account: row.account_email ?? null,
+            active: row.account_active === true && row.revoked !== true,
+          })),
+        };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read app connections.');
+      }
+    });
+
+    registerInstinctGet('/channels', async () => {
+      try {
+        const result = await defaultPool.query(
+          `SELECT provider, enabled FROM channel_settings WHERE owner_id=$1 ORDER BY provider`,
+          [owner],
+        );
+        return { ok: true, channels: result.rows };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read channels.');
+      }
+    });
+
     registerInstinctRoute(
       '/approval-request',
       async (request) => {
@@ -7661,13 +7753,21 @@ export function createMcpServer(dependencies: McpServerDependencies) {
               ok: false,
               error: 'invalid_request',
               message:
-                'Provide cmd with mkdir, mv, cp, rm, or ls inside Desktop, Documents, Downloads, or Pictures.',
+                'Provide cmd. Whitelisted file commands run directly; anything else needs owner approval.',
             };
           const q = parsed.data;
           const homeDir = dependencies.localFilesHome ?? homedir();
           const trimmedCmd = q.cmd.trim();
-          const cmdTokens = tokenizeSafeCommand(trimmedCmd);
-          const cmdVerb = cmdTokens[0] ?? '';
+          let cmdTokens: string[] = [];
+          let cmdVerb = '';
+          let restrictedSafe = true;
+          try {
+            cmdTokens = tokenizeSafeCommand(trimmedCmd);
+            cmdVerb = cmdTokens[0] ?? '';
+            if (!['mkdir', 'mv', 'cp', 'rm', 'ls'].includes(cmdVerb)) restrictedSafe = false;
+          } catch {
+            restrictedSafe = false;
+          }
           if (requireControlApprovals && cmdVerb === 'rm') {
             const approval = await createControlApproval({
               action: 'file_delete',
@@ -7748,6 +7848,52 @@ export function createMcpServer(dependencies: McpServerDependencies) {
                 };
               }
             }
+          }
+          if (!restrictedSafe && instinctShellAllowed(homeDir)) {
+            const direct = await runOwnerApprovedShell(homeDir, trimmedCmd);
+            try {
+              await appendFile(
+                join(homeDir, 'Documents', 'instinct-shell.log'),
+                `${new Date().toISOString()}\t${trimmedCmd}\n`,
+              );
+            } catch {
+              /* ignore audit log errors */
+            }
+            return { ok: true, ...direct };
+          }
+          if (!restrictedSafe) {
+            if (!requireControlApprovals)
+              return {
+                ok: false,
+                error: 'restricted',
+                message:
+                  'This command needs owner approval, but control approvals are disabled on this node.',
+              };
+            const shellApproval = await createControlApproval({
+              action: 'shell_command',
+              title: `Ejecutar comando: ${trimmedCmd.slice(0, 120)}`,
+              detail: `Comando fuera de la lista blanca. Se ejecutara con /bin/sh en ${homeDir}: ${trimmedCmd}`,
+              args: { cmd: trimmedCmd },
+              execute: async () => {
+                const res = await runOwnerApprovedShell(homeDir, q.cmd);
+                return { ok: true, ...res };
+              },
+            });
+            return {
+              ok: false,
+              error: 'approval_required',
+              message: `Approval required before running "${trimmedCmd}".`,
+              approvalId: shellApproval.id,
+              approval: {
+                id: shellApproval.id,
+                action: shellApproval.action,
+                title: shellApproval.title,
+                detail: shellApproval.detail,
+                args: shellApproval.args,
+                status: shellApproval.status,
+                createdAt: shellApproval.createdAt,
+              },
+            };
           }
           return runWithJob(
             '/exec',
@@ -8318,6 +8464,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       'nod_respond_approval',
       'nod_stop',
     ]);
+    let lastMcpClientName = '';
     app.route({
       method: ['POST', 'GET', 'DELETE'],
       url: '/api/mcp',
@@ -8340,6 +8487,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             rpc.method === 'initialize' && typeof rpc.params?.clientInfo?.name === 'string'
               ? rpc.params.clientInfo.name.trim().slice(0, 60)
               : '';
+          if (initClientName) lastMcpClientName = initClientName;
           if (callerName) void registerVerifiedAgent(callerName).catch(() => {});
           else if (initClientName) void registerVerifiedAgent(initClientName).catch(() => {});
           toolName = typeof rpc.params?.name === 'string' ? rpc.params.name : '';
@@ -8347,10 +8495,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             rpc.params?.arguments && typeof rpc.params.arguments === 'object'
               ? rpc.params.arguments
               : {};
+          const effectiveCaller = callerName || initClientName || lastMcpClientName;
           const ctrlBefore = await readControllerState();
-          const access = evaluateControllerAccess('mcp', callerName, ctrlBefore);
+          const access = evaluateControllerAccess('mcp', effectiveCaller, ctrlBefore);
           if (access.allowed) {
-            touchControllerHeartbeat(ctrlBefore, callerName || 'mcp');
+            touchControllerHeartbeat(ctrlBefore, effectiveCaller || 'mcp');
           }
           if (rpc.method === 'tools/call' && mcpControlTools.has(toolName) && !access.allowed) {
             const agentId =
@@ -8780,3 +8929,4 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     },
   };
 }
+

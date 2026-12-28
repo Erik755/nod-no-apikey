@@ -59,6 +59,12 @@ Settings are stored locally in `<profile>/mcp-relay.json` (`mode 0600`) and neve
 | `nod_stop`                | Stops running or queued turns.                                                                                                                                                                                                                                                           |
 | `nod_list_tasks`          | Lists tasks tracked in Nod's active thread.                                                                                                                                                                                                                                              |
 
+### Shell execution policy (`/exec`)
+
+- `mkdir`, `mv`, `cp`, `rm`, and `ls` run directly inside the allowed folders (`Desktop`, `Documents`, `Downloads`, `Pictures`).
+- Every other command — a different verb, shell operators, or multiple lines — creates a control approval with `action: "shell_command"`, a human-readable title and detail, and `args.cmd`. The command runs only when the owner approves it in the floating HUD, and the approval is tied to the controller that requested it.
+- **Owner autonomy marker:** if `~/Documents/.instinct-shell-allow` exists and contains `yes`, commands run without per-command approval and each one is appended to `~/Documents/instinct-shell.log` with a timestamp. Removing the file restores approval mode. Off by default.
+
 Control approvals are bound to the controller that requested them: switching or disconnecting the active controller invalidates pending control approvals, resolving re-verifies the active controller before executing, and each approval can be resolved only once, so a repeated or concurrent approve never executes the action twice.
 
 ## Real-Time WebSocket, Dual Streaming, Interruption & Attachments
@@ -95,3 +101,30 @@ Control approvals are bound to the controller that requested them: switching or 
 ## HTTP JSON API Routes (`POST` for mutations, `GET` legacy deprecated)
 
 See the complete table with JSON response examples in [`README.md`](../README.md#http-get-agent-api-reference).
+
+## Estado de apps y canales desde el puente (2026-12-27)
+
+Dos rutas de solo lectura para que un agente externo pueda auditar las conexiones
+sin abrir la app ni tocar la base:
+
+- `GET /api/instinct/app-connections` → `{ok, connections:[{slug, account, active}]}`
+- `GET /api/instinct/channels` → `{ok, channels:[{provider, enabled}]}`
+
+Existen porque la base local cambia sin aviso y antes la única forma de saber qué
+estaba conectado era leer postgres a mano.
+
+## Aplicar cambios: solo con el build compilado
+
+Copiar archivos dentro de `Nod.app` no funciona: invalida la firma del bundle y
+macOS ya no deja abrir la app. El pre-vuelo de tsx pasa y la app muere al
+arrancar igual (comprobado dos veces el 27 dic 2026). Por eso
+`scripts/apply-engine-changes.sh` queda deshabilitado y solo corre con
+`NOD_APPLY_ENGINE_FORCE=1`.
+
+La ruta buena es el build de GitHub Actions: `Package macOS & Verify Windows` >
+artifact `nod-arm64.zip`.
+
+Tampoco hay que re-firmar: re-firmar cambia la firma, macOS deja de autorizar la
+llave `nod Safe Storage` del llavero y Nod entra en bucle con "could not read its
+saved key" (paso el 27 dic 2026 y se perdio la base local). Despues de instalar
+hay que volver a elegir el agente en el HUD de Nod.

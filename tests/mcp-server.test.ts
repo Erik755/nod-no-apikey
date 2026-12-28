@@ -474,6 +474,19 @@ test('Nod MCP endpoint enforces owner bearer auth and handles full MCP tool life
     assert.equal(statusPayload.capabilities.directWorkspace, true);
     assert.equal(statusPayload.pendingApprovals.length, 1);
 
+    await writeFile(
+      join(fakeHome, 'mcp-controller.json'),
+      JSON.stringify({
+        connected: true,
+        activeId: 'mcp-agent',
+        activeName: 'MCP agent',
+        source: 'external_mcp',
+        updatedAt: new Date().toISOString(),
+        profiles: [{ id: 'mcp-agent', name: 'MCP agent', channel: 'email', recipient: '' }],
+        history: [],
+      }),
+    );
+
     const computerApps = await client.callTool({
       name: 'nod_computer',
       arguments: { op: 'apps' },
@@ -1759,7 +1772,9 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.1.0');
+    const expectedServerVersion =
+      process.env.NOD_APP_VERSION ?? process.env.NOD_DESKTOP_VERSION ?? '0.1.0';
+    assert.equal(healthJson.version, expectedServerVersion);
     // Unauthenticated /health is minimal: no controller or capabilities.
     assert.deepEqual(Object.keys(healthJson).sort(), ['ok', 'service', 'version']);
 
@@ -1801,7 +1816,10 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
       ok: boolean;
       capabilities: { browserAudioToSystemSpeakers: boolean; openNativeBrowser: boolean };
     };
-    assert.equal(statusJson.capabilities.browserAudioToSystemSpeakers, false);
+    assert.equal(
+      statusJson.capabilities.browserAudioToSystemSpeakers,
+      process.env.NOD_NATIVE_BROWSER === 'true',
+    );
     assert.equal(statusJson.capabilities.openNativeBrowser, true);
 
     const pathDeprecatedRes = await fetch(
