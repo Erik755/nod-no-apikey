@@ -6618,6 +6618,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       { methods: ['POST', 'GET'], requireConnected: true },
     );
 
+    const invalidInputMessage = (error: z.ZodError) =>
+      error.issues
+        .map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`)
+        .join('; ');
+
     registerInstinctRoute(
       '/send',
       async (request) => {
@@ -6635,7 +6640,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             return {
               ok: false,
               error: 'invalid_request',
-              message: 'Provide a non-empty text parameter.',
+              message: invalidInputMessage(parsed.error),
             };
           const q = parsed.data;
           const result = await handlers.sendInstruction({
@@ -6772,7 +6777,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
           return {
             ok: false,
             error: 'invalid_request',
-            message: 'Provide a non-empty text parameter.',
+            message: invalidInputMessage(parsed.error),
           };
         return await handlers.postReply(parsed.data);
       } catch (error) {

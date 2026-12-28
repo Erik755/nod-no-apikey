@@ -1935,6 +1935,23 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
     });
     assert.equal(((await postReplyRes.json()) as { ok: boolean }).ok, true);
 
+    const badReplyTarget = await fetch(`${instinctBase}/reply`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${instinctTok2}`,
+      },
+      body: JSON.stringify({ text: 'Respuesta', replyToMessageId: 'phonemsg-01ABC' }),
+    });
+    const badReplyTargetJson = (await badReplyTarget.json()) as {
+      ok: boolean;
+      error: string;
+      message: string;
+    };
+    assert.equal(badReplyTargetJson.ok, false);
+    assert.equal(badReplyTargetJson.error, 'invalid_request');
+    assert.match(badReplyTargetJson.message, /replyToMessageId/);
+
     const afterAnswerMsgs = await fetch(`${instinctBase}/messages?agentId=nod&limit=20`, {
       headers: { Authorization: `Bearer ${instinctTok2}` },
     });
