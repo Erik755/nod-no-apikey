@@ -81,11 +81,13 @@ export function buildAgentInstructions(
   agentName = 'Muse',
 ) {
   return [
-    'STEP 0 - FIRST, MAKE SURE THE URL AND TOKEN ARE REAL (do this before anything else):',
-    '- Ask the owner for the fixed URL they set in Nod under Settings -> MCP Agent.',
-    '- Tailscale is the recommended way to get one: install the Tailscale app on the Mac, sign in, enable Funnel for the machine, and paste the https://<machine>.<tailnet>.ts.net URL there. Nod then starts `tailscale funnel --bg 4310` by itself every time it opens, and the URL never changes.',
-    '- Without a fixed URL, Nod falls back to a Cloudflare quick tunnel: nothing to install, but the URL changes on every restart and the owner has to send you the new one.',
-    '- Confirm the URL answers GET /health before you continue. If it does not, stop here.',
+    'STEP 0 - THE URL HAS TO WORK FROM OUTSIDE THE MAC. DO THIS FIRST, IN ORDER:',
+    '1) Install Tailscale on the Mac (https://tailscale.com/download) and sign in with the owner account.',
+    '2) Turn Funnel on for port 4310. In Terminal on the Mac run: tailscale funnel --bg 4310',
+    '3) In Nod open Settings -> MCP Agent -> Fixed public URL and paste the https://<machine>.<tailnet>.ts.net address Tailscale shows.',
+    '4) Check it from outside: GET https://<machine>.<tailnet>.ts.net/health must answer. If it does not, stop and fix that before anything else.',
+    'No Tailscale? Two alternatives, same Fixed public URL field: a Cloudflare named tunnel pointed at http://127.0.0.1:4310 (fixed URL, needs a domain), or the Cloudflare quick tunnel (nothing to install, but the URL changes on every restart).',
+    'Only after that, continue with the connection below.',
     '',
     `Connect to my local Nod desktop app using MCP (Streamable HTTP) as "${agentName}".`,
     'You are the AI brain driving Nod directly — no API key is needed inside Nod.',
@@ -137,11 +139,13 @@ export function buildHttpGetInstructions(endpoint: string, token: string) {
   const t = token || 'YOUR_NOD_MCP_TOKEN';
   const base = `${origin}/api/instinct`;
   return [
-    'STEP 0 - FIRST, MAKE SURE THE URL AND TOKEN ARE REAL (do this before anything else):',
-    '- Ask the owner for the fixed URL they set in Nod under Settings -> MCP Agent.',
-    '- Tailscale is the recommended way to get one: install the Tailscale app on the Mac, sign in, enable Funnel for the machine, and paste the https://<machine>.<tailnet>.ts.net URL there. Nod then starts `tailscale funnel --bg 4310` by itself every time it opens, and the URL never changes.',
-    '- Without a fixed URL, Nod falls back to a Cloudflare quick tunnel: nothing to install, but the URL changes on every restart and the owner has to send you the new one. A Cloudflare named tunnel on the owner own domain is the other fixed option.',
-    '- Confirm the URL answers GET /health before you continue. If it does not, stop here.',
+    'STEP 0 - THE URL HAS TO WORK FROM OUTSIDE THE MAC. DO THIS FIRST, IN ORDER:',
+    '1) Install Tailscale on the Mac (https://tailscale.com/download) and sign in with the owner account.',
+    '2) Turn Funnel on for port 4310. In Terminal on the Mac run: tailscale funnel --bg 4310',
+    '3) In Nod open Settings -> MCP Agent -> Fixed public URL and paste the https://<machine>.<tailnet>.ts.net address Tailscale shows.',
+    '4) Check it from outside: GET https://<machine>.<tailnet>.ts.net/health must answer. If it does not, stop and fix that before anything else.',
+    'No Tailscale? Two alternatives, same Fixed public URL field: a Cloudflare named tunnel pointed at http://127.0.0.1:4310 (fixed URL, needs a domain), or the Cloudflare quick tunnel (nothing to install, but the URL changes on every restart).',
+    'Only after that, continue with the connection below.',
     '',
     'Connect to my local Nod desktop app using HTTP JSON requests (errors always return `{ok:false, error:"<code>", message:"..."}`).',
     `Auth ONLY via header: Authorization: Bearer ${t} (never put the token in the URL path).`,

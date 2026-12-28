@@ -82,6 +82,31 @@ const dictionary: Record<string, { en: string; es: string }> = {
   },
   'agent.continue': { en: 'Continue', es: 'Continuar' },
   'agent.language': { en: 'Language', es: 'Idioma' },
+  'agent.setupTitle': {
+    en: 'Before you copy: the URL has to work from outside this Mac',
+    es: 'Antes de copiar: la URL tiene que funcionar desde fuera de esta Mac',
+  },
+  'agent.step1': { en: 'Install Tailscale on this Mac:', es: 'Instala Tailscale en esta Mac:' },
+  'agent.step2': {
+    en: 'Turn on Funnel for port 4310. Paste this in Terminal:',
+    es: 'Activa Funnel para el puerto 4310. Pega esto en Terminal:',
+  },
+  'agent.copyCmd': { en: 'Copy command', es: 'Copiar comando' },
+  'agent.step3': {
+    en: 'Paste the address Tailscale shows for this Mac:',
+    es: 'Pega la direcci\u00f3n que Tailscale te muestra para esta Mac:',
+  },
+  'agent.saveUrl': { en: 'Save', es: 'Guardar' },
+  'agent.urlOk': { en: 'Ready. Your agent will connect to', es: 'Listo. Tu agente se conectar\u00e1 a' },
+  'agent.urlLocal': {
+    en: 'Still local. Without a public URL your agent cannot reach Nod.',
+    es: 'Sigue siendo local. Sin una URL p\u00fablica tu agente no puede llegar a Nod.',
+  },
+
+  'agent.localOnly': {
+    en: 'This URL only works inside this Mac. Your agent runs somewhere else, so it cannot reach 127.0.0.1. Set up Tailscale (or a tunnel) in Settings, MCP Agent, and copy again.',
+    es: 'Esta URL solo funciona dentro de esta Mac. Tu agente corre fuera, asi que no puede llegar a 127.0.0.1. Configura Tailscale (o un tunel) en Ajustes, MCP Agent, y vuelve a copiar.',
+  },
 };
 
 export function t(key: string): string {

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy } from '../../../components/icons';
 import { HandwrittenMcpBadge } from '../../../components/brand';
 import { NodGlyph } from '../../../components/motion';
@@ -24,22 +24,32 @@ type McpInfo = {
 
 type Preset = 'instinct' | 'muse' | 'custom';
 
-
+const FUNNEL_COMMAND = 'tailscale funnel --bg 4310';
 
 export function AgentConnect({ onNext, onBack }: StepProps) {
-  const { data, error } = usePageData<McpInfo>('/api/mcp/info');
+  const { data, error, update } = usePageData<McpInfo>('/api/mcp/info');
   const [preset, setPreset] = useState<Preset>('instinct');
   const [copied, setCopied] = useState(false);
+  const [cmdCopied, setCmdCopied] = useState(false);
   const [locale, setLocaleState] = useState<Locale>(getLocale());
+  const [publicUrl, setPublicUrl] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (data) setPublicUrl(data.publicUrl ?? '');
+  }, [data]);
 
   const presets: { id: Preset; name: string; text: string }[] = [
     { id: 'instinct', name: 'Instinct', text: t('agent.instinct.text') },
     { id: 'muse', name: 'Muse', text: t('agent.muse.text') },
     { id: 'custom', name: t('agent.custom.name'), text: t('agent.custom.text') },
   ];
-  const endpoint =
-    data?.activeEndpoint || data?.publicUrl || data?.tunnelUrl || data?.localEndpoint || '';
+
+  const remote = data?.publicUrl || data?.tunnelUrl || '';
+  const endpoint = remote || data?.activeEndpoint || data?.localEndpoint || '';
+  const localOnly = !/^https:\/\//.test(endpoint);
   const token = data?.token ?? '';
+
   const text = useMemo(() => {
     if (!endpoint) return '';
     if (preset === 'instinct') return buildHttpGetInstructions(endpoint, token);
@@ -50,6 +60,28 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
       preset === 'muse' ? 'Muse' : 'My agent',
     );
   }, [preset, endpoint, token, data?.tools]);
+
+  async function saveUrl() {
+    setSaving(true);
+    try {
+      const saved = await api<McpInfo>('/api/mcp/info', {
+        method: 'PATCH',
+        body: JSON.stringify({ publicUrl: publicUrl.trim() }),
+      });
+      update(() => saved);
+    } catch {
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function copyCommand() {
+    try {
+      await navigator.clipboard.writeText(FUNNEL_COMMAND);
+      setCmdCopied(true);
+      setTimeout(() => setCmdCopied(false), 2000);
+    } catch {}
+  }
 
   async function copy() {
     if (!text) return;
@@ -70,6 +102,12 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
       setTimeout(() => setCopied(false), 2000);
     } catch {}
   }
+
+  const mono = {
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontSize: 12,
+    lineHeight: 1.5,
+  } as const;
 
   return (
     <section className="ob-step">
@@ -104,6 +142,7 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
             </button>
           ))}
         </div>
+
         <h1 className="ob-welcome-wordmark" aria-label="Nod +MCP">
           <NodGlyph size={44} mode="bounce" className="ob-welcome-mark" />
           <span aria-hidden="true">Nod</span>
@@ -112,10 +151,79 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
         <p className="ob-welcome-copy" style={{ fontWeight: 600, marginBottom: 6 }}>
           {t('agent.title')}
         </p>
-        <p className="ob-welcome-copy">
-          {t('agent.copy')}
-        </p>
-        <ul className="ob-welcome-points">
+        <p className="ob-welcome-copy">{t('agent.copy')}</p>
+
+        <div
+          style={{
+            textAlign: 'left',
+            border: '1px solid rgba(255,255,255,0.14)',
+            borderRadius: 14,
+            padding: '14px 16px',
+            margin: '18px 0',
+          }}
+        >
+          <strong style={{ display: 'block', fontSize: 14, marginBottom: 10 }}>
+            {t('agent.setupTitle')}
+          </strong>
+          <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 12, fontSize: 13 }}>
+            <li>
+              {t('agent.step1')}{' '}
+              <a href="https://tailscale.com/download" target="_blank" rel="noreferrer">
+                tailscale.com/download
+              </a>
+            </li>
+            <li>
+              {t('agent.step2')}
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
+                <code
+                  style={{
+                    ...mono,
+                    background: 'rgba(0,0,0,0.28)',
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                  }}
+                >
+                  {FUNNEL_COMMAND}
+                </code>
+                <Button variant="secondary" size="sm" onClick={copyCommand}>
+                  {cmdCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                  {cmdCopied ? t('agent.copied') : t('agent.copyCmd')}
+                </Button>
+              </div>
+            </li>
+            <li>
+              {t('agent.step3')}
+              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                <input
+                  type="text"
+                  value={publicUrl}
+                  spellCheck={false}
+                  placeholder="https://mi-mac.mi-tailnet.ts.net"
+                  onChange={(event) => setPublicUrl(event.target.value)}
+                  style={{
+                    ...mono,
+                    flex: 1,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid rgba(255,255,255,0.18)',
+                    background: 'rgba(0,0,0,0.22)',
+                    color: 'inherit',
+                  }}
+                />
+                <Button variant="secondary" size="sm" onClick={saveUrl} disabled={saving}>
+                  {t('agent.saveUrl')}
+                </Button>
+              </div>
+              <p style={{ margin: '8px 0 0', fontSize: 12, opacity: 0.8 }}>
+                {localOnly ? t('agent.urlLocal') : `${t('agent.urlOk')} ${endpoint}`}
+              </p>
+            </li>
+          </ol>
+        </div>
+
+        {error ? <Notice>{error}</Notice> : null}
+
+        <ul className="ob-welcome-points" style={{ textAlign: 'left' }}>
           {presets.map((item) => {
             const active = preset === item.id;
             return (
@@ -149,12 +257,9 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
             );
           })}
         </ul>
-        {error ? <Notice>{error}</Notice> : null}
-        {!token && text ? (
-          <Notice>
-            {t('agent.tokenNote')}
-          </Notice>
-        ) : null}
+
+        {!token && text ? <Notice>{t('agent.tokenNote')}</Notice> : null}
+
         {text ? (
           <>
             <p className="ob-welcome-copy" style={{ marginTop: 18 }}>
@@ -166,10 +271,8 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
               rows={12}
               spellCheck={false}
               style={{
+                ...mono,
                 width: '100%',
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                fontSize: 12,
-                lineHeight: 1.5,
                 borderRadius: 12,
                 padding: 14,
                 resize: 'vertical',
@@ -180,11 +283,7 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
             />
             <div style={{ marginTop: 10 }}>
               <Button variant="secondary" onClick={copy}>
-                {copied ? (
-                  <Check size={16} aria-hidden="true" />
-                ) : (
-                  <Copy size={16} aria-hidden="true" />
-                )}
+                {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
                 {copied ? t('agent.copied') : t('agent.copyButton')}
               </Button>
             </div>
