@@ -13,6 +13,10 @@ permissions:
 
 jobs:
   package-macos-arm64:
+    # GitHub's hosted macOS arm64 runners are often unavailable (jobs sit queued
+    # ~15 min and get cancelled: "not acquired by Runner of type hosted"), which
+    # turned every push to main into a red run. Package on releases and on demand.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: macos-15
     timeout-minutes: 40
     steps:
