@@ -2220,14 +2220,11 @@ test('Nod server supports per-agent tokens with graceful rotation, heartbeat tim
       return json.approvalId;
     };
     const approveAsOwner = async (approvalId: string) => {
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/mcp/control-approvals/${approvalId}`,
-        {
-          method: 'POST',
-          headers: { ...ownerHeaders, 'content-type': 'application/json' },
-          body: JSON.stringify({ approved: true }),
-        },
-      );
+      const res = await fetch(`http://127.0.0.1:${port}/api/mcp/control-approvals/${approvalId}`, {
+        method: 'POST',
+        headers: { ...ownerHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      });
       return (await res.json()) as { ok: boolean; status?: string; error?: string };
     };
 

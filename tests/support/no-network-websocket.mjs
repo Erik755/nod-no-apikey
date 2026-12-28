@@ -5,7 +5,7 @@ class InertWebSocket {
   static CLOSED = 3;
 
   constructor(url) {
-    this.url = String(url ?? "");
+    this.url = String(url ?? '');
     this.readyState = InertWebSocket.CLOSED;
     this.bufferedAmount = 0;
     this.onopen = null;

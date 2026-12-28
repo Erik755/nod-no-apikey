@@ -26,10 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { z } from 'zod';
-import {
-  MCP_INSTRUCTIONS_VERSION,
-  resolveUnackedMessageWarningMs,
-} from '../shared/mcp-config.ts';
+import { MCP_INSTRUCTIONS_VERSION, resolveUnackedMessageWarningMs } from '../shared/mcp-config.ts';
 import type {
   CreateMcpHttpAdapter,
   McpAgentSummary,
@@ -1396,7 +1393,9 @@ async function runRestrictedMacExec(homeDir: string, rawCmd: string) {
 }
 function instinctShellAllowed(homeDir: string): boolean {
   try {
-    return readFileSync(join(homeDir, 'Documents', '.instinct-shell-allow'), 'utf8').trim() === 'yes';
+    return (
+      readFileSync(join(homeDir, 'Documents', '.instinct-shell-allow'), 'utf8').trim() === 'yes'
+    );
   } catch {
     return false;
   }
@@ -1597,7 +1596,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     >;
     if (rawAcks && typeof rawAcks === 'object') {
       for (const [key, value] of Object.entries(rawAcks)) {
-        if (value && typeof value.acknowledgedAt === 'string' && typeof value.version === 'string') {
+        if (
+          value &&
+          typeof value.acknowledgedAt === 'string' &&
+          typeof value.version === 'string'
+        ) {
           instructionsAcks.set(key, value);
         }
       }
@@ -2797,7 +2800,9 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       const controller = await readControllerState();
       triggerUpdateCheck();
       const unackedMessages = await readUnackedMessages(thread.id);
-      const activeAckKey = controllerSlug(controller.activeId || controller.activeName || 'default');
+      const activeAckKey = controllerSlug(
+        controller.activeId || controller.activeName || 'default',
+      );
       const activeNameAckKey = controller.activeName ? controllerSlug(controller.activeName) : '';
       const instructionsAck =
         instructionsAcks.get(activeAckKey) ??
@@ -4015,10 +4020,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       };
     },
 
-    async ackInstructions(input: {
-      version?: string;
-      note?: string;
-    }): Promise<{
+    async ackInstructions(input: { version?: string; note?: string }): Promise<{
       ok: true;
       instructionsVersion: string;
       ack: McpInstructionsAckRecord;
@@ -6617,9 +6619,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     );
 
     const invalidInputMessage = (error: z.ZodError) =>
-      error.issues
-        .map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`)
-        .join('; ');
+      error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join('; ');
 
     registerInstinctRoute(
       '/send',
@@ -8930,4 +8930,3 @@ export function createMcpServer(dependencies: McpServerDependencies) {
     },
   };
 }
-
