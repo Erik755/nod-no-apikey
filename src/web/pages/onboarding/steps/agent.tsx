@@ -9,7 +9,7 @@ import {
 } from '../../../components/mcp-agent-settings';
 import { usePageData } from '../../../hooks/use-page-data';
 import { api } from '../../../lib/api';
-import { t } from '../../../lib/i18n';
+import { getLocale, setLocale, t, type Locale } from '../../../lib/i18n';
 import type { StepProps } from '..';
 import { Footer } from '../motion';
 
@@ -30,6 +30,7 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
   const { data, error } = usePageData<McpInfo>('/api/mcp/info');
   const [preset, setPreset] = useState<Preset>('instinct');
   const [copied, setCopied] = useState(false);
+  const [locale, setLocaleState] = useState<Locale>(getLocale());
 
   const presets: { id: Preset; name: string; text: string }[] = [
     { id: 'instinct', name: 'Instinct', text: t('agent.instinct.text') },
@@ -73,6 +74,36 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
   return (
     <section className="ob-step">
       <div className="ob-welcome-content">
+        <div
+          role="group"
+          aria-label={t('agent.language')}
+          style={{ display: 'flex', gap: 8, justifyContent: 'center', marginBottom: 16 }}
+        >
+          {([['en', 'English'], ['es', 'Español']] as const).map(([code, label]) => (
+            <button
+              key={code}
+              type="button"
+              aria-pressed={locale === code}
+              onClick={() => {
+                setLocale(code);
+                setLocaleState(code);
+              }}
+              style={{
+                cursor: 'pointer',
+                padding: '6px 14px',
+                borderRadius: 999,
+                fontSize: 13,
+                background: locale === code ? 'rgba(255,255,255,0.12)' : 'transparent',
+                border:
+                  locale === code
+                    ? '1px solid rgba(255,255,255,0.28)'
+                    : '1px solid rgba(255,255,255,0.14)',
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <h1 className="ob-welcome-wordmark" aria-label="Nod +MCP">
           <NodGlyph size={44} mode="bounce" className="ob-welcome-mark" />
           <span aria-hidden="true">Nod</span>
