@@ -1429,9 +1429,7 @@ async function runOwnerApprovedShell(
     const timer = setTimeout(() => {
       try {
         child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
+      } catch {}
     }, 120_000);
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -7861,9 +7859,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
                 join(homeDir, 'Documents', 'instinct-shell.log'),
                 `${new Date().toISOString()}\t${trimmedCmd}\n`,
               );
-            } catch {
-              /* ignore audit log errors */
-            }
+            } catch {}
             return { ok: true, ...direct };
           }
           if (!restrictedSafe) {
