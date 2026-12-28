@@ -34,6 +34,11 @@ echo "$CHANGED" | while IFS= read -r f; do
   echo "aplicado $f"
 done
 
+COMMIT_SHORT=$(git rev-parse --short HEAD)
+VER=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("version","0.10.15"))' "$ENGINE/build-info.json" 2>/dev/null || echo "0.10.15")
+printf '{\n  "version": "%s",\n  "commit": "%s"\n}\n' "$VER" "$COMMIT_SHORT" > "$ENGINE/build-info.json"
+echo "build-info actualizado a $COMMIT_SHORT"
+
 codesign --force --deep --sign "Nod Local Dev" --preserve-metadata=entitlements "$APP" >/dev/null 2>&1 || true
 pkill -f Nod || true
 sleep 3

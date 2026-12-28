@@ -8432,6 +8432,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       'nod_respond_approval',
       'nod_stop',
     ]);
+    let lastMcpClientName = '';
     app.route({
       method: ['POST', 'GET', 'DELETE'],
       url: '/api/mcp',
@@ -8454,6 +8455,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             rpc.method === 'initialize' && typeof rpc.params?.clientInfo?.name === 'string'
               ? rpc.params.clientInfo.name.trim().slice(0, 60)
               : '';
+          if (initClientName) lastMcpClientName = initClientName;
           if (callerName) void registerVerifiedAgent(callerName).catch(() => {});
           else if (initClientName) void registerVerifiedAgent(initClientName).catch(() => {});
           toolName = typeof rpc.params?.name === 'string' ? rpc.params.name : '';
@@ -8461,10 +8463,11 @@ export function createMcpServer(dependencies: McpServerDependencies) {
             rpc.params?.arguments && typeof rpc.params.arguments === 'object'
               ? rpc.params.arguments
               : {};
+          const effectiveCaller = callerName || initClientName || lastMcpClientName;
           const ctrlBefore = await readControllerState();
-          const access = evaluateControllerAccess('mcp', callerName, ctrlBefore);
+          const access = evaluateControllerAccess('mcp', effectiveCaller, ctrlBefore);
           if (access.allowed) {
-            touchControllerHeartbeat(ctrlBefore, callerName || 'mcp');
+            touchControllerHeartbeat(ctrlBefore, effectiveCaller || 'mcp');
           }
           if (rpc.method === 'tools/call' && mcpControlTools.has(toolName) && !access.allowed) {
             const agentId =
