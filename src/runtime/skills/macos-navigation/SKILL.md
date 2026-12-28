@@ -54,7 +54,7 @@ Use this playbook whenever you need to navigate a MacBook, operate native macOS 
 
 ## 3. Desktop Files & Finder Tasks
 
-- **Prefer direct file APIs over Finder GUI** for speed and reliability: use `nod_local_file` (`/file` with `op=list|read|write|mkdir|delete`) or restricted `/exec` (`mkdir`, `mv`, `cp`, `rm`, `ls`) inside `Desktop`, `Documents`, `Downloads`, and `Pictures`.
+- **Prefer direct file APIs over Finder GUI** for speed and reliability: use `nod_local_file` (`/file` with `op=list|read|write|mkdir|delete`) or `/exec`. In `/exec`, `mkdir`, `mv`, `cp`, `rm`, and `ls` run directly inside `Desktop`, `Documents`, `Downloads`, and `Pictures`; any other command is held as an owner approval in the Nod UI and, once approved, runs through `/bin/sh -lc` with the home folder as cwd.
 - Only open Finder (`com.apple.finder`) when the user specifically asks to visually show a folder/file on screen, drag-and-drop into another app, or inspect a file with Quick Look.
 - For large files (>1 MB), use chunked uploads (`/upload/start`, `/upload/chunk`, `/upload/finish`) instead of single query strings.
 
