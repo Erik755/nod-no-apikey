@@ -730,8 +730,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return pending;
   }
   useEffect(() => {
-    if (active && recorder.phase === 'recording' && speech?.transcription)
-      void prepareAudio().catch(() => {});
+    if (active && recorder.phase === 'recording') void prepareAudio().catch(() => {});
     else if (recorder.phase === 'idle') {
       audioSetup.current?.abort();
       audioSetup.current = null;
@@ -773,15 +772,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         const captured = await recorder.finish();
         if (!captured || !mounted.current || editor.isDestroyed) return;
         setSendingAudio(true);
-        if (speech?.transcription) {
-          const prepared = await prepareAudio();
-          if (!mounted.current || !audioActive.current || editor.isDestroyed) return;
-          const file = await recorder.finish(prepared.transcriptionFormat);
-          if (!file || !mounted.current || editor.isDestroyed) return;
-          sentRecording = file;
-        } else {
-          sentRecording = captured;
-        }
+        const prepared = await prepareAudio();
+        if (!mounted.current || !audioActive.current || editor.isDestroyed) return;
+        const file = await recorder.finish(prepared.transcriptionFormat);
+        if (!file || !mounted.current || editor.isDestroyed) return;
+        sentRecording = file;
       }
       result = await onSend(
         sentText,
