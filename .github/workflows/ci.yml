@@ -156,37 +156,41 @@ jobs:
           NOD_DESKTOP_RELEASE_ACCEPTANCE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         run: |
           pids=()
-          (node --test .github/scripts/ci-scope.test.mjs && node .github/scripts/ci-scope.mjs --format) &
+          (node --test .github/scripts/ci-scope.test.mjs && node .github/scripts/ci-scope.mjs --format) || { echo "::error title=check failed::ci-scope"; false; } &
           pids+=("$!")
-          pnpm run check:apps &
+          pnpm run check:apps || { echo "::error title=check failed::check-apps"; false; } &
           pids+=("$!")
           if [[ "$NOD_CHECK_LINT" == true ]]; then
-            pnpm run lint &
+            pnpm run lint || { echo "::error title=check failed::lint"; false; } &
             pids+=("$!")
           fi
           if [[ "$NOD_CHECK_TYPES" == true ]]; then
-            pnpm run typecheck &
+            pnpm run typecheck || { echo "::error title=check failed::typecheck"; false; } &
             pids+=("$!")
           fi
           if [[ "$NOD_CHECK_BUILD" == true || "$NOD_CHECK_INTEGRATION" == true ]]; then
-            (pnpm exec vite build && node desktop/scripts/build-ui.mjs &&
-              if [[ "$NOD_CHECK_INTEGRATION" == true ]]; then node scripts/test-integration.mjs --run; fi) &
+            (
+              { pnpm exec vite build && node desktop/scripts/build-ui.mjs; } || { echo "::error title=check failed::build"; exit 1; }
+              if [[ "$NOD_CHECK_INTEGRATION" == true ]]; then
+                node scripts/test-integration.mjs --run || { echo "::error title=check failed::integration"; exit 1; }
+              fi
+            ) &
             pids+=("$!")
           fi
           if [[ "$NOD_CHECK_DESKTOP" == true ]]; then
-            node .github/scripts/ci-scope.mjs --desktop-tests &
+            node .github/scripts/ci-scope.mjs --desktop-tests || { echo "::error title=check failed::desktop"; false; } &
             pids+=("$!")
           fi
           if [[ "$NOD_CHECK_EVALS" == true ]]; then
-            (pnpm --dir evals run check && pnpm --dir evals test) &
+            (pnpm --dir evals run check && pnpm --dir evals test) || { echo "::error title=check failed::evals"; false; } &
             pids+=("$!")
           fi
           if [[ "$NOD_CHECK_N8N" == true ]]; then
-            node --test deployment/n8n/*.test.mjs &
+            node --test deployment/n8n/*.test.mjs || { echo "::error title=check failed::n8n"; false; } &
             pids+=("$!")
           fi
           if [[ "$NOD_CHECK_NETWORK" == true ]]; then
-            sudo env NOD_TEST_RUNTIME_NETWORK=1 "$(command -v node)" --test --test-name-pattern='workload firewall refresh' desktop/test/runtime-assets.test.mjs &
+            sudo env NOD_TEST_RUNTIME_NETWORK=1 "$(command -v node)" --test --test-name-pattern='workload firewall refresh' desktop/test/runtime-assets.test.mjs || { echo "::error title=check failed::network"; false; } &
             pids+=("$!")
           fi
           status=0
