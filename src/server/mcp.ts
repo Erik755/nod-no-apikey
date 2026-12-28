@@ -7057,6 +7057,38 @@ export function createMcpServer(dependencies: McpServerDependencies) {
       }
     });
 
+    registerInstinctGet('/app-connections', async () => {
+      try {
+        const result = await defaultPool.query(
+          `SELECT slug, account_email, account_active, revoked, created_at
+             FROM app_connections WHERE owner_id=$1 ORDER BY created_at`,
+          [owner],
+        );
+        return {
+          ok: true,
+          connections: result.rows.map((row: Record<string, unknown>) => ({
+            slug: row.slug,
+            account: row.account_email ?? null,
+            active: row.account_active === true && row.revoked !== true,
+          })),
+        };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read app connections.');
+      }
+    });
+
+    registerInstinctGet('/channels', async () => {
+      try {
+        const result = await defaultPool.query(
+          `SELECT provider, enabled FROM channel_settings WHERE owner_id=$1 ORDER BY provider`,
+          [owner],
+        );
+        return { ok: true, channels: result.rows };
+      } catch (error) {
+        return toStructuredError(error, 'Could not read channels.');
+      }
+    });
+
     registerInstinctRoute(
       '/approval-request',
       async (request) => {

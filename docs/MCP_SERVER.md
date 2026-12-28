@@ -101,3 +101,24 @@ Control approvals are bound to the controller that requested them: switching or 
 ## HTTP JSON API Routes (`POST` for mutations, `GET` legacy deprecated)
 
 See the complete table with JSON response examples in [`README.md`](../README.md#http-get-agent-api-reference).
+
+## Estado de apps y canales desde el puente (2026-12-27)
+
+Dos rutas de solo lectura para que un agente externo pueda auditar las conexiones
+sin abrir la app ni tocar la base:
+
+- `GET /api/instinct/app-connections` → `{ok, connections:[{slug, account, active}]}`
+- `GET /api/instinct/channels` → `{ok, channels:[{provider, enabled}]}`
+
+Existen porque la base local cambia sin aviso y antes la única forma de saber qué
+estaba conectado era leer postgres a mano.
+
+## Nunca re-firmar la app al aplicar cambios
+
+Re-firmar con `codesign` cambia la firma, macOS deja de autorizar la llave
+`nod Safe Storage` del llavero y Nod entra en bucle con
+"could not read its saved key" (pasó el 27 dic 2026 y se perdió la base local).
+
+Aplicar cambios del engine es copiar archivos: `scripts/apply-engine-changes.sh`
+respalda, copia, reinicia, espera hasta 90 s y restaura si no arranca. Después de
+cada reinicio hay que volver a elegir el agente en el HUD de Nod.
