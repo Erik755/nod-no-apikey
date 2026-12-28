@@ -27,6 +27,23 @@ for f in "${FILES[@]}"; do
   echo "aplicado $f"
 done
 
+# Pre-vuelo: comprobar que los archivos copiados cargan con el mismo loader que usa la app
+NODE_BIN="/Applications/Nod.app/Contents/MacOS/nod"
+TSX="$ENGINE/node_modules/tsx/dist/loader.mjs"
+if [ -x "$NODE_BIN" ] && [ -f "$TSX" ]; then
+  for f in "${FILES[@]}"; do
+    OUT=$(NODE_PATH="$ENGINE/node_modules" ELECTRON_RUN_AS_NODE=1 "$NODE_BIN" --import "$TSX" \
+      -e "import('$ENGINE/$f').then(()=>console.log('ok')).catch(e=>{console.log('FALLO '+e.message);process.exit(1)})" 2>&1 | tail -1)
+    echo "pre-vuelo $f: $OUT"
+    if [ "$OUT" != "ok" ]; then
+      echo "Pre-vuelo fallo en $f. Restauro y no reinicio."
+      rm -rf "$APP"
+      ditto "$BACKUP" "$APP"
+      exit 1
+    fi
+  done
+fi
+
 COMMIT_SHORT=$(git rev-parse --short HEAD)
 printf '{\n  "version": "0.10.15",\n  "commit": "%s"\n}\n' "$COMMIT_SHORT" > "$ENGINE/build-info.json"
 printf '{\n  "version": "0.10.15",\n  "commit": "%s"\n}\n' "$COMMIT_SHORT" > "$APP/Contents/Resources/app/build-info.json"
