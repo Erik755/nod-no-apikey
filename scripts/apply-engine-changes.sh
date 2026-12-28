@@ -1,8 +1,4 @@
 #!/bin/zsh
-# Aplica cambios del engine a la app instalada SIN re-firmar.
-# Regla aprendida el 27 dic 2026: re-firmar cambia la firma, macOS deja de darle
-# la llave "nod Safe Storage" y Nod queda en bucle con "could not read its saved key".
-# Copiar archivos del engine no necesita firma nueva: la app sigue arrancando igual.
 set -euo pipefail
 REPO="${1:-/Users/erik/.gemini/antigravity/scratch/nod-no-apikey}"
 APP="/Applications/Nod.app"
@@ -10,10 +6,6 @@ ENGINE="$APP/Contents/Resources/engine"
 BACKUP="$HOME/Documents/Nod-antes-de-aplicar.app"
 cd "$REPO"
 
-# Deshabilitado el 27 dic 2026: copiar archivos dentro de Nod.app invalida la
-# firma del bundle y macOS ya no deja abrir la app. El pre-vuelo pasa igual y la
-# app muere al arrancar (comprobado dos veces). Los cambios se aplican con el
-# build compilado de GitHub Actions: Package macOS & Verify Windows > nod-arm64.zip
 if [ "${NOD_APPLY_ENGINE_FORCE:-0}" != "1" ]; then
   echo "Deshabilitado: copiar archivos dentro de Nod.app rompe el arranque de la app."
   echo "Instala el zip del build de GitHub Actions (Package macOS & Verify Windows)."
@@ -38,7 +30,6 @@ for f in "${FILES[@]}"; do
   echo "aplicado $f"
 done
 
-# Pre-vuelo: comprobar que los archivos copiados cargan con el mismo loader que usa la app
 NODE_BIN="/Applications/Nod.app/Contents/MacOS/nod"
 TSX="$ENGINE/node_modules/tsx/dist/loader.mjs"
 if [ -x "$NODE_BIN" ] && [ -f "$TSX" ]; then
