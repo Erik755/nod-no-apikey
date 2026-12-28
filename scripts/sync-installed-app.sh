@@ -37,15 +37,20 @@ done
 COMMIT_SHORT=$(git rev-parse --short HEAD)
 VER=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("version","0.10.15"))' "$ENGINE/build-info.json" 2>/dev/null || echo "0.10.15")
 printf '{\n  "version": "%s",\n  "commit": "%s"\n}\n' "$VER" "$COMMIT_SHORT" > "$ENGINE/build-info.json"
+printf '{\n  "version": "%s",\n  "commit": "%s"\n}\n' "$VER" "$COMMIT_SHORT" > "$APP/Contents/Resources/app/build-info.json"
 echo "build-info actualizado a $COMMIT_SHORT"
 
 codesign --force --deep --sign "Nod Local Dev" --preserve-metadata=entitlements "$APP" >/dev/null 2>&1 || true
 pkill -f Nod || true
 sleep 3
 open -a "$APP"
-sleep 12
+UP=0
+for i in {1..30}; do
+  if curl -s -m 2 -o /dev/null http://127.0.0.1:4310/health; then UP=1; break; fi
+  sleep 3
+done
 
-if curl -s -m 3 -o /dev/null http://127.0.0.1:4310/health; then
+if [ "$UP" = "1" ]; then
   echo "OK: app arriba con los cambios"
 else
   echo "FALLO: la app no respondio; restauro el respaldo"
