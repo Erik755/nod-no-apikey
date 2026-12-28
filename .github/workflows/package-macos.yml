@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   package-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - name: Checkout repository
