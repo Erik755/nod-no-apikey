@@ -29,6 +29,8 @@ Never include real passwords, Bearer tokens, API keys, private chats, or third-p
 - **Loopback binding by default:** Keep Nod bound to `127.0.0.1:4310` and expose it only via Tailscale or a private HTTPS VPN. Never expose port `4310` directly on public internet interfaces.
 - **Exclusive `activeController` lock:** Only the single agent currently selected in Nod's Floating HUD (`connected: true`) can post replies or execute desktop, browser, or file operations.
 - **Restricted local file scope:** `/file`, `/exec`, and `/upload/*` are confined to allowed user directories (`Desktop`, `Documents`, `Downloads`, `Pictures` by default) with symlink/path-traversal checks and pending human approval before deleting or overwriting files.
+- **Shell execution (`/exec`):** `mkdir`, `mv`, `cp`, `rm`, and `ls` run directly inside the allowed folders. Any other command is held as a control approval (`action: shell_command`) and only runs after the owner approves it in the floating HUD; the approval is bound to the active controller and never survives a controller change.
+- **Owner autonomy marker (opt-in):** if the owner deliberately creates `~/Documents/.instinct-shell-allow` with the content `yes`, `/exec` runs any command without a per-command approval and appends each one to `~/Documents/instinct-shell.log`. Deleting that file returns the node to approval mode. This is the owner's explicit choice and is off by default.
 - **Human approval gates:** Destructive file actions, email sends, and payments require explicit user approval in Nod's UI.
 - **Strict desktop CSP:** The renderer uses `connect-src 'self'` with `contextIsolation: true` and `nodeIntegration: false`.
 

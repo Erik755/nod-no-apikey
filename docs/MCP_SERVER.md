@@ -59,6 +59,12 @@ Settings are stored locally in `<profile>/mcp-relay.json` (`mode 0600`) and neve
 | `nod_stop`                | Stops running or queued turns.                                                                                                                                                                                                                                                           |
 | `nod_list_tasks`          | Lists tasks tracked in Nod's active thread.                                                                                                                                                                                                                                              |
 
+### Shell execution policy (`/exec`)
+
+- `mkdir`, `mv`, `cp`, `rm`, and `ls` run directly inside the allowed folders (`Desktop`, `Documents`, `Downloads`, `Pictures`).
+- Every other command — a different verb, shell operators, or multiple lines — creates a control approval with `action: "shell_command"`, a human-readable title and detail, and `args.cmd`. The command runs only when the owner approves it in the floating HUD, and the approval is tied to the controller that requested it.
+- **Owner autonomy marker:** if `~/Documents/.instinct-shell-allow` exists and contains `yes`, commands run without per-command approval and each one is appended to `~/Documents/instinct-shell.log` with a timestamp. Removing the file restores approval mode. Off by default.
+
 Control approvals are bound to the controller that requested them: switching or disconnecting the active controller invalidates pending control approvals, resolving re-verifies the active controller before executing, and each approval can be resolved only once, so a repeated or concurrent approve never executes the action twice.
 
 ## Real-Time WebSocket, Dual Streaming, Interruption & Attachments
