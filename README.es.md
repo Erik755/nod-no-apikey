@@ -67,17 +67,22 @@ Como las compilaciones de comunidad usan firma ad-hoc (no están notarizadas con
 
 Dentro de Nod (**Settings → MCP Agent**), elige tu agente y verás todo dividido de forma muy simple en **Instrucciones para el usuario** y **Prompt para el agente (solo copiar y pegar)** (que además le pide leer `macos-navigation` en Mac o `windows-navigation` en Windows antes de empezar):
 
-1. Expón el puerto `4310` con una **URL HTTPS fija y privada** usando Tailscale (un solo comando):
+1. Expón el puerto `4310` con una **URL HTTPS fija y privada** usando Tailscale. Instala Tailscale, inicia sesión y corre (la app de macOS no pone `tailscale` en el PATH, así que va con la ruta completa):
    ```bash
-   tailscale funnel --bg 4310
+   /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --bg 4310
    ```
+   El comando imprime la dirección `https://<maquina>.<tailnet>.ts.net`; pégala en el campo **Fixed public URL**. Si la pierdes, `/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel status` la vuelve a mostrar.
 2. **Muse / Gemini CLI / Claude Code (MCP directo — no necesitan correo ni iMessage):**
    - Conectan directo a `https://tu-tunel-tailscale/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, `X-Agent-Name: Muse|Gemini|Claude`).
    - **Nunca pongas tokens en la URL** (`/api/instinct/{token}/*` se rechaza con `token_in_path_deprecated`).
 3. **Instinct (HTTP + avisos para despertar):**
    - **En Mac:** Nod avisa a Instinct por **iMessage** (recomendado para no llenar tu bandeja de Enviados) y/o **Mail**. **Es obligatorio** capturar tu número de iMessage y/o correo en **Settings → MCP Agent** y pulsar **Send test**, porque si no los colocas, Instinct no recibe los avisos.
    - **En Windows:** Apple iMessage y Mail no existen en Windows. Puedes configurar una cuenta Gmail aparte por SMTP en `.env` (`NOD_SMTP_USER`, `NOD_SMTP_PASS`, `NOD_SMTP_HOST=smtp.gmail.com`, `NOD_SMTP_PORT=465`) con una contraseña de aplicación, o dejar que Instinct consulte directo por HTTP `/next`.
-4. **Mini-chat flotante siempre encima:** pulsa el botón **💬** en la ventanita flotante (visible incluso sobre apps en pantalla completa) para ver al instante cuando el agente te pregunta algo y contestar ahí mismo sin que el agente te robe el foco mientras escribes.
+4. **Activa el agente:** abre la ventana flotante, elige tu agente y pulsa **Activar**. Un agente conectado pero sin activar puede leer el estado pero no tus mensajes, así que este es el paso que enciende el chat. La ventana principal muestra **conectado** cuando el agente está vivo; la primera respuesta puede tardar un minuto mientras el agente lee sus instrucciones y se configura.
+
+5. **Cómo funciona el aviso para despertar:** Nod manda un correo a la dirección que guardes (en Mac usa Mail) cada vez que llega un mensaje. El prompt que genera incluye una **REGLA DE ALERTA**: un correo cuyo asunto empiece con `[Nod]` significa que el usuario te está escribiendo en Nod, así que el agente debe ponerse a escuchar `/api/instinct/next` de inmediato en vez de esperar a que se lo digan. Pulsa **Guardar y mandar prueba** una vez para confirmar que el aviso sí llega al buzón del agente.
+
+6. **Mini-chat flotante siempre encima:** pulsa el botón **💬** en la ventanita flotante (visible incluso sobre apps en pantalla completa) para ver al instante cuando el agente te pregunta algo y contestar ahí mismo sin que el agente te robe el foco mientras escribes.
 
 ---
 

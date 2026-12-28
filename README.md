@@ -67,17 +67,22 @@ Because community builds are ad-hoc signed (not notarized with a paid Apple Deve
 
 Inside Nod (**Settings → MCP Agent**), pick your agent tab — everything is split into **User Instructions** and a one-click **Copy-paste Agent Prompt** (which also tells your agent to read `macos-navigation` on Mac or `windows-navigation` on Windows before acting):
 
-1. Expose port `4310` over a **private fixed HTTPS URL** with Tailscale (one command):
+1. Expose port `4310` over a **private fixed HTTPS URL** with Tailscale. Install Tailscale, sign in, then run (the macOS app does not put `tailscale` on your PATH, so use the full path):
    ```bash
-   tailscale funnel --bg 4310
+   /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --bg 4310
    ```
+   The command prints the `https://<machine>.<tailnet>.ts.net` address; paste it in the **Fixed public URL** field. If you lose it, `/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel status` prints it again.
 2. **Muse / Gemini CLI / Claude Code (direct MCP — no email or iMessage needed):**
    - Connect directly to `https://your-tailscale-host/api/mcp` (**Streamable HTTP**, `Authorization: Bearer <token>`, `X-Agent-Name: Muse|Gemini|Claude`).
    - **Never put tokens in URL paths** (`/api/instinct/{token}/*` is rejected with `token_in_path_deprecated`).
 3. **Instinct (HTTP + wake alerts):**
    - **On macOS:** Nod wakes Instinct via **iMessage** (recommended so your Mail Sent folder stays clean) and/or **Mail**. You **must** enter your iMessage phone/handle and/or email in **Settings → MCP Agent** and click **Send test** — otherwise Instinct won't receive wake alerts.
    - **On Windows:** Apple iMessage and Mail do not exist on Windows. Set optional background Gmail SMTP in `.env` (`NOD_SMTP_USER`, `NOD_SMTP_PASS`, `NOD_SMTP_HOST=smtp.gmail.com`, `NOD_SMTP_PORT=465`) using a dedicated Gmail App Password, or let Instinct poll HTTP `/next` directly.
-4. **Floating HUD & Mini-Chat:** Click the **💬** button on the always-on-top HUD (visible even over full-screen apps) to read agent questions and reply without switching windows. While you are typing, Nod automatically holds focus-stealing desktop actions so the agent never interrupts you.
+4. **Activate the agent:** open the floating HUD, pick your agent and press **Activar**. A connected agent that is not activated can read the status but not your messages, so this is the step that turns the chat on. The main window shows **connected** once the agent is live; the first reply can take a minute while the agent reads its instructions and sets itself up.
+
+5. **How the wake notice works:** Nod emails the address you save (on macOS it uses Mail) whenever a message arrives. The generated agent prompt includes an **ALERT RULE**: a message whose subject starts with `[Nod]` means the user is writing in Nod, so the agent should start listening on `/api/instinct/next` right away instead of waiting to be told. Press **Save and send test** once to confirm the notice actually reaches the agent's inbox.
+
+6. **Floating HUD & Mini-Chat:** Click the **💬** button on the always-on-top HUD (visible even over full-screen apps) to read agent questions and reply without switching windows. While you are typing, Nod automatically holds focus-stealing desktop actions so the agent never interrupts you.
 
 ---
 

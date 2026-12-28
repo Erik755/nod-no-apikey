@@ -6,6 +6,10 @@
 
 **Nothing.** There is no telemetry, no analytics endpoint, no crash reporting and no account. The maintainers receive no data of any kind: not usage, not messages, not file names, not device identifiers.
 
+## Optional wake notices
+
+If you enter an agent email (or iMessage handle) in **Settings → MCP Agent**, Nod sends a short notice to that address whenever a message arrives, so the agent wakes up. That notice leaves your Mac through your own Mail or Messages account: it contains the fact that a message arrived and its text, and nothing else. It is off until you save an address, and clearing the field turns it off.
+
 ## What stays on your machine
 
 - Conversations, agents, skills, instructions and memory: in your local application data directory.
