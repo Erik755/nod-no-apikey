@@ -1,5 +1,4 @@
 import type { ReactNode, Ref } from 'react';
-import { Bug } from '../../components/icons';
 import { onboardingSteps, type OnboardingStep } from '../../../shared/onboarding';
 import { NodGlyph } from '../../components/motion';
 import { Button } from '../../components/ui';
@@ -51,21 +50,6 @@ export function OnboardingFrame({
                 data-state={at < index ? 'done' : at === index ? 'current' : 'next'}
               />
             ))}
-          </div>
-          <div className="ob-header-end">
-            {onFeedback && (
-              <Button
-                id="feedback-launcher"
-                variant="ghost"
-                size="sm"
-                className="ob-feedback"
-                onClick={onFeedback}
-                aria-label="Report bug"
-              >
-                <Bug size={16} aria-hidden="true" />
-                <span className="ob-header-label">Report bug</span>
-              </Button>
-            )}
           </div>
         </header>
       )}

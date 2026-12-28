@@ -471,11 +471,6 @@ export function QuietHours() {
       ? []
       : [
           {
-            label: 'Automatic preparation',
-            before: data.proactivePaused ? 'Off' : 'On',
-            after: draft.proactivePaused ? 'Off' : 'On',
-          },
-          {
             label: 'Quiet hours',
             before: data.quietHoursEnabled ? 'On' : 'Off',
             after: draft.quietHoursEnabled ? 'On' : 'Off',
@@ -549,27 +544,6 @@ export function QuietHours() {
     );
   return (
     <>
-      <section className="account-region" aria-labelledby={`${id}-preparation`}>
-        <div className="account-preference-row">
-          <span id={`${id}-preparation`}>Automatic preparation</span>
-          <Switch
-            checked={!draft.proactivePaused}
-            aria-labelledby={`${id}-preparation`}
-            disabled={busy}
-            onCheckedChange={(enabled) => setDraft({ ...draft, proactivePaused: !enabled })}
-          />
-        </div>
-        <p className="field-hint">
-          Prepare useful work from app changes. Spends from a $5 monthly allowance by default.
-          Change it in Usage. Turning this off also pauses automatic email checks.
-        </p>
-        {!draft.proactivePaused && unpriced && (
-          <Notice kind="info">
-            {unpriced} has no price, so automatic preparation can't stay within its allowance and
-            doesn't run. Choose a priced model in Models.
-          </Notice>
-        )}
-      </section>
       <section className="account-region account-quiet-hours" aria-labelledby={`${id}-heading`}>
         <div className="account-preference-row">
           <span id={`${id}-heading`}>Quiet hours</span>

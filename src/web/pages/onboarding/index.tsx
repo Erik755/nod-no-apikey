@@ -26,7 +26,6 @@ import { browserNotificationStatus } from '../../lib/browser-notifications';
 import { clearStored, readStep, writeStep } from './storage';
 import { Welcome } from './steps/welcome';
 import { AgentConnect } from './steps/agent';
-import { Email } from './steps/email';
 import { Privacy } from './steps/privacy';
 import { About } from './steps/about';
 import { Notifications } from './steps/notifications';
@@ -55,7 +54,7 @@ function SkipStep({ onNext }: StepProps) {
 const screens: Record<OnboardingStep, ComponentType<StepProps>> = {
   welcome: Welcome,
   about: About,
-  email: Email,
+  email: SkipStep,
   brain: AgentConnect,
   join: SkipStep,
   notifications: Notifications,

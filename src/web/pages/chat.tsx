@@ -57,7 +57,6 @@ import { PrivateEntryWorkspace } from '../components/private-entry';
 import { PhoneOfferCard } from '../components/phone-offer';
 import { BrandMark } from '../components/brand';
 import { BotAvatar, NodAvatar } from '../components/bot-avatar';
-import { FeedbackLauncher } from '../components/feedback-discovery';
 import { Button, Notice } from '../components/ui';
 import type { ModelSelection } from '../../shared/models';
 import { desktopSettingsAvailable } from '../lib/desktop';
@@ -229,7 +228,7 @@ function Welcome() {
           </ul>
           <div className="welcome-setup-actions">
             <a className="btn btn-secondary btn-sm" href="/settings/mcp">
-              Abrir conexión de agentes
+              Ver instrucciones
             </a>
             <a className="btn btn-ghost btn-sm" href="/settings/computer-use">
               Ver permisos
@@ -3255,12 +3254,6 @@ export function Chat({
         </Tooltip>
       )}
       {onReset && <ResetChat onReset={() => onReset(threadId)} />}
-      {onFeedback && (
-        <FeedbackLauncher
-          onFeedback={onFeedback}
-          onDismissDiscovery={visible ? onDismissFeedbackDiscovery : undefined}
-        />
-      )}
     </>
   );
   return (
