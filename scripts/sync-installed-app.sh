@@ -1,0 +1,54 @@
+#!/bin/zsh
+# Repo ⇄ app: sube los cambios al repo y los aplica a la app Nod instalada.
+set -euo pipefail
+REPO="${1:-/Users/erik/.gemini/antigravity/scratch/nod-no-apikey}"
+APP="/Applications/Nod.app"
+ENGINE="$APP/Contents/Resources/engine"
+BACKUP="$HOME/Documents/Nod-autobackup.app"
+GIT_EMAIL="52841743+Erik755@users.noreply.github.com"
+cd "$REPO"
+
+git pull --ff-only >/dev/null 2>&1 || echo "aviso: sin pull, sigo con lo local"
+
+if [ -n "$(git status --porcelain)" ]; then
+  git add -A
+  git -c user.email="$GIT_EMAIL" -c user.name="Erik Sanchez" commit -q -m "chore: sincroniza cambios de la app"
+  echo "commit hecho"
+fi
+
+if git push >/dev/null 2>&1; then echo "repo actualizado en GitHub"; else echo "aviso: no se pudo subir a GitHub"; fi
+
+CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | grep '^src/' || true)
+if [ -z "$CHANGED" ]; then
+  echo "nada que aplicar a la app"
+  exit 0
+fi
+
+rm -rf "$BACKUP"
+ditto "$APP" "$BACKUP"
+
+echo "$CHANGED" | while IFS= read -r f; do
+  [ -f "$REPO/$f" ] || continue
+  mkdir -p "$ENGINE/$(dirname "$f")"
+  cp "$REPO/$f" "$ENGINE/$f"
+  echo "aplicado $f"
+done
+
+codesign --force --deep --sign "Nod Local Dev" --preserve-metadata=entitlements "$APP" >/dev/null 2>&1 || true
+pkill -f Nod || true
+sleep 3
+open -a "$APP"
+sleep 12
+
+if curl -s -m 3 -o /dev/null http://127.0.0.1:4310/health; then
+  echo "OK: app arriba con los cambios"
+else
+  echo "FALLO: la app no respondio; restauro el respaldo"
+  pkill -f Nod || true
+  sleep 2
+  rm -rf "$APP"
+  ditto "$BACKUP" "$APP"
+  open -a "$APP"
+  echo "restaurada la version anterior"
+  exit 1
+fi
