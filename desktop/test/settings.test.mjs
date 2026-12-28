@@ -1160,10 +1160,16 @@ async function runningDesktop(
   const loginItem = (await readFile(new URL('../main/login-item.mjs', import.meta.url), 'utf8'))
     .replace(/^import[\s\S]*?;\n/gm, '')
     .replaceAll('export function', 'function');
+  const permissionsCheck = (
+    await readFile(new URL('../main/permissions-check.mjs', import.meta.url), 'utf8')
+  )
+    .replace(/^import[\s\S]*?;\n/gm, '')
+    .replace('export function', 'function');
   await runInNewContext(
     `(async () => {
     ${artifactHandlers}
     ${loginItem}
+    ${permissionsCheck}
     ${source}
     ${source.slice(source.indexOf("  app.on('second-instance'"), source.indexOf('  void app\n    .whenReady()'))}
     appLinksReady = true;
