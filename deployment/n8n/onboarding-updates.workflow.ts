@@ -21,8 +21,7 @@ const request = trigger({
         email: 'person@example.test',
         consent: true,
         consent_version: 2,
-        consent_text:
-          'Disabled in nod-no-apikey (zero telemetry).',
+        consent_text: 'Disabled in nod-no-apikey (zero telemetry).',
         consent_privacy_url: 'https://github.com/Erik755/nod-no-apikey/blob/main/PRIVACY.md',
       },
     },

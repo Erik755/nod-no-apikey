@@ -173,7 +173,7 @@ jobs:
               { pnpm exec vite build && node desktop/scripts/build-ui.mjs; } || { echo "::error title=check failed::build"; exit 1; }
               if [[ "$NOD_CHECK_INTEGRATION" == true ]]; then
                 if ! node scripts/test-integration.mjs --run > /tmp/integration.log 2>&1; then
-                  tail -n 8 /tmp/integration.log | sed 's/^/::error title=integration::/'
+                  grep -E '^not ok|^✖|Error:|AssertionError|expected|actual' /tmp/integration.log | head -8 | sed 's/^/::error title=integration::/'
                   exit 1
                 fi
               fi
