@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy } from '../../../components/icons';
+import { HandwrittenMcpBadge } from '../../../components/brand';
+import { NodGlyph } from '../../../components/motion';
 import { Button, Notice } from '../../../components/ui';
 import {
   buildAgentInstructions,
@@ -66,28 +68,52 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
   }
 
   return (
-    <section className="ob-step ob-welcome">
+    <section className="ob-step">
       <div className="ob-welcome-content">
-        <h1 className="ob-welcome-wordmark" aria-label="Connect your agent">
-          <span aria-hidden="true">Connect your agent</span>
+        <h1 className="ob-welcome-wordmark" aria-label="Nod +MCP">
+          <NodGlyph size={44} mode="bounce" className="ob-welcome-mark" />
+          <span aria-hidden="true">Nod</span>
+          <HandwrittenMcpBadge />
         </h1>
+        <p className="ob-welcome-copy" style={{ fontWeight: 600, marginBottom: 6 }}>
+          Connect your agent
+        </p>
         <p className="ob-welcome-copy">
           Nod has no brain of its own. Your agent does the thinking; Nod hands it your computer.
         </p>
         <ul className="ob-welcome-points">
-          {presets.map((item) => (
-            <li key={item.id} className="ob-welcome-point">
-              <button
-                type="button"
-                aria-pressed={preset === item.id}
-                onClick={() => setPreset(item.id)}
-                style={{ textAlign: 'left', width: '100%', background: 'none', border: 0, padding: 0, cursor: 'pointer' }}
-              >
-                <strong>{item.name}</strong>
-                <span>{item.text}</span>
-              </button>
-            </li>
-          ))}
+          {presets.map((item) => {
+            const active = preset === item.id;
+            return (
+              <li key={item.id} className="ob-welcome-point">
+                <button
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setPreset(item.id)}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: 4,
+                    width: '100%',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                    padding: '12px 14px',
+                    borderRadius: 12,
+                    background: active ? 'rgba(255,255,255,0.08)' : 'transparent',
+                    border: active ? '1px solid rgba(255,255,255,0.22)' : '1px solid transparent',
+                  }}
+                >
+                  <strong style={{ display: 'block', fontSize: 14, lineHeight: 1.3 }}>
+                    {item.name}
+                  </strong>
+                  <span style={{ display: 'block', fontSize: 13, lineHeight: 1.4, opacity: 0.72 }}>
+                    {item.text}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
         </ul>
         {error ? <Notice>{error}</Notice> : null}
         {!token && text ? (
@@ -97,29 +123,38 @@ export function AgentConnect({ onNext, onBack }: StepProps) {
         ) : null}
         {text ? (
           <>
-            <p className="ob-welcome-copy">
+            <p className="ob-welcome-copy" style={{ marginTop: 18 }}>
               Copy this block and paste it into your conversation with the agent. That is the whole
               connection.
             </p>
             <textarea
               readOnly
               value={text}
-              rows={10}
+              rows={12}
               spellCheck={false}
               style={{
                 width: '100%',
                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                 fontSize: 12,
-                lineHeight: 1.45,
+                lineHeight: 1.5,
                 borderRadius: 12,
-                padding: 12,
+                padding: 14,
                 resize: 'vertical',
+                background: 'rgba(0,0,0,0.28)',
+                border: '1px solid rgba(255,255,255,0.14)',
+                color: 'inherit',
               }}
             />
-            <Button variant="secondary" onClick={copy}>
-              {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
-              {copied ? 'Copied' : 'Copy instructions'}
-            </Button>
+            <div style={{ marginTop: 10 }}>
+              <Button variant="secondary" onClick={copy}>
+                {copied ? (
+                  <Check size={16} aria-hidden="true" />
+                ) : (
+                  <Copy size={16} aria-hidden="true" />
+                )}
+                {copied ? 'Copied' : 'Copy instructions'}
+              </Button>
+            </div>
           </>
         ) : null}
       </div>

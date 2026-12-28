@@ -605,24 +605,6 @@ function Startup() {
                   ? 'Reconnect to server'
                   : 'Try again'}
             </button>
-            {!failure.needsServerConnection && (
-              <button
-                type="button"
-                disabled={working}
-                onClick={() => {
-                  setReportError('');
-                  void desktop
-                    .openStartupFeedback()
-                    .catch((cause) =>
-                      setReportError(
-                        cause instanceof Error ? cause.message : 'The report form could not open.',
-                      ),
-                    );
-                }}
-              >
-                Report bug
-              </button>
-            )}
             <button
               type="button"
               disabled={working}

@@ -2194,6 +2194,29 @@ function watchMcpTunnelReload(port) {
 async function startMcpTunnel(port) {
   stopMcpTunnel();
   if (quitting || process.env.NOD_MCP_TUNNEL === 'false') return;
+  const startupNamed = await readNamedTunnelConfig();
+  if (startupNamed.publicUrl && /\.ts\.net\b/i.test(startupNamed.publicUrl)) {
+    const tsBin = await findTailscaleBinary();
+    if (tsBin) {
+      await new Promise((resolveDone) => {
+        execFile(
+          tsBin,
+          ['funnel', '--bg', String(port)],
+          { timeout: 15_000, windowsHide: true },
+          () => resolveDone(),
+        );
+      });
+      mcpTunnelPort = port;
+      await writeMcpTunnelState({
+        managed: false,
+        mode: 'fixed',
+        status: 'running',
+        publicUrl: startupNamed.publicUrl,
+      });
+      void notifyStartupRelay(startupNamed.publicUrl);
+      return;
+    }
+  }
   const binary = await findCloudflaredBinary();
   if (!binary) {
     await writeMcpTunnelState({

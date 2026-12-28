@@ -1,16 +1,14 @@
-import { Component, createRef, type ReactNode } from 'react';
+import { Component, type ReactNode } from 'react';
 import { useSession } from '../hooks/use-session';
 import { desktopRendererReady } from '../lib/desktop';
 import { captureAnalytics } from '../lib/analytics';
 import { recordFeedbackError } from '../lib/feedback-errors';
-import { FeedbackDialog } from './feedback';
 
 class AppBoundary extends Component<
   { children: ReactNode; ownerId: string | null },
   { failed: boolean; feedbackOpen: boolean }
 > {
   state = { failed: false, feedbackOpen: false };
-  feedbackTrigger = createRef<HTMLButtonElement>();
   static getDerivedStateFromError() {
     return { failed: true };
   }
@@ -31,23 +29,6 @@ class AppBoundary extends Component<
           >
             Reload Nod
           </button>
-          {this.props.ownerId && (
-            <>
-              <button
-                ref={this.feedbackTrigger}
-                className="button button-outline button-default"
-                onClick={() => this.setState({ feedbackOpen: true })}
-              >
-                Report bug
-              </button>
-              <FeedbackDialog
-                ownerId={this.props.ownerId}
-                open={this.state.feedbackOpen}
-                onOpenChange={(feedbackOpen) => this.setState({ feedbackOpen })}
-                returnFocus={() => this.feedbackTrigger.current}
-              />
-            </>
-          )}
         </main>
       );
     return this.props.children;

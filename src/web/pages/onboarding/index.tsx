@@ -29,7 +29,6 @@ import { AgentConnect } from './steps/agent';
 import { Email } from './steps/email';
 import { Privacy } from './steps/privacy';
 import { About } from './steps/about';
-import { Join } from './steps/join';
 import { Notifications } from './steps/notifications';
 import { OnboardingFrame } from './frame';
 
@@ -46,14 +45,21 @@ export type StepProps = {
   traces?: { enabled: boolean; onChange(enabled: boolean): Promise<void> };
 };
 
+function SkipStep({ onNext }: StepProps) {
+  useEffect(() => {
+    onNext();
+  }, [onNext]);
+  return null;
+}
+
 const screens: Record<OnboardingStep, ComponentType<StepProps>> = {
   welcome: Welcome,
   about: About,
   email: Email,
   brain: AgentConnect,
+  join: SkipStep,
   notifications: Notifications,
   privacy: Privacy,
-  join: Join,
 };
 
 function notificationsOff(ownerId: string) {
