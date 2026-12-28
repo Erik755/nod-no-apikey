@@ -1,0 +1,58 @@
+#!/bin/zsh
+# Aplica cambios del engine a la app instalada SIN re-firmar.
+# Regla aprendida el 27 dic 2026: re-firmar cambia la firma, macOS deja de darle
+# la llave "nod Safe Storage" y Nod queda en bucle con "could not read its saved key".
+# Copiar archivos del engine no necesita firma nueva: la app sigue arrancando igual.
+set -euo pipefail
+REPO="${1:-/Users/erik/.gemini/antigravity/scratch/nod-no-apikey}"
+APP="/Applications/Nod.app"
+ENGINE="$APP/Contents/Resources/engine"
+BACKUP="$HOME/Documents/Nod-antes-de-aplicar.app"
+cd "$REPO"
+
+FILES=(
+  "src/server/mcp.ts"
+  "src/server/computer-helpers.ts"
+  "src/server/account-store.ts"
+)
+
+echo "Respaldo en $BACKUP"
+rm -rf "$BACKUP"
+ditto "$APP" "$BACKUP"
+
+for f in "${FILES[@]}"; do
+  [ -f "$REPO/$f" ] || { echo "falta $f en el repo"; exit 1; }
+  mkdir -p "$ENGINE/$(dirname "$f")"
+  cp "$REPO/$f" "$ENGINE/$f"
+  echo "aplicado $f"
+done
+
+COMMIT_SHORT=$(git rev-parse --short HEAD)
+printf '{\n  "version": "0.10.15",\n  "commit": "%s"\n}\n' "$COMMIT_SHORT" > "$ENGINE/build-info.json"
+printf '{\n  "version": "0.10.15",\n  "commit": "%s"\n}\n' "$COMMIT_SHORT" > "$APP/Contents/Resources/app/build-info.json"
+echo "build-info -> $COMMIT_SHORT"
+echo "NO se re-firma (a proposito)."
+
+pkill -f Nod.app/Contents/MacOS/nod || true
+sleep 3
+open -a "$APP"
+
+UP=0
+for i in {1..30}; do
+  if curl -s -m 2 -o /dev/null http://127.0.0.1:4310/health; then UP=1; break; fi
+  sleep 3
+done
+
+if [ "$UP" = "1" ]; then
+  echo "OK: la app arranco con los cambios."
+  echo "Recuerda: en el HUD hay que volver a elegir Instinct (el reinicio suelta el control)."
+else
+  echo "FALLO: no arranco. Restauro el respaldo."
+  pkill -f Nod.app/Contents/MacOS/nod || true
+  sleep 2
+  rm -rf "$APP"
+  ditto "$BACKUP" "$APP"
+  open -a "$APP"
+  echo "restaurada la version anterior"
+  exit 1
+fi

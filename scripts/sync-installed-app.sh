@@ -40,7 +40,9 @@ printf '{\n  "version": "%s",\n  "commit": "%s"\n}\n' "$VER" "$COMMIT_SHORT" > "
 printf '{\n  "version": "%s",\n  "commit": "%s"\n}\n' "$VER" "$COMMIT_SHORT" > "$APP/Contents/Resources/app/build-info.json"
 echo "build-info actualizado a $COMMIT_SHORT"
 
-codesign --force --deep --sign "Nod Local Dev" --preserve-metadata=entitlements "$APP" >/dev/null 2>&1 || true
+# NO se re-firma: re-firmar cambia la firma y macOS deja de darle la llave "nod Safe Storage"
+# (27 dic 2026: dejo Nod en bucle con "could not read its saved key"). Copiar archivos basta.
+echo "sin re-firmar (a proposito)"
 pkill -f Nod || true
 sleep 3
 open -a "$APP"
