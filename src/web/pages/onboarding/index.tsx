@@ -25,7 +25,7 @@ import { analyticsForCurrentSession, captureAnalytics } from '../../lib/analytic
 import { browserNotificationStatus } from '../../lib/browser-notifications';
 import { clearStored, readStep, writeStep } from './storage';
 import { Welcome } from './steps/welcome';
-import { Brain } from './steps/brain';
+import { AgentConnect } from './steps/agent';
 import { Email } from './steps/email';
 import { Privacy } from './steps/privacy';
 import { About } from './steps/about';
@@ -50,7 +50,7 @@ const screens: Record<OnboardingStep, ComponentType<StepProps>> = {
   welcome: Welcome,
   about: About,
   email: Email,
-  brain: Brain,
+  brain: AgentConnect,
   notifications: Notifications,
   privacy: Privacy,
   join: Join,

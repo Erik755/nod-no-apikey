@@ -162,6 +162,7 @@ export function createAgentHud({
   let hudFocused = false;
   let userHidden = false;
   let startupPicker = false;
+  let waitingForAgent = false;
   let pollTimer;
   let lastRaw = '';
   let lastMessagesKey = '';
@@ -542,9 +543,11 @@ export function createAgentHud({
     if (!win.isVisible()) {
       announcementReturnHidden = userHidden;
       applyFloatingBehavior(win);
-      win.showInactive();
-      applyFloatingBehavior(win);
-      win.moveTop();
+      if (!waitingForAgent) {
+        win.showInactive();
+        applyFloatingBehavior(win);
+        win.moveTop();
+      }
     }
     void pushState(extra);
   }
@@ -1413,7 +1416,8 @@ export function createAgentHud({
     registerIpc();
     registerSpaceObserver();
     const state = await readControllerState();
-    const shouldExpand = Boolean(expandOnStart && !state.connected);
+    waitingForAgent = !state.connected && !force;
+    const shouldExpand = Boolean(expandOnStart && !state.connected && !waitingForAgent);
     if (shouldExpand) startupPicker = true;
     if (win && !win.isDestroyed()) {
       if (shouldExpand) applyWindowSize(true);
@@ -1483,9 +1487,11 @@ export function createAgentHud({
     if (disposed || !win || win.isDestroyed()) return;
     if (shouldExpand) applyWindowSize(true);
     applyFloatingBehavior(win);
-    win.showInactive();
-    applyFloatingBehavior(win);
-    win.moveTop();
+    if (!waitingForAgent) {
+      win.showInactive();
+      applyFloatingBehavior(win);
+      win.moveTop();
+    }
     await pushState(shouldExpand ? { _forceExpand: true } : {});
     onVisibilityChange?.();
 
@@ -1508,6 +1514,13 @@ export function createAgentHud({
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       if (disposed || !win || win.isDestroyed()) return;
+      if (waitingForAgent) {
+        const st = await readControllerState();
+        if (st.connected) {
+          waitingForAgent = false;
+          await show({ force: false }).catch(() => {});
+        }
+      }
       ensureHudWs();
       if (hudFocused || hudMode === 'chat') {
         void syncUserAttention();

@@ -451,7 +451,7 @@ await writeFile(
     2,
   ) + '\n',
 );
-if (!full && !skipArchive) {
+if (!full && !skipArchive && release?.archive) {
   const target = join(output, release.archive.file);
   await copy(join(dirname(runtimeRelease), release.archive.file), target);
   if ((await assetHash(target)) !== release.archive.sha256)
