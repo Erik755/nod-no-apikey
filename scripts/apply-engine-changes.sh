@@ -10,6 +10,17 @@ ENGINE="$APP/Contents/Resources/engine"
 BACKUP="$HOME/Documents/Nod-antes-de-aplicar.app"
 cd "$REPO"
 
+# Deshabilitado el 27 dic 2026: copiar archivos dentro de Nod.app invalida la
+# firma del bundle y macOS ya no deja abrir la app. El pre-vuelo pasa igual y la
+# app muere al arrancar (comprobado dos veces). Los cambios se aplican con el
+# build compilado de GitHub Actions: Package macOS & Verify Windows > nod-arm64.zip
+if [ "${NOD_APPLY_ENGINE_FORCE:-0}" != "1" ]; then
+  echo "Deshabilitado: copiar archivos dentro de Nod.app rompe el arranque de la app."
+  echo "Instala el zip del build de GitHub Actions (Package macOS & Verify Windows)."
+  echo "Para forzar la copia igual: NOD_APPLY_ENGINE_FORCE=1 $0"
+  exit 1
+fi
+
 FILES=(
   "src/server/mcp.ts"
   "src/server/computer-helpers.ts"

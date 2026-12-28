@@ -113,12 +113,18 @@ sin abrir la app ni tocar la base:
 Existen porque la base local cambia sin aviso y antes la única forma de saber qué
 estaba conectado era leer postgres a mano.
 
-## Nunca re-firmar la app al aplicar cambios
+## Aplicar cambios: solo con el build compilado
 
-Re-firmar con `codesign` cambia la firma, macOS deja de autorizar la llave
-`nod Safe Storage` del llavero y Nod entra en bucle con
-"could not read its saved key" (pasó el 27 dic 2026 y se perdió la base local).
+Copiar archivos dentro de `Nod.app` no funciona: invalida la firma del bundle y
+macOS ya no deja abrir la app. El pre-vuelo de tsx pasa y la app muere al
+arrancar igual (comprobado dos veces el 27 dic 2026). Por eso
+`scripts/apply-engine-changes.sh` queda deshabilitado y solo corre con
+`NOD_APPLY_ENGINE_FORCE=1`.
 
-Aplicar cambios del engine es copiar archivos: `scripts/apply-engine-changes.sh`
-respalda, copia, reinicia, espera hasta 90 s y restaura si no arranca. Después de
-cada reinicio hay que volver a elegir el agente en el HUD de Nod.
+La ruta buena es el build de GitHub Actions: `Package macOS & Verify Windows` >
+artifact `nod-arm64.zip`.
+
+Tampoco hay que re-firmar: re-firmar cambia la firma, macOS deja de autorizar la
+llave `nod Safe Storage` del llavero y Nod entra en bucle con "could not read its
+saved key" (paso el 27 dic 2026 y se perdio la base local). Despues de instalar
+hay que volver a elegir el agente en el HUD de Nod.
