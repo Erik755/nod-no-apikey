@@ -7522,6 +7522,11 @@ test(
           await waitFor(() => planInputs.length === 1);
           assert.equal((await prepare()).statusCode, 202);
           const landing = () => request('POST', '/api/account/welcome', {});
+          await db.pool.query(
+            `INSERT INTO account_settings(owner_id,onboarding_completed) VALUES($1,false)
+             ON CONFLICT (owner_id) DO UPDATE SET onboarding_completed=false`,
+            [ownerId],
+          );
           const beforeSetup = (
             await db.pool.query('SELECT id FROM messages WHERE owner_id=$1', [ownerId])
           ).rows.map((row) => row.id);
