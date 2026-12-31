@@ -164,8 +164,8 @@ if (stageOnly) {
 
 const iconset = join(stage, 'nod.iconset');
 await mkdir(iconset, { recursive: true });
-// iconutil only accepts the exact Apple slot names; a stray icon_64x64.png makes the whole
-// conversion fail and the app silently falls back to Electron's default icon.
+// Iconutil only accepts the exact Apple slot names; a stray icon_64x64.png makes the whole
+// Conversion fail and the app silently falls back to Electron's default icon.
 const iconSlots = [
   [16, 'icon_16x16.png'],
   [32, 'icon_16x16@2x.png'],
@@ -222,7 +222,7 @@ await run('/usr/libexec/PlistBuddy', [
 ]);
 
 // The packager skips the .icns on some macOS versions ("with extension .icon"), which left the
-// app with Electron's default icon in the Dock and Finder. Copy the generated icon in explicitly.
+// App with Electron's default icon in the Dock and Finder. Copy the generated icon in explicitly.
 await copy(icon, join(application, 'Contents', 'Resources', 'nod.icns'));
 await run('/usr/libexec/PlistBuddy', [
   '-c',

@@ -5138,7 +5138,7 @@ export function createMcpServer(dependencies: McpServerDependencies) {
         const parsed = JSON.parse(raw) as { publicUrl?: unknown };
         if (typeof parsed.publicUrl === 'string' && parsed.publicUrl.trim()) return parsed.publicUrl;
       } catch {
-        // fall through to detection
+        // Fall through to detection
       }
     }
     const detected = await detectTailscalePublicUrl();
